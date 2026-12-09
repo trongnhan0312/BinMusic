@@ -1552,21 +1552,31 @@ def _collect_video_shelves(
             _collect_video_shelves(elem, named_sections, loose_items, seen)
 
 
-def _parse_video_sections(data: Dict[str, Any], default_title: str) -> List[dict]:
+def _parse_video_sections(
+    data: Dict[str, Any],
+    default_title: str,
+    max_primary_items: int = 36,
+) -> List[dict]:
     named: List[dict] = []
     loose: List[dict] = []
     _collect_video_shelves(data, named, loose, set())
     result: List[dict] = []
     if loose:
-        titles = [default_title, "Khám phá thêm", "Danh sách & Mix gợi ý", "Đề xuất khác"]
-        chunk_size = 12
-        for idx, start in enumerate(range(0, min(len(loose), chunk_size * 5), chunk_size)):
-            sl = loose[start : start + chunk_size]
+        primary = loose[:max_primary_items]
+        result.append(
+            {
+                "id": f"video-primary-{primary[0]['id']}",
+                "title": default_title,
+                "items": primary,
+            }
+        )
+        rest = loose[max_primary_items:]
+        if rest:
             result.append(
                 {
-                    "id": f"video-chunk-{idx}-{sl[0]['id']}",
-                    "title": titles[idx] if idx < len(titles) else "Đề xuất khác",
-                    "items": sl,
+                    "id": f"video-more-{rest[0]['id']}",
+                    "title": "Khám phá thêm",
+                    "items": rest[:24],
                 }
             )
     result.extend(named)
@@ -1953,6 +1963,27 @@ async def fetch_youtube_music_chip_home(
                 chip_secs = _parse_video_sections(music_tab_data, "Đề xuất Âm nhạc từ YouTube")
                 if chip_secs:
                     sections = _merge_sections(sections, chip_secs)
+                    # Follow up to 2 continuation pages so the Music tab shelf has 30-40+ real items
+                    next_tok = _extract_continuation_token(music_tab_data)
+                    for _ in range(2):
+                        if not next_tok or sum(len(s.get("items") or []) for s in sections) >= 42:
+                            break
+                        try:
+                            cont_data = await post_innertube(
+                                "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                                "https://www.youtube.com",
+                                client_name,
+                                client_ver,
+                                {"continuation": next_tok},
+                                cookie_header=cookie_header if client_name == "WEB" else None,
+                                oauth_token=oauth_token,
+                            )
+                            cont_secs = _parse_video_sections(cont_data, "Đề xuất Âm nhạc từ YouTube")
+                            if cont_secs:
+                                sections = _merge_sections(sections, cont_secs)
+                            next_tok = _extract_continuation_token(cont_data)
+                        except Exception:
+                            break
                     break
         except Exception:
             continue
@@ -1971,6 +2002,25 @@ async def fetch_youtube_music_chip_home(
             tv_secs = _parse_video_sections(tv_data, "Đề xuất Âm nhạc từ YouTube")
             if tv_secs:
                 sections = _merge_sections(sections, tv_secs)
+                next_tok = _extract_continuation_token(tv_data)
+                for _ in range(2):
+                    if not next_tok or sum(len(s.get("items") or []) for s in sections) >= 42:
+                        break
+                    try:
+                        cont_data = await post_innertube(
+                            "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                            "https://www.youtube.com",
+                            "TVHTML5",
+                            "7.20250602.08.00",
+                            {"continuation": next_tok},
+                            oauth_token=oauth_token,
+                        )
+                        cont_secs = _parse_video_sections(cont_data, "Đề xuất Âm nhạc từ YouTube")
+                        if cont_secs:
+                            sections = _merge_sections(sections, cont_secs)
+                        next_tok = _extract_continuation_token(cont_data)
+                    except Exception:
+                        break
         except Exception:
             pass
 
