@@ -22,6 +22,11 @@ import {
 import { useOffline } from '../context/OfflineContext';
 import { usePlayer } from '../context/PlayerContext';
 import { Track } from '../types/music';
+import {
+  ArtworkColorPalette,
+  extractArtworkColors,
+  getFallbackArtworkPalette,
+} from '../utils/color';
 import { formatTime, getThumbnailFallback } from '../utils/time';
 import { LyricsPanel } from './LyricsPanel';
 
@@ -79,11 +84,35 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const [showSleepMenu, setShowSleepMenu] = useState(false);
   const [sheetDragY, setSheetDragY] = useState(0);
+  const [artworkPalette, setArtworkPalette] = useState<ArtworkColorPalette>(() =>
+    getFallbackArtworkPalette(currentTrack?.videoID ?? 'binmusic')
+  );
   const sheetTouchStartY = useRef<number | null>(null);
 
   const pagerRef = useRef<HTMLDivElement | null>(null);
   const seekTrackRef = useRef<HTMLDivElement | null>(null);
   const vinylWrapperRef = useRef<HTMLDivElement | null>(null);
+  const ambientAuraRef = useRef<HTMLDivElement | null>(null);
+  const paletteRef = useRef<ArtworkColorPalette>(artworkPalette);
+
+  paletteRef.current = artworkPalette;
+
+  // Extract dominant & secondary colors from current track thumbnail (<5ms via 16x16 canvas)
+  useEffect(() => {
+    if (!currentTrack) return;
+    let active = true;
+    const vid = currentTrack.videoID;
+    const url = getThumbnailFallback(vid, currentTrack.thumbnailURL);
+    setArtworkPalette(getFallbackArtworkPalette(vid));
+    extractArtworkColors(url, vid).then((palette) => {
+      if (active) {
+        setArtworkPalette(palette);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentTrack?.videoID, currentTrack?.thumbnailURL]);
 
   const effDuration = duration > 0 ? duration : currentTrack?.duration ?? 0;
   const displayedTime = isDragging ? dragTime : currentTime;
@@ -104,15 +133,21 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     }
   }, [isOpen]);
 
-  // Safe beat-reactive pulse for vinyl + thumbnail wrapper (captureStream AnalyserNode -> organic fallback)
+  // Safe beat-reactive pulse for vinyl + thumbnail wrapper AND full-screen Ambient Aura
   useEffect(() => {
     const wrapper = vinylWrapperRef.current;
+    const aura = ambientAuraRef.current;
     const activePlayback = isOpen && isPlaying && !isBuffering;
 
     if (!activePlayback) {
+      const [pr, pg, pb] = paletteRef.current.primary;
       if (wrapper) {
         wrapper.style.transform = 'scale(1)';
-        wrapper.style.filter = 'drop-shadow(0 16px 24px rgba(0, 0, 0, 0.45))';
+        wrapper.style.filter = `drop-shadow(0 16px 26px rgba(${pr}, ${pg}, ${pb}, 0.24))`;
+      }
+      if (aura) {
+        aura.style.opacity = '0.45';
+        aura.style.transform = 'scale(1)';
       }
       return;
     }
@@ -207,13 +242,21 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
       const lerp = targetEnergy > smoothedEnergy ? 0.48 : 0.16;
       smoothedEnergy += (targetEnergy - smoothedEnergy) * lerp;
 
+      const [pr, pg, pb] = paletteRef.current.primary;
       const scale = 1 + smoothedEnergy * maxScaleDelta;
-      const glowBlur = (22 + smoothedEnergy * 24).toFixed(1);
-      const glowAlpha = (0.14 + smoothedEnergy * 0.36).toFixed(3);
+      const glowBlur = (20 + smoothedEnergy * 20).toFixed(1);
+      const glowAlpha = (0.24 + smoothedEnergy * 0.34).toFixed(3);
 
       if (vinylWrapperRef.current) {
         vinylWrapperRef.current.style.transform = `scale(${scale.toFixed(4)})`;
-        vinylWrapperRef.current.style.filter = `drop-shadow(0 16px ${glowBlur}px rgba(0, 229, 163, ${glowAlpha}))`;
+        vinylWrapperRef.current.style.filter = `drop-shadow(0 14px ${glowBlur}px rgba(${pr}, ${pg}, ${pb}, ${glowAlpha}))`;
+      }
+
+      if (ambientAuraRef.current) {
+        const auraOpacity = (0.46 + smoothedEnergy * 0.19).toFixed(3);
+        const auraScale = (1 + smoothedEnergy * 0.07).toFixed(4);
+        ambientAuraRef.current.style.opacity = auraOpacity;
+        ambientAuraRef.current.style.transform = `scale(${auraScale})`;
       }
 
       rafId = window.requestAnimationFrame(tick);
@@ -225,9 +268,14 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
       }
+      const [pr, pg, pb] = paletteRef.current.primary;
       if (vinylWrapperRef.current) {
         vinylWrapperRef.current.style.transform = 'scale(1)';
-        vinylWrapperRef.current.style.filter = 'drop-shadow(0 16px 24px rgba(0, 0, 0, 0.45))';
+        vinylWrapperRef.current.style.filter = `drop-shadow(0 16px 26px rgba(${pr}, ${pg}, ${pb}, 0.24))`;
+      }
+      if (ambientAuraRef.current) {
+        ambientAuraRef.current.style.opacity = '0.45';
+        ambientAuraRef.current.style.transform = 'scale(1)';
       }
       if (capturedStream) {
         try {
@@ -356,9 +404,16 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
         transition: sheetDragY > 0 ? 'none' : 'transform 0.25s cubic-bezier(0.22, 1, 0.36, 1)',
       }}
     >
-      {/* Animated Ambient Blurred Background */}
+      {/* Full-Screen Ambient Blurred Background + Artwork-Matched Ambient Aura (z-index: 0, no clipping) */}
       <div className="full-player-bg" aria-hidden="true">
         <img src={thumbUrl} alt="" className="full-player-bg-img" />
+        <div
+          ref={ambientAuraRef}
+          className="fp-ambient-aura"
+          style={{
+            background: `radial-gradient(ellipse 68% 62% at 50% 42%, ${artworkPalette.primaryRgb} 0%, ${artworkPalette.secondaryRgb} 42%, transparent 78%)`,
+          }}
+        />
         <div className="full-player-bg-scrim" />
       </div>
 
