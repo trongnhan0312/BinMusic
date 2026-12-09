@@ -27,7 +27,7 @@ import {
   RemotePlaylist,
   Track,
 } from '../types/music';
-import { getThumbnailFallback } from '../utils/time';
+import { formatTime, getThumbnailFallback } from '../utils/time';
 
 interface HomePageProps {
   authRevision: number;
@@ -354,13 +354,18 @@ export const HomePage: React.FC<HomePageProps> = ({
 
                 <div className="shelf-scroll">
                   {section.items.map((item) => {
+                    const useWideCard =
+                      feedMode === 'video' ||
+                      section.id.startsWith('video-') ||
+                      (item.kind === 'playlist' && item.playlist.isMix);
+
                     if (item.kind === 'playlist') {
                       const pl = item.playlist;
                       const isQuick = quickPlayingId === pl.id;
                       return (
                         <div
                           key={item.id}
-                          className={`home-card ${feedMode === 'video' ? 'is-wide' : ''}`}
+                          className={`home-card ${useWideCard ? 'is-wide' : ''}`}
                           onClick={() => onOpenRemotePlaylist(pl)}
                           role="button"
                           tabIndex={0}
@@ -401,7 +406,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                     return (
                       <div
                         key={item.id}
-                        className={`home-card ${feedMode === 'video' ? 'is-wide' : ''}`}
+                        className={`home-card ${useWideCard ? 'is-wide' : ''}`}
                         onPointerDown={() => {
                           prefetchTrackStreams([tr.videoID], true).catch(() => {});
                         }}
@@ -422,6 +427,9 @@ export const HomePage: React.FC<HomePageProps> = ({
                             className="home-card-img"
                             loading="lazy"
                           />
+                          {tr.duration > 0 && (
+                            <span className="card-duration-pill">{formatTime(tr.duration)}</span>
+                          )}
                         </div>
                         <div className="home-card-foot">
                           <div className="home-card-text">

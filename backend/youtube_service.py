@@ -359,7 +359,7 @@ async def fetch_google_user_profile(oauth_token: str) -> dict:
         except Exception:
             return 0, {}
 
-    (yt_prof, ytm_prof, (ui_code, ui_data), (ch_code, ch_data)) = await asyncio.gather(
+    (yt_prof, ytm_prof, tv_prof, (ui_code, ui_data), (ch_code, ch_data)) = await asyncio.gather(
         _get_innertube_account(
             "https://www.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false",
             "https://www.youtube.com",
@@ -372,13 +372,19 @@ async def fetch_google_user_profile(oauth_token: str) -> dict:
             "WEB_REMIX",
             "1.20250602.01.00",
         ),
+        _get_innertube_account(
+            "https://www.youtube.com/youtubei/v1/account/accounts_list?prettyPrint=false",
+            "https://www.youtube.com",
+            "TVHTML5",
+            "7.20250602.08.00",
+        ),
         _get_userinfo(),
         _get_yt_channel(),
     )
 
-    name = ui_data.get("name") or ui_data.get("given_name") or yt_prof[0] or ytm_prof[0]
-    email = ui_data.get("email") or yt_prof[1] or ytm_prof[1]
-    avatar = ui_data.get("picture") or yt_prof[2] or ytm_prof[2]
+    name = ui_data.get("name") or ui_data.get("given_name") or tv_prof[0] or yt_prof[0] or ytm_prof[0]
+    email = ui_data.get("email") or tv_prof[1] or yt_prof[1] or ytm_prof[1]
+    avatar = ui_data.get("picture") or tv_prof[2] or yt_prof[2] or ytm_prof[2]
 
     ch_items = ch_data.get("items") or []
     if ch_items and isinstance(ch_items[0], dict):
@@ -389,7 +395,7 @@ async def fetch_google_user_profile(oauth_token: str) -> dict:
             thumbs = snip.get("thumbnails") or {}
             avatar = (thumbs.get("default") or thumbs.get("medium") or {}).get("url")
 
-    if ui_code == 200 or ch_code == 200 or any(yt_prof) or any(ytm_prof):
+    if ui_code == 200 or ch_code == 200 or any(tv_prof) or any(yt_prof) or any(ytm_prof):
         return {
             "valid": True,
             "expired": False,
@@ -1408,6 +1414,60 @@ def _parse_video_home_renderer(d: Dict[str, Any]) -> Optional[dict]:
             is_mix = force_mix or (isinstance(pid, str) and pid.startswith("RD"))
             return _make_playlist_item(bid, pid, seed, title, subtitle, thumb, is_mix)
 
+    tile = d.get("tileRenderer")
+    if isinstance(tile, dict):
+        header = (tile.get("header") or {}).get("tileHeaderRenderer") or {}
+        meta = (tile.get("metadata") or {}).get("tileMetadataRenderer") or {}
+        title = extract_text(meta.get("title")) or "Không có tiêu đề"
+        lines = meta.get("lines") or []
+        sub_parts: List[str] = []
+        for ln in lines:
+            if isinstance(ln, dict):
+                lr = ln.get("lineRenderer") or {}
+                items_ln = lr.get("items") or []
+                for it in items_ln:
+                    if isinstance(it, dict):
+                        txt = extract_text((it.get("lineItemRenderer") or {}).get("text"))
+                        if txt:
+                            sub_parts.append(txt)
+        subtitle = " • ".join(sub_parts[:2])
+        thumb = extract_thumbnail_url(header.get("thumbnail")) or extract_thumbnail_url(tile.get("header")) or ""
+        dur_text = ""
+        for ov in header.get("thumbnailOverlays") or []:
+            if isinstance(ov, dict):
+                tso = ov.get("thumbnailOverlayTimeStatusRenderer") or {}
+                if tso.get("text"):
+                    dur_text = extract_text(tso.get("text"))
+                    break
+        dur = parse_youtube_duration(dur_text)
+        nav = tile.get("onSelectCommand") or {}
+        we = nav.get("watchEndpoint") or {}
+        be = nav.get("browseEndpoint") or {}
+        wpe = nav.get("watchPlaylistEndpoint") or {}
+        ep_vid = validate_video_id(we.get("videoId") or tile.get("contentId"))
+        ep_pid = we.get("playlistId") or wpe.get("playlistId")
+        ep_bid = be.get("browseId")
+        ctype = str(tile.get("contentType") or "").upper()
+        is_mix = (
+            "RADIO" in ctype
+            or "MIX" in ctype
+            or (isinstance(ep_pid, str) and ep_pid.startswith("RD"))
+            or "mix" in title.lower()
+        )
+        is_pl = "PLAYLIST" in ctype or is_mix or bool(ep_pid and not dur)
+        if is_pl and (ep_pid or ep_bid):
+            return _make_playlist_item(ep_bid, ep_pid, ep_vid, title, subtitle, thumb, is_mix)
+        if ep_vid:
+            return _make_track_item(
+                {
+                    "videoID": ep_vid,
+                    "title": title,
+                    "channelName": sub_parts[0] if sub_parts else "YouTube",
+                    "duration": dur,
+                    "thumbnailURL": thumb or f"https://i.ytimg.com/vi/{ep_vid}/hqdefault.jpg",
+                }
+            )
+
     lockup = d.get("lockupViewModel")
     if isinstance(lockup, dict):
         ctype = str(lockup.get("contentType") or "").upper()
@@ -1824,6 +1884,107 @@ async def fetch_home_page(
     }
 
 
+def _extract_music_chip_token(node: Any) -> Optional[str]:
+    """Finds the continuation token for the 'Music' / 'Âm nhạc' filter chip on YouTube Home."""
+    if isinstance(node, dict):
+        chip = node.get("chipCloudChipRenderer")
+        if isinstance(chip, dict):
+            label = extract_text(chip.get("text")).strip().lower()
+            if label in ("music", "âm nhạc", "nhạc"):
+                nav = chip.get("navigationEndpoint") or {}
+                tok = (nav.get("continuationCommand") or {}).get("token")
+                if isinstance(tok, str) and tok:
+                    return tok
+        for val in node.values():
+            found = _extract_music_chip_token(val)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for elem in node:
+            found = _extract_music_chip_token(elem)
+            if found:
+                return found
+    return None
+
+
+async def fetch_youtube_music_chip_home(
+    oauth_token: Optional[str] = None,
+    cookie_header: Optional[str] = None,
+) -> List[dict]:
+    """Fetches the exact personalized YouTube Home -> Music chip feed (My Mix, Mixes, Artist mixes for you)."""
+    sections: List[dict] = []
+
+    # 1. Try YouTube TVHTML5 with OAuth Bearer (natively authorized for Google Device OAuth tokens!)
+    if oauth_token:
+        for browse_id, default_title in (
+            ("FEtopics_music", "Âm nhạc dành cho bạn"),
+            ("FEwhat_to_watch", "Đề xuất từ YouTube của bạn"),
+        ):
+            try:
+                tv_data = await post_innertube(
+                    "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                    "https://www.youtube.com",
+                    "TVHTML5",
+                    "7.20250602.08.00",
+                    {"browseId": browse_id},
+                    oauth_token=oauth_token,
+                )
+                # If on FEwhat_to_watch and a Music chip token exists, fetch the Music-filtered feed
+                if browse_id == "FEwhat_to_watch":
+                    chip_tok = _extract_music_chip_token(tv_data)
+                    if chip_tok:
+                        chip_data = await post_innertube(
+                            "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                            "https://www.youtube.com",
+                            "TVHTML5",
+                            "7.20250602.08.00",
+                            {"continuation": chip_tok},
+                            oauth_token=oauth_token,
+                        )
+                        chip_secs = _parse_video_sections(chip_data, "Âm nhạc dành cho bạn")
+                        if chip_secs:
+                            sections = _merge_sections(sections, chip_secs)
+                            break
+                tv_secs = _parse_video_sections(tv_data, default_title)
+                if tv_secs:
+                    sections = _merge_sections(sections, tv_secs)
+                    if browse_id == "FEtopics_music" and len(sections) >= 2:
+                        break
+            except Exception:
+                continue
+
+    # 2. Also try WEB FEwhat_to_watch -> Music chip continuation when cookie or oauth is present
+    if len(sections) < 2 and (cookie_header or oauth_token):
+        try:
+            web_home = await post_innertube(
+                "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                "https://www.youtube.com",
+                "WEB",
+                "2.20250602.01.00",
+                {"browseId": "FEwhat_to_watch"},
+                cookie_header=cookie_header,
+                oauth_token=oauth_token,
+            )
+            chip_tok = _extract_music_chip_token(web_home)
+            if chip_tok:
+                web_music = await post_innertube(
+                    "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                    "https://www.youtube.com",
+                    "WEB",
+                    "2.20250602.01.00",
+                    {"continuation": chip_tok},
+                    cookie_header=cookie_header,
+                    oauth_token=oauth_token,
+                )
+                web_secs = _parse_video_sections(web_music, "Âm nhạc dành cho bạn")
+                if web_secs:
+                    sections = _merge_sections(sections, web_secs)
+        except Exception:
+            pass
+
+    return sections
+
+
 async def fetch_initial_home(
     mode: str = "music",
     cookie_header: Optional[str] = None,
@@ -1846,6 +2007,20 @@ async def fetch_initial_home(
     cookie_expired = False
 
     if active_oauth:
+        # 1. Fetch YouTube Home -> Music tab personalized feed (My Mix, Mix - ..., Artist mixes for you)
+        if mode == "music":
+            try:
+                yt_music_chip_secs = await fetch_youtube_music_chip_home(
+                    oauth_token=active_oauth,
+                    cookie_header=norm_cookie,
+                )
+                if yt_music_chip_secs:
+                    personalized = True
+                    merged = _merge_sections(merged, yt_music_chip_secs)
+            except Exception:
+                pass
+
+        # 2. Supplement with liked music, personal playlists & subscribed channels
         try:
             user_sections = await fetch_oauth_user_sections(active_oauth)
             personalized = True
