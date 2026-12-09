@@ -298,25 +298,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </div>
                 </div>
                 <div className="settings-divider" />
-                <button
-                  type="button"
-                  className="settings-btn-row"
-                  onClick={() => {
-                    onAuthChanged({
-                      loggedIn: true,
-                      connected: true,
-                      accountName: youtubeAccountName,
-                      accountEmail: youtubeAccountEmail,
-                      accountAvatar: youtubeAccountAvatar,
-                      expired: false,
-                    });
-                    onShowToast('Đang tải lại đề xuất cá nhân hóa cho Trang chủ...');
-                  }}
-                >
-                  <RefreshCw size={17} className="accent-text" />
-                  <span>Làm mới đề xuất Trang chủ</span>
-                </button>
-                <div className="settings-divider" />
                 <button type="button" className="settings-btn-row danger-text" onClick={handleLogout}>
                   <LogOut size={17} />
                   <span>Đăng xuất</span>

@@ -1,13 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   CheckCircle2,
   ListFilter,
   ListMusic,
   Loader2,
   MoreHorizontal,
   Play,
-  RefreshCw,
   Sparkles,
   UserPlus,
   WifiOff,
@@ -18,6 +18,7 @@ import {
   fetchHomeFeed,
   fetchRemotePlaylistTracks,
   getCachedHomeFeed,
+  invalidateClientHomeCache,
   prefetchTrackStreams,
 } from '../services/api';
 import {
@@ -63,12 +64,19 @@ export const HomePage: React.FC<HomePageProps> = ({
     () => Boolean(getCachedHomeFeed('music')?.personalized ?? isYoutubeLoggedIn)
   );
   const [isLoading, setIsLoading] = useState(() => !getCachedHomeFeed('music'));
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [pullDistance, setPullDistance] = useState(0);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [quickPlayingId, setQuickPlayingId] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [bannerDismissed, setBannerDismissed] = useState(false);
 
+  const pageRef = useRef<HTMLDivElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const pullStartYRef = useRef<number | null>(null);
+  const pullDistanceRef = useRef(0);
+  const isRefreshingRef = useRef(false);
+  isRefreshingRef.current = isRefreshing;
 
   const loadInitial = useCallback(
     async (showLoader = true, forceRefresh = false) => {
@@ -99,6 +107,81 @@ export const HomePage: React.FC<HomePageProps> = ({
     },
     [feedMode, onSessionExpired]
   );
+
+  const triggerPullRefresh = useCallback(async () => {
+    if (isRefreshingRef.current) return;
+    setIsRefreshing(true);
+    invalidateClientHomeCache();
+    try {
+      await loadInitial(false, true);
+    } finally {
+      setIsRefreshing(false);
+      setPullDistance(0);
+      pullDistanceRef.current = 0;
+    }
+  }, [loadInitial]);
+
+  useEffect(() => {
+    const scrollEl = pageRef.current?.closest('.app-main') as HTMLElement | null;
+    if (!scrollEl) return;
+
+    const PTR_THRESHOLD = 52;
+    const PTR_MAX = 82;
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (isRefreshingRef.current || e.touches.length !== 1) return;
+      if (scrollEl.scrollTop <= 2) {
+        pullStartYRef.current = e.touches[0].clientY;
+      } else {
+        pullStartYRef.current = null;
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (pullStartYRef.current === null || isRefreshingRef.current) return;
+      if (scrollEl.scrollTop > 2) {
+        pullStartYRef.current = null;
+        if (pullDistanceRef.current > 0) {
+          pullDistanceRef.current = 0;
+          setPullDistance(0);
+        }
+        return;
+      }
+      const dy = e.touches[0].clientY - pullStartYRef.current;
+      if (dy > 6) {
+        const damped = Math.min(PTR_MAX, (dy - 6) * 0.48);
+        pullDistanceRef.current = damped;
+        setPullDistance(damped);
+      } else if (pullDistanceRef.current > 0) {
+        pullDistanceRef.current = 0;
+        setPullDistance(0);
+      }
+    };
+
+    const onTouchEnd = () => {
+      if (pullStartYRef.current === null) return;
+      pullStartYRef.current = null;
+      if (pullDistanceRef.current >= PTR_THRESHOLD && !isRefreshingRef.current) {
+        setPullDistance(48);
+        pullDistanceRef.current = 48;
+        void triggerPullRefresh();
+      } else {
+        pullDistanceRef.current = 0;
+        setPullDistance(0);
+      }
+    };
+
+    scrollEl.addEventListener('touchstart', onTouchStart, { passive: true });
+    scrollEl.addEventListener('touchmove', onTouchMove, { passive: true });
+    scrollEl.addEventListener('touchend', onTouchEnd, { passive: true });
+    scrollEl.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    return () => {
+      scrollEl.removeEventListener('touchstart', onTouchStart);
+      scrollEl.removeEventListener('touchmove', onTouchMove);
+      scrollEl.removeEventListener('touchend', onTouchEnd);
+      scrollEl.removeEventListener('touchcancel', onTouchEnd);
+    };
+  }, [triggerPullRefresh]);
 
   useEffect(() => {
     const cached = getCachedHomeFeed(feedMode);
@@ -193,7 +276,38 @@ export const HomePage: React.FC<HomePageProps> = ({
   };
 
   return (
-    <div className="page-container">
+    <div ref={pageRef} className="page-container">
+      {/* Native Pull-to-Refresh Indicator */}
+      <div
+        className={`ptr-indicator ${isRefreshing ? 'is-refreshing' : ''}`}
+        style={{
+          height: isRefreshing ? 46 : pullDistance > 0 ? Math.round(pullDistance) : 0,
+          opacity: isRefreshing ? 1 : Math.min(1, pullDistance / 40),
+        }}
+        aria-live="polite"
+      >
+        <div className="ptr-pill">
+          {isRefreshing ? (
+            <>
+              <Loader2 size={15} className="spin accent-text" />
+              <span>Đang làm mới đề xuất...</span>
+            </>
+          ) : (
+            <>
+              <ArrowDown
+                size={15}
+                className="accent-text"
+                style={{
+                  transform: pullDistance >= 52 ? 'rotate(180deg)' : 'rotate(0deg)',
+                  transition: 'transform 0.18s ease',
+                }}
+              />
+              <span>{pullDistance >= 52 ? 'Thả tay để làm mới' : 'Kéo xuống để làm mới'}</span>
+            </>
+          )}
+        </div>
+      </div>
+
       <header className="page-top-header">
         <h1>Trang chủ</h1>
         <div className="header-actions">
@@ -206,15 +320,6 @@ export const HomePage: React.FC<HomePageProps> = ({
           >
             <ListFilter size={15} />
             <span>{filterMode === 'playlistsOnly' ? 'Playlist & Mix' : 'Tất cả'}</span>
-          </button>
-
-          <button
-            type="button"
-            className="icon-hit-btn"
-            onClick={() => loadInitial(true, true)}
-            aria-label="Làm mới Trang chủ"
-          >
-            <RefreshCw size={18} className={isLoading ? 'spin' : ''} />
           </button>
 
           {isYoutubeLoggedIn && (
@@ -243,14 +348,6 @@ export const HomePage: React.FC<HomePageProps> = ({
           <span style={{ flex: 1, color: 'rgba(255,255,255,0.92)', fontWeight: 500 }}>
             Đề xuất cá nhân hóa từ YouTube{youtubeAccountName ? ` • ${youtubeAccountName}` : ''}
           </span>
-          <button
-            type="button"
-            className="text-btn accent-text"
-            style={{ fontSize: 12, padding: '2px 6px' }}
-            onClick={() => loadInitial(true, true)}
-          >
-            Làm mới
-          </button>
         </div>
       )}
 

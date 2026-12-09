@@ -229,6 +229,32 @@ button:disabled {
   padding: calc(10px + var(--safe-top)) 16px 24px;
 }
 
+/* Native Pull-to-Refresh indicator */
+.ptr-indicator {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  transition: height 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
+}
+
+.ptr-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  border-radius: 9999px;
+  background: var(--lg-pill-bg);
+  backdrop-filter: var(--lg-blur-bar);
+  -webkit-backdrop-filter: var(--lg-blur-bar);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-shadow-surface);
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.9);
+  white-space: nowrap;
+}
+
 .page-top-header {
   display: flex;
   align-items: center;
