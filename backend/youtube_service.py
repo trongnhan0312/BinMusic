@@ -275,33 +275,66 @@ def _is_innertube_logged_out(data: Dict[str, Any]) -> Optional[bool]:
     return None
 
 
-def _extract_account_name(node: Any) -> Optional[str]:
+def _extract_account_profile(node: Any) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Extracts (name, email_or_handle, avatar_url) from InnerTube account_menu / accounts_list responses."""
     if isinstance(node, dict):
-        header = node.get("activeAccountHeaderRenderer")
+        header = node.get("activeAccountHeaderRenderer") or node.get("accountItemRenderer")
         if isinstance(header, dict):
             name = extract_text(header.get("accountName"))
-            if name:
-                return name
+            email = (
+                extract_text(header.get("email"))
+                or extract_text(header.get("channelHandle"))
+                or extract_text(header.get("accountByline"))
+            )
+            avatar = None
+            photo = header.get("accountPhoto") or {}
+            thumbs = photo.get("thumbnails") if isinstance(photo, dict) else None
+            if isinstance(thumbs, list) and thumbs:
+                for t in reversed(thumbs):
+                    if isinstance(t, dict) and t.get("url"):
+                        avatar = str(t["url"])
+                        break
+            if name or avatar or email:
+                return name, email, avatar
         for val in node.values():
-            found = _extract_account_name(val)
-            if found:
+            found = _extract_account_profile(val)
+            if any(found):
                 return found
     elif isinstance(node, list):
         for elem in node:
-            found = _extract_account_name(elem)
-            if found:
+            found = _extract_account_profile(elem)
+            if any(found):
                 return found
-    return None
+    return None, None, None
+
+
+def _extract_account_name(node: Any) -> Optional[str]:
+    name, _, _ = _extract_account_profile(node)
+    return name
 
 
 async def fetch_google_user_profile(oauth_token: str) -> dict:
-    """Fetches Google userinfo (name, email, avatar) + YouTube channel fallback using OAuth Bearer token."""
+    """Fetches Google/YouTube profile (name, email, avatar) via InnerTube account_menu + Google APIs."""
     token = (oauth_token or "").strip()
     if not token:
         return {"valid": False, "expired": False, "name": None, "email": None, "avatar": None}
 
     headers = {"Authorization": f"Bearer {token}"}
     client = _get_yt_http_client()
+
+    async def _get_innertube_account(url: str, origin: str, client_name: str, client_ver: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        try:
+            data = await post_innertube(
+                url,
+                origin,
+                client_name,
+                client_ver,
+                {"deviceTheme": "DEVICE_THEME_SUPPORTED"},
+                oauth_token=token,
+            )
+            return _extract_account_profile(data)
+        except Exception:
+            return None, None, None
 
     async def _get_userinfo() -> Tuple[int, dict]:
         try:
@@ -326,11 +359,26 @@ async def fetch_google_user_profile(oauth_token: str) -> dict:
         except Exception:
             return 0, {}
 
-    (ui_code, ui_data), (ch_code, ch_data) = await asyncio.gather(_get_userinfo(), _get_yt_channel())
+    (yt_prof, ytm_prof, (ui_code, ui_data), (ch_code, ch_data)) = await asyncio.gather(
+        _get_innertube_account(
+            "https://www.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false",
+            "https://www.youtube.com",
+            "WEB",
+            "2.20250602.01.00",
+        ),
+        _get_innertube_account(
+            "https://music.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false",
+            "https://music.youtube.com",
+            "WEB_REMIX",
+            "1.20250602.01.00",
+        ),
+        _get_userinfo(),
+        _get_yt_channel(),
+    )
 
-    name = ui_data.get("name") or ui_data.get("given_name")
-    email = ui_data.get("email")
-    avatar = ui_data.get("picture")
+    name = ui_data.get("name") or ui_data.get("given_name") or yt_prof[0] or ytm_prof[0]
+    email = ui_data.get("email") or yt_prof[1] or ytm_prof[1]
+    avatar = ui_data.get("picture") or yt_prof[2] or ytm_prof[2]
 
     ch_items = ch_data.get("items") or []
     if ch_items and isinstance(ch_items[0], dict):
@@ -341,7 +389,7 @@ async def fetch_google_user_profile(oauth_token: str) -> dict:
             thumbs = snip.get("thumbnails") or {}
             avatar = (thumbs.get("default") or thumbs.get("medium") or {}).get("url")
 
-    if ui_code == 200 or ch_code == 200:
+    if ui_code == 200 or ch_code == 200 or any(yt_prof) or any(ytm_prof):
         return {
             "valid": True,
             "expired": False,
@@ -350,7 +398,7 @@ async def fetch_google_user_profile(oauth_token: str) -> dict:
             "avatar": avatar,
         }
 
-    # Final lightweight fallback via Google tokeninfo (handles accounts without a YouTube channel or missing userinfo scope)
+    # Final lightweight fallback via Google tokeninfo
     try:
         ti = await client.get(
             "https://oauth2.googleapis.com/tokeninfo",
@@ -1736,6 +1784,7 @@ async def fetch_home_page(
             "2.20250602.01.00",
             extra,
             cookie_header=norm_cookie,
+            oauth_token=oauth_token,
         )
         logged_out = _is_innertube_logged_out(data)
         cookie_expired = bool(norm_cookie and logged_out is True)
@@ -1760,6 +1809,7 @@ async def fetch_home_page(
         "1.20250602.01.00",
         extra,
         cookie_header=norm_cookie,
+        oauth_token=oauth_token,
     )
     logged_out = _is_innertube_logged_out(data)
     cookie_expired = bool(norm_cookie and logged_out is True)
