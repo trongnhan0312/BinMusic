@@ -7,9 +7,10 @@ interface LyricsPanelProps {
   track: Track;
   currentTime: number;
   isPlaying: boolean;
+  isActivePage: boolean;
   isAudioLoading?: boolean;
   audioDuration?: number;
-  playbackRate: number;
+  getExactCurrentTime: () => number;
   onSeek: (time: number) => void;
 }
 
@@ -17,17 +18,20 @@ export const LyricsPanel: React.FC<LyricsPanelProps> = ({
   track,
   currentTime,
   isPlaying,
+  isActivePage,
   isAudioLoading = false,
   audioDuration = 0,
-  playbackRate,
+  getExactCurrentTime,
   onSeek,
 }) => {
   const [lyrics, setLyrics] = useState<TrackLyrics | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [smoothTime, setSmoothTime] = useState(currentTime);
 
-  const lastSyncRef = useRef({ time: currentTime, stamp: performance.now() });
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const getExactTimeRef = useRef(getExactCurrentTime);
+  getExactTimeRef.current = getExactCurrentTime;
 
   const resolvedMode: 'synced' | 'plain' | 'none' = useMemo(() => {
     if (!lyrics) return 'none';
@@ -36,19 +40,25 @@ export const LyricsPanel: React.FC<LyricsPanelProps> = ({
     return 'synced';
   }, [lyrics]);
 
+  // Keep synced immediately on seek / pause / track change
   useEffect(() => {
-    lastSyncRef.current = { time: currentTime, stamp: performance.now() };
-    setSmoothTime(currentTime);
-  }, [currentTime, isPlaying, isAudioLoading]);
+    setSmoothTime(getExactTimeRef.current());
+  }, [currentTime, isPlaying, isAudioLoading, track.videoID]);
 
+  // Read exact hardware <audio>.currentTime via rAF (zero interpolation drift, only while Lyrics tab is visible)
   useEffect(() => {
-    if (resolvedMode !== 'synced' || !isPlaying || isAudioLoading) return;
-    const id = window.setInterval(() => {
-      const elapsed = Math.min(0.25, (performance.now() - lastSyncRef.current.stamp) / 1000);
-      setSmoothTime(lastSyncRef.current.time + elapsed * playbackRate);
-    }, 60);
-    return () => window.clearInterval(id);
-  }, [resolvedMode, isPlaying, isAudioLoading, playbackRate]);
+    if (!isActivePage || resolvedMode !== 'synced' || !isPlaying || isAudioLoading) return;
+    let rafId: number | null = null;
+    const tick = () => {
+      const exact = getExactTimeRef.current();
+      setSmoothTime((prev) => (Math.abs(prev - exact) >= 0.02 ? exact : prev));
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [isActivePage, resolvedMode, isPlaying, isAudioLoading]);
 
   const queryDuration = track.duration > 0 ? track.duration : Math.round(audioDuration);
 
@@ -85,13 +95,26 @@ export const LyricsPanel: React.FC<LyricsPanelProps> = ({
     return matched;
   }, [resolvedMode, lyrics, smoothTime]);
 
+  // Scroll ONLY vertically inside .lyrics-scroll and ONLY when user is viewing the Lyrics page
+  // (NEVER call scrollIntoView, which would hijack the horizontal .fp-pager and auto-switch away from Artwork!)
   useEffect(() => {
-    if (resolvedMode !== 'synced' || activeIndex < 0) return;
+    if (!isActivePage || resolvedMode !== 'synced' || activeIndex < 0) return;
+    const container = scrollContainerRef.current;
     const el = lineRefs.current[activeIndex];
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-  }, [resolvedMode, activeIndex]);
+    if (!container || !el) return;
+
+    const containerRect = container.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    const elTopInScroll = elRect.top - containerRect.top + container.scrollTop;
+    const targetTop = Math.max(
+      0,
+      elTopInScroll - container.clientHeight * 0.5 + elRect.height * 0.5
+    );
+    container.scrollTo({
+      top: targetTop,
+      behavior: 'smooth',
+    });
+  }, [isActivePage, resolvedMode, activeIndex]);
 
   if (isLoading) {
     return (
@@ -159,7 +182,7 @@ export const LyricsPanel: React.FC<LyricsPanelProps> = ({
   }
 
   return (
-    <div className="lyrics-scroll">
+    <div ref={scrollContainerRef} className="lyrics-scroll">
       <div className="lyrics-list">
         {lyrics.lines.map((line, index) => {
           const isActive = index === activeIndex;

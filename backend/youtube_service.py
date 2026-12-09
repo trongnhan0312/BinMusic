@@ -25,7 +25,7 @@ STREAM_CACHE_TTL = 20 * 60  # 20 minutes
 HOME_CACHE_TTL = 5 * 60  # 5 minutes (strictly isolated per guest vs auth_<hash>)
 SUGGESTIONS_CACHE_TTL = 5 * 60  # 5 minutes
 LYRICS_CACHE_TTL = 30 * 60  # 30 minutes
-LYRICS_CACHE_VERSION = "v2"
+LYRICS_CACHE_VERSION = "v3"
 _stream_cache: Dict[str, Tuple[dict, float]] = {}
 _home_cache: Dict[str, Tuple[dict, float]] = {}
 _suggestions_cache: Dict[str, Tuple[List[str], float]] = {}
@@ -2032,7 +2032,30 @@ def _build_word_timings(raw_text: str, start_time: float, end_time: float) -> Tu
     return raw_text, words
 
 
+_LRC_OFFSET_RE = re.compile(r"\[offset\s*:\s*([+-]?\d+)\s*\]", re.IGNORECASE)
+_VIDEO_INTRO_RISK_RE = re.compile(
+    r"(?:\bofficial\s*m/?v\b|\bm/?v\s*official\b|\bofficial\s*(?:music\s*)?video\b|"
+    r"\bmusic\s*video\b|\bmv\b|\blive\b|\bacoustic\b|\bcover\b|\bkaraoke\b|"
+    r"\blyric(?:s)?\s*video\b|\bvisualizer\b|\bextended\b|\bperformance\b)",
+    re.IGNORECASE,
+)
+
+
+def _has_video_intro_risk(title: str, artist: str = "") -> bool:
+    if artist.strip().lower().endswith(" - topic"):
+        return False
+    return bool(_VIDEO_INTRO_RISK_RE.search(_strip_diacritics(title)))
+
+
 def _parse_lrc(lrc: str) -> List[dict]:
+    offset_sec = 0.0
+    off_m = _LRC_OFFSET_RE.search(lrc)
+    if off_m:
+        try:
+            offset_sec = int(off_m.group(1)) / 1000.0
+        except ValueError:
+            offset_sec = 0.0
+
     raw_entries: List[Tuple[float, str]] = []
     for line in lrc.splitlines():
         matches = list(_LINE_TS_RE.finditer(line))
@@ -2042,7 +2065,8 @@ def _parse_lrc(lrc: str) -> List[dict]:
         if not text:
             continue
         for m in matches:
-            raw_entries.append((_parse_ts_groups(m), text))
+            ts = max(0.0, _parse_ts_groups(m) - offset_sec)
+            raw_entries.append((ts, text))
 
     raw_entries.sort(key=lambda x: x[0])
     out: List[dict] = []
@@ -2073,11 +2097,11 @@ def _strip_lrc_to_plain_lines(raw_text: str) -> List[dict]:
     return lines
 
 
-async def _fetch_youtube_manual_captions(video_id: str) -> Optional[List[dict]]:
-    """Checks for creator-uploaded (non-ASR) Vietnamese/English captions on the exact YouTube video."""
+async def _fetch_youtube_manual_captions(video_id: str) -> Tuple[Optional[List[dict]], float]:
+    """Checks for creator-uploaded (non-ASR) Vietnamese/English captions AND exact video duration."""
     valid_vid = validate_video_id(video_id)
     if not valid_vid:
-        return None
+        return None, 0.0
     try:
         data = await post_innertube(
             "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
@@ -2087,7 +2111,13 @@ async def _fetch_youtube_manual_captions(video_id: str) -> Optional[List[dict]]:
             {"videoId": valid_vid},
         )
     except Exception:
-        return None
+        return None, 0.0
+
+    yt_duration = 0.0
+    try:
+        yt_duration = float((data.get("videoDetails") or {}).get("lengthSeconds") or 0)
+    except (TypeError, ValueError):
+        yt_duration = 0.0
 
     tracks = (
         (data.get("captions") or {})
@@ -2096,12 +2126,12 @@ async def _fetch_youtube_manual_captions(video_id: str) -> Optional[List[dict]]:
         or []
     )
     if not isinstance(tracks, list) or not tracks:
-        return None
+        return None, yt_duration
 
     # Keep ONLY manual creator-uploaded captions (exclude auto-generated `kind == "asr"`)
     manual = [t for t in tracks if isinstance(t, dict) and t.get("kind") != "asr" and t.get("baseUrl")]
     if not manual:
-        return None
+        return None, yt_duration
 
     def _lang_rank(track: Dict[str, Any]) -> int:
         lang = str(track.get("languageCode") or "").lower()
@@ -2121,10 +2151,10 @@ async def _fetch_youtube_manual_captions(video_id: str) -> Optional[List[dict]]:
     try:
         resp = await client.get(caption_url, headers={"User-Agent": _USER_AGENT}, timeout=6.0)
         if resp.status_code != 200:
-            return None
+            return None, yt_duration
         payload = resp.json()
     except Exception:
-        return None
+        return None, yt_duration
 
     events = payload.get("events") or []
     raw_entries: List[Tuple[float, float, str]] = []
@@ -2142,7 +2172,7 @@ async def _fetch_youtube_manual_captions(video_id: str) -> Optional[List[dict]]:
         raw_entries.append((start_s, end_s, text))
 
     if len(raw_entries) < 3:
-        return None
+        return None, yt_duration
 
     out: List[dict] = []
     for idx, (start_s, end_s, text) in enumerate(raw_entries):
@@ -2158,7 +2188,7 @@ async def _fetch_youtube_manual_captions(video_id: str) -> Optional[List[dict]]:
                 "words": words,
             }
         )
-    return out
+    return out, yt_duration
 
 
 async def fetch_lyrics(
@@ -2193,10 +2223,24 @@ async def fetch_lyrics(
         )
 
     is_remix = _is_remix_variant(title, artist)
+    has_intro_risk = _has_video_intro_risk(title, artist)
+    effective_duration = float(duration or 0.0)
 
-    # Step 2: Prefer official manual captions from the exact YouTube video (100% in sync even for Remixes)
+    # Step 2: Prefer official manual captions from the exact YouTube video (100% in sync even for Remixes/MVs)
     if video_id:
-        yt_captions = await _fetch_youtube_manual_captions(video_id)
+        yt_captions, yt_duration = await _fetch_youtube_manual_captions(video_id)
+        if effective_duration <= 0 and yt_duration > 0:
+            effective_duration = yt_duration
+        if _is_mashup_or_long_mix(title, effective_duration):
+            return _cache_and_return(
+                {
+                    "type": "none",
+                    "isSynced": False,
+                    "lines": [],
+                    "source": "BinMusic",
+                    "reason": "Không hỗ trợ lời bài hát cho bản Mix/Nonstop",
+                }
+            )
         if yt_captions:
             return _cache_and_return(
                 {
@@ -2253,21 +2297,21 @@ async def fetch_lyrics(
                 if t_score < 0.75:
                     continue
                 h_dur = float(h.get("duration") or 0)
-                dur_diff = abs(h_dur - duration) if (duration > 0 and h_dur > 0) else 999.0
+                dur_diff = abs(h_dur - effective_duration) if (effective_duration > 0 and h_dur > 0) else 999.0
                 scored_hits.append((t_score, dur_diff, h))
 
             if not scored_hits:
                 continue
 
-            # Sort by best title match first, then closest duration
-            scored_hits.sort(key=lambda item: (-round(item[0], 2), item[1]))
+            # Sort by closest duration among strong title matches so exact audio version wins
+            scored_hits.sort(key=lambda item: (item[1], -round(item[0], 2)))
 
-            # Step 4: Only return synced lyrics if NOT a remix AND duration diff <= 3s
-            if not is_remix:
+            # Step 4: Strict sync guard — NEVER allow synced lyrics when duration is unknown or drifts
+            # Studio/Topic tracks allow <= 1.5s diff; MV/Live/Video tracks (prone to intros) require <= 0.8s
+            max_sync_diff = 0.8 if has_intro_risk else 1.5
+            if not is_remix and effective_duration > 0:
                 for _, dur_diff, hit in scored_hits:
-                    if hit.get("syncedLyrics") and (
-                        (duration > 0 and dur_diff <= 3.0) or duration <= 0
-                    ):
+                    if hit.get("syncedLyrics") and dur_diff <= max_sync_diff:
                         lines = _parse_lrc(hit["syncedLyrics"])
                         if lines:
                             return _cache_and_return(
@@ -2280,7 +2324,8 @@ async def fetch_lyrics(
                                 }
                             )
 
-            # Fallback to clean static plain lyrics (for Remix / SpeedUp / duration diff > 3s)
+            # Fallback to clean static plain lyrics (for Remix / MV intro / duration diff > threshold)
+            scored_hits.sort(key=lambda item: (-round(item[0], 2), item[1]))
             best_hit = scored_hits[0][2]
             raw_plain = best_hit.get("plainLyrics") or best_hit.get("syncedLyrics") or ""
             plain_lines = _strip_lrc_to_plain_lines(raw_plain)
@@ -2288,7 +2333,7 @@ async def fetch_lyrics(
                 note = (
                     "Bản phối Remix — hiển thị lời bài hát"
                     if is_remix
-                    else "Hiển thị lời bài hát"
+                    else ("Hiển thị lời bài hát (bản MV/Video)" if has_intro_risk else "Hiển thị lời bài hát")
                 )
                 return _cache_and_return(
                     {

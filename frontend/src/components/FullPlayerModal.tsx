@@ -73,6 +73,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     setSleepTimerEndOfTrack,
     cancelSleepTimer,
     showAirPlayPicker,
+    getAudioElement,
     getAnalyserNode,
   } = usePlayer();
 
@@ -594,9 +595,15 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
                 track={currentTrack}
                 currentTime={currentTime}
                 isPlaying={isPlaying}
+                isActivePage={centerPage === 1}
                 isAudioLoading={isLoading || isBuffering}
                 audioDuration={duration}
-                playbackRate={playbackRate}
+                getExactCurrentTime={() => {
+                  const audio = getAudioElement();
+                  return audio && Number.isFinite(audio.currentTime)
+                    ? audio.currentTime
+                    : currentTime;
+                }}
                 onSeek={seek}
               />
             </div>
