@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronRight,
@@ -50,6 +50,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   // Google Device Login state
   const [deviceLoading, setDeviceLoading] = useState(false);
+  const [devicePollingNow, setDevicePollingNow] = useState(false);
   const [deviceError, setDeviceError] = useState<string | null>(null);
   const [deviceInfo, setDeviceInfo] = useState<{
     device_code: string;
@@ -57,6 +58,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     verification_url: string;
     interval: number;
   } | null>(null);
+
+  const onAuthChangedRef = useRef(onAuthChanged);
+  const onShowToastRef = useRef(onShowToast);
+  const pollInFlightRef = useRef(false);
+  onAuthChangedRef.current = onAuthChanged;
+  onShowToastRef.current = onShowToast;
 
   // Backend state
   const [apiUrl, setApiUrl] = useState(() => {
@@ -85,44 +92,78 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   };
 
-  useEffect(() => {
-    if (!showLoginModal || !deviceInfo?.device_code) return;
-    const timer = window.setInterval(async () => {
-      try {
-        const res = await pollYouTubeDeviceLogin(deviceInfo.device_code);
-        if (res.status === 'authorized' && res.access_token) {
-          const name = res.user?.name ?? null;
-          const email = res.user?.email ?? null;
-          const avatar = res.user?.avatar ?? null;
-          saveYouTubeOAuth({
-            access_token: res.access_token,
-            refresh_token: res.refresh_token,
-            expires_in: res.expires_in,
-            name,
-            email,
-            avatar,
-          });
-          setShowLoginModal(false);
-          setDeviceInfo(null);
-          onAuthChanged({
-            loggedIn: true,
-            connected: true,
-            accountName: name,
-            accountEmail: email,
-            accountAvatar: avatar,
-            expired: false,
-          });
-          onShowToast(name ? `Đã kết nối YouTube (${name})` : 'Đăng nhập Google thành công!');
-        } else if (res.status === 'error') {
-          setDeviceError(res.error || 'Mã hết hạn hoặc bị từ chối.');
-        }
-      } catch {
-        // ignore transient poll errors
+  const pollDeviceOnce = useCallback(async (code: string, showSpinner = false) => {
+    if (!code || pollInFlightRef.current) return;
+    pollInFlightRef.current = true;
+    if (showSpinner) setDevicePollingNow(true);
+    try {
+      const res = await pollYouTubeDeviceLogin(code);
+      if (res.status === 'authorized' && res.access_token) {
+        const name = res.user?.name ?? null;
+        const email = res.user?.email ?? null;
+        const avatar = res.user?.avatar ?? null;
+        saveYouTubeOAuth({
+          access_token: res.access_token,
+          refresh_token: res.refresh_token,
+          expires_in: res.expires_in,
+          name,
+          email,
+          avatar,
+        });
+        setShowLoginModal(false);
+        setDeviceInfo(null);
+        setDeviceError(null);
+        onAuthChangedRef.current({
+          loggedIn: true,
+          connected: true,
+          accountName: name,
+          accountEmail: email,
+          accountAvatar: avatar,
+          expired: false,
+        });
+        onShowToastRef.current(
+          name ? `Đã kết nối YouTube (${name})` : 'Đăng nhập Google thành công!'
+        );
+      } else if (res.status === 'error') {
+        setDeviceError(res.error || 'Mã hết hạn hoặc bị từ chối.');
+      } else if (showSpinner) {
+        onShowToastRef.current('Google chưa xác nhận xong, vui lòng hoàn tất bước nhập mã.');
       }
-    }, deviceInfo.interval * 1000);
+    } catch {
+      // ignore transient poll errors
+    } finally {
+      pollInFlightRef.current = false;
+      if (showSpinner) setDevicePollingNow(false);
+    }
+  }, []);
 
-    return () => window.clearInterval(timer);
-  }, [showLoginModal, deviceInfo, onAuthChanged, onShowToast]);
+  useEffect(() => {
+    const code = deviceInfo?.device_code;
+    const intervalSec = deviceInfo?.interval ?? 5;
+    if (!showLoginModal || !code) return;
+
+    const timer = window.setInterval(() => {
+      void pollDeviceOnce(code, false);
+    }, intervalSec * 1000);
+
+    // Poll immediately when user switches back from Google sign-in tab
+    const onReturn = () => {
+      if (document.visibilityState === 'visible') {
+        void pollDeviceOnce(code, false);
+      }
+    };
+    const onFocus = () => {
+      void pollDeviceOnce(code, false);
+    };
+    document.addEventListener('visibilitychange', onReturn);
+    window.addEventListener('focus', onFocus);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onReturn);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [showLoginModal, deviceInfo?.device_code, deviceInfo?.interval, pollDeviceOnce]);
 
   const handleOpenLoginModal = () => {
     setShowLoginModal(true);
@@ -480,16 +521,28 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {deviceInfo && (
-                  <button
-                    type="button"
-                    className="pill-accent"
-                    style={{ width: '100%' }}
-                    onClick={handleCopyAndOpenGoogle}
-                  >
-                    <Copy size={15} />
-                    <span>Sao chép mã & Mở Google Đăng nhập</span>
-                    <ExternalLink size={14} />
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="pill-accent"
+                      style={{ width: '100%' }}
+                      onClick={handleCopyAndOpenGoogle}
+                    >
+                      <Copy size={15} />
+                      <span>Sao chép mã & Mở Google Đăng nhập</span>
+                      <ExternalLink size={14} />
+                    </button>
+
+                    <button
+                      type="button"
+                      className="pill-secondary"
+                      style={{ width: '100%' }}
+                      onClick={() => pollDeviceOnce(deviceInfo.device_code, true)}
+                      disabled={devicePollingNow}
+                    >
+                      {devicePollingNow ? 'Đang kiểm tra...' : 'Tôi đã xác nhận trên Google'}
+                    </button>
+                  </>
                 )}
 
                 <div className="dialog-actions">
