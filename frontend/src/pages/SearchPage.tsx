@@ -1,12 +1,35 @@
-import React, { useState } from 'react';
-import { Loader2, Search, WifiOff, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { ArrowUpLeft, Clock, History, Loader2, Search, Trash2, WifiOff, X } from 'lucide-react';
 import { TrackRow } from '../components/TrackRow';
 import { usePlayer } from '../context/PlayerContext';
-import { prefetchTrackStreams, searchYouTube } from '../services/api';
+import {
+  PickedSearchItem,
+  addSearchHistory,
+  clearPickedSearchItems,
+  clearSearchHistory,
+  fetchSearchSuggestions,
+  getPickedSearchItems,
+  getSearchHistory,
+  prefetchTrackStreams,
+  recordPickedTrack,
+  removePickedSearchItem,
+  removeSearchHistoryItem,
+  searchYouTube,
+} from '../services/api';
 import { Track } from '../types/music';
 
 interface SearchPageProps {
   onOpenTrackActions: (track: Track) => void;
+}
+
+function pickedItemToTrack(item: PickedSearchItem): Track {
+  return {
+    videoID: item.videoId,
+    title: item.title,
+    channelName: item.artist,
+    duration: item.duration,
+    thumbnailURL: item.thumbnail,
+  };
 }
 
 export const SearchPage: React.FC<SearchPageProps> = ({ onOpenTrackActions }) => {
@@ -18,10 +41,77 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onOpenTrackActions }) =>
   const [hasSearched, setHasSearched] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const performSearch = async (e?: React.FormEvent) => {
-    e?.preventDefault();
+  const [isInputFocused, setIsInputFocused] = useState(false);
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [showSuggestions, setShowSuggestions] = useState(false);
+  const [searchHistory, setSearchHistory] = useState<string[]>(() => getSearchHistory());
+  const [pickedItems, setPickedItems] = useState<PickedSearchItem[]>(() => getPickedSearchItems());
+
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const suggestAbortRef = useRef<AbortController | null>(null);
+  const suggestTimerRef = useRef<number | null>(null);
+
+  // Live debounced (200ms) autocomplete with AbortController
+  useEffect(() => {
     const trimmed = query.trim();
+    if (suggestTimerRef.current !== null) {
+      window.clearTimeout(suggestTimerRef.current);
+      suggestTimerRef.current = null;
+    }
+    suggestAbortRef.current?.abort();
+
+    if (!trimmed || !isInputFocused) {
+      if (!trimmed) {
+        setSuggestions([]);
+      }
+      return;
+    }
+
+    suggestTimerRef.current = window.setTimeout(() => {
+      const controller = new AbortController();
+      suggestAbortRef.current = controller;
+      fetchSearchSuggestions(trimmed, controller.signal)
+        .then((list) => {
+          if (!controller.signal.aborted) {
+            setSuggestions(list);
+            setShowSuggestions(list.length > 0);
+          }
+        })
+        .catch(() => {
+          // ignore aborted or transient suggestion errors
+        });
+    }, 200);
+
+    return () => {
+      if (suggestTimerRef.current !== null) {
+        window.clearTimeout(suggestTimerRef.current);
+        suggestTimerRef.current = null;
+      }
+    };
+  }, [query, isInputFocused]);
+
+  useEffect(() => {
+    return () => {
+      suggestAbortRef.current?.abort();
+      if (suggestTimerRef.current !== null) {
+        window.clearTimeout(suggestTimerRef.current);
+      }
+    };
+  }, []);
+
+  const performSearch = async (e?: React.FormEvent, overrideQuery?: string) => {
+    e?.preventDefault();
+    const trimmed = (overrideQuery ?? query).trim();
     if (!trimmed) return;
+
+    if (overrideQuery !== undefined) {
+      setQuery(trimmed);
+    }
+    setShowSuggestions(false);
+    setIsInputFocused(false);
+    inputRef.current?.blur();
+
+    setSearchHistory(addSearchHistory(trimmed));
     setIsSearching(true);
     setErrorMessage(null);
     setHasSearched(true);
@@ -38,43 +128,124 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onOpenTrackActions }) =>
     }
   };
 
+  const handleClearQuery = () => {
+    setQuery('');
+    setResults([]);
+    setHasSearched(false);
+    setErrorMessage(null);
+    setSuggestions([]);
+    setShowSuggestions(false);
+    setPickedItems(getPickedSearchItems());
+    inputRef.current?.focus();
+  };
+
+  const handleSelectTrack = (track: Track) => {
+    setPickedItems(recordPickedTrack(track));
+    playSingleTrackWithRadio(track);
+  };
+
+  const trimmedQuery = query.trim();
+  const showingSuggestionsPanel =
+    showSuggestions && isInputFocused && trimmedQuery.length > 0 && suggestions.length > 0;
+  const showingHistoryView = !hasSearched && trimmedQuery.length === 0;
+  const hasAnyHistory = searchHistory.length > 0 || pickedItems.length > 0;
+
   return (
     <div className="page-container">
       <header className="page-top-header">
-        <h1>BinMusic</h1>
+        <h1>Tìm kiếm</h1>
       </header>
 
-      <form className="search-bar-form" onSubmit={performSearch}>
-        <div className="search-input-wrap">
-          <Search size={17} className="muted-icon shrink-0" />
-          <input
-            type="search"
-            className="search-input"
-            placeholder="Tìm bài hát hoặc dán link YouTube..."
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              if (!e.target.value.trim()) setErrorMessage(null);
-            }}
-            enterKeyHint="search"
-          />
-          {query && (
-            <button
-              type="button"
-              className="icon-hit-btn-sm"
-              onClick={() => setQuery('')}
-              aria-label="Xóa từ khóa"
-            >
-              <X size={16} />
+      <div className="search-box-container">
+        <form className="search-bar-form" onSubmit={(e) => performSearch(e)}>
+          <div className="search-input-wrap">
+            <Search size={17} className="muted-icon shrink-0" />
+            <input
+              ref={inputRef}
+              type="search"
+              className="search-input"
+              placeholder="Tìm bài hát, nghệ sĩ hoặc dán link YouTube..."
+              value={query}
+              onFocus={() => {
+                setIsInputFocused(true);
+                if (query.trim().length > 0 && suggestions.length > 0) {
+                  setShowSuggestions(true);
+                }
+              }}
+              onBlur={() => {
+                // Delay blur slightly so clicks on suggestions register first
+                window.setTimeout(() => {
+                  setIsInputFocused(false);
+                  setShowSuggestions(false);
+                }, 160);
+              }}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setQuery(nextVal);
+                if (!nextVal.trim()) {
+                  setResults([]);
+                  setHasSearched(false);
+                  setErrorMessage(null);
+                  setSuggestions([]);
+                  setShowSuggestions(false);
+                  setPickedItems(getPickedSearchItems());
+                } else {
+                  setShowSuggestions(true);
+                }
+              }}
+              enterKeyHint="search"
+            />
+            {query && (
+              <button
+                type="button"
+                className="icon-hit-btn-sm"
+                onClick={handleClearQuery}
+                aria-label="Xóa từ khóa"
+              >
+                <X size={16} />
+              </button>
+            )}
+          </div>
+          {trimmedQuery.length > 0 && (
+            <button type="submit" className="pill-accent" disabled={isSearching}>
+              Tìm
             </button>
           )}
-        </div>
-        {query.trim().length > 0 && (
-          <button type="submit" className="pill-accent" disabled={isSearching}>
-            Tìm
-          </button>
+        </form>
+
+        {/* Live Search Autocomplete Dropdown */}
+        {showingSuggestionsPanel && (
+          <div className="search-suggestions-panel" role="listbox" aria-label="Gợi ý tìm kiếm">
+            {suggestions.map((item) => (
+              <div key={item} className="search-suggestion-row">
+                <button
+                  type="button"
+                  className="search-suggestion-main"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => performSearch(undefined, item)}
+                >
+                  <Search size={15} className="muted-icon shrink-0" />
+                  <span className="truncate">{item}</span>
+                </button>
+                <button
+                  type="button"
+                  className="icon-hit-btn-sm"
+                  aria-label={`Điền nhanh "${item}"`}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setQuery(item);
+                    setIsInputFocused(true);
+                    setShowSuggestions(true);
+                    inputRef.current?.focus();
+                  }}
+                >
+                  <ArrowUpLeft size={16} />
+                </button>
+              </div>
+            ))}
+          </div>
         )}
-      </form>
+      </div>
 
       {isSearching ? (
         <div className="center-state">
@@ -90,24 +261,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onOpenTrackActions }) =>
             Thử lại
           </button>
         </div>
-      ) : results.length === 0 ? (
-        <div className="center-state">
-          {hasSearched ? (
-            <>
-              <Search size={36} className="muted-icon" />
-              <h3>Không có kết quả cho "{query}"</h3>
-            </>
-          ) : (
-            <>
-              <img src="/icons/icon-192.png" alt="BinMusic" className="brand-hero-logo" />
-              <h3>BinMusic</h3>
-              <p>
-                Nghe nhạc YouTube không quảng cáo, lời bài hát đồng bộ và nghe offline mọi lúc.
-              </p>
-            </>
-          )}
-        </div>
-      ) : (
+      ) : results.length > 0 ? (
         <div className="track-list-wrap">
           {results.map((track) => (
             <TrackRow
@@ -115,10 +269,120 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onOpenTrackActions }) =>
               track={track}
               isCurrentTrack={currentTrack?.videoID === track.videoID}
               isPlaying={isPlaying}
-              onSelect={() => playSingleTrackWithRadio(track)}
+              onSelect={() => handleSelectTrack(track)}
               onMoreClick={() => onOpenTrackActions(track)}
             />
           ))}
+        </div>
+      ) : hasSearched ? (
+        <div className="center-state">
+          <Search size={36} className="muted-icon" />
+          <h3>Không có kết quả cho "{query}"</h3>
+        </div>
+      ) : showingHistoryView && hasAnyHistory ? (
+        <div className="search-history-stack">
+          {/* Recent Search Queries */}
+          {searchHistory.length > 0 && (
+            <section className="search-history-section">
+              <div className="search-section-header">
+                <span className="search-section-title">
+                  <Clock size={14} className="accent-text" />
+                  <span>Tìm kiếm gần đây</span>
+                </span>
+                <button
+                  type="button"
+                  className="text-btn muted-icon"
+                  style={{ fontSize: 12 }}
+                  onClick={() => {
+                    clearSearchHistory();
+                    setSearchHistory([]);
+                  }}
+                >
+                  Xóa tất cả
+                </button>
+              </div>
+
+              <div className="search-history-chips">
+                {searchHistory.map((term) => (
+                  <div key={term} className="search-history-chip">
+                    <button
+                      type="button"
+                      className="search-history-chip-text"
+                      onClick={() => performSearch(undefined, term)}
+                    >
+                      <span className="truncate">{term}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="search-history-chip-del"
+                      aria-label={`Xóa "${term}"`}
+                      onClick={() => setSearchHistory(removeSearchHistoryItem(term))}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Recently Picked Videos & Songs */}
+          {pickedItems.length > 0 && (
+            <section className="search-history-section">
+              <div className="search-section-header">
+                <span className="search-section-title">
+                  <History size={14} className="accent-text" />
+                  <span>Video & bài hát đã chọn</span>
+                </span>
+                <button
+                  type="button"
+                  className="text-btn muted-icon"
+                  style={{ fontSize: 12 }}
+                  onClick={() => {
+                    clearPickedSearchItems();
+                    setPickedItems([]);
+                  }}
+                >
+                  Xóa lịch sử
+                </button>
+              </div>
+
+              <div className="track-list-wrap">
+                {pickedItems.map((item) => {
+                  const track = pickedItemToTrack(item);
+                  return (
+                    <TrackRow
+                      key={item.videoId}
+                      track={track}
+                      isCurrentTrack={currentTrack?.videoID === track.videoID}
+                      isPlaying={isPlaying}
+                      onSelect={() => handleSelectTrack(track)}
+                      onMoreClick={() => onOpenTrackActions(track)}
+                      trailing={
+                        <button
+                          type="button"
+                          className="icon-hit-btn-sm"
+                          aria-label={`Xóa ${track.title} khỏi lịch sử`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPickedItems(removePickedSearchItem(item.videoId));
+                          }}
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      }
+                    />
+                  );
+                })}
+              </div>
+            </section>
+          )}
+        </div>
+      ) : (
+        <div className="center-state">
+          <img src="/icons/icon-192.png" alt="BinMusic" className="brand-hero-logo" />
+          <h3>BinMusic</h3>
+          <p>Nghe nhạc YouTube không quảng cáo, lời bài hát đồng bộ và nghe offline mọi lúc.</p>
         </div>
       )}
     </div>

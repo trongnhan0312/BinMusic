@@ -403,6 +403,133 @@ export async function searchYouTube(query: string): Promise<Track[]> {
   return data.tracks ?? [];
 }
 
+export async function fetchSearchSuggestions(
+  query: string,
+  signal?: AbortSignal
+): Promise<string[]> {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  const params = new URLSearchParams({ q: trimmed, hl: 'vi', gl: 'VN' });
+  const data = await fetchJson<{ suggestions: string[] }>(
+    `/search/suggestions?${params.toString()}`,
+    { signal }
+  );
+  return Array.isArray(data.suggestions) ? data.suggestions : [];
+}
+
+export const SEARCH_HISTORY_KEY = 'binmusic_search_history_v1';
+export const PICKED_ITEMS_KEY = 'binmusic_picked_items_v1';
+
+export interface PickedSearchItem {
+  videoId: string;
+  title: string;
+  artist: string;
+  thumbnail: string;
+  duration: number;
+  isVideo: boolean;
+}
+
+export function getSearchHistory(): string[] {
+  try {
+    const raw = localStorage.getItem(SEARCH_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).slice(0, 15)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function addSearchHistory(query: string): string[] {
+  const trimmed = query.trim();
+  if (!trimmed) return getSearchHistory();
+  const prev = getSearchHistory();
+  const lower = trimmed.toLowerCase();
+  const next = [trimmed, ...prev.filter((item) => item.toLowerCase() !== lower)].slice(0, 15);
+  try {
+    localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota
+  }
+  return next;
+}
+
+export function removeSearchHistoryItem(query: string): string[] {
+  const lower = query.trim().toLowerCase();
+  const next = getSearchHistory().filter((item) => item.toLowerCase() !== lower);
+  try {
+    localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+export function clearSearchHistory(): void {
+  try {
+    localStorage.removeItem(SEARCH_HISTORY_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function getPickedSearchItems(): PickedSearchItem[] {
+  try {
+    const raw = localStorage.getItem(PICKED_ITEMS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is PickedSearchItem =>
+          Boolean(item) && typeof item.videoId === 'string' && typeof item.title === 'string'
+      )
+      .slice(0, 20);
+  } catch {
+    return [];
+  }
+}
+
+export function recordPickedTrack(track: Track, isVideo = false): PickedSearchItem[] {
+  if (!track?.videoID) return getPickedSearchItems();
+  const entry: PickedSearchItem = {
+    videoId: track.videoID,
+    title: track.title,
+    artist: track.channelName || 'YouTube',
+    thumbnail: track.thumbnailURL || `https://i.ytimg.com/vi/${track.videoID}/hqdefault.jpg`,
+    duration: Number(track.duration) || 0,
+    isVideo: Boolean(isVideo || (track.duration > 480)),
+  };
+  const prev = getPickedSearchItems();
+  const next = [entry, ...prev.filter((item) => item.videoId !== entry.videoId)].slice(0, 20);
+  try {
+    localStorage.setItem(PICKED_ITEMS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+export function removePickedSearchItem(videoId: string): PickedSearchItem[] {
+  const next = getPickedSearchItems().filter((item) => item.videoId !== videoId);
+  try {
+    localStorage.setItem(PICKED_ITEMS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+export function clearPickedSearchItems(): void {
+  try {
+    localStorage.removeItem(PICKED_ITEMS_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 export async function fetchYouTubeAuthStatus(): Promise<YouTubeAuthStatus> {
   return fetchJson<YouTubeAuthStatus>('/auth/youtube/status');
 }

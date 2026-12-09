@@ -3,6 +3,7 @@ import {
   abortPendingPrefetches,
   fetchRadioTracks,
   getAudioStreamProxyUrl,
+  recordPickedTrack,
 } from '../services/api';
 import { detachTrack } from '../services/libraryStore';
 import { getOfflineBlobUrl, hasOfflineTrackSync } from '../services/offlineStore';
@@ -527,6 +528,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       radioAbortRef.current = controller;
 
       const detached = detachTrack(track);
+      recordPickedTrack(detached);
       const nextQueue = [detached];
       queueRef.current = nextQueue;
       historyRef.current = [];

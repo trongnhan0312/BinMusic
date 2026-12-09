@@ -50,6 +50,7 @@ try:
         fetch_lyrics,
         fetch_radio_tracks,
         fetch_remote_playlist_tracks,
+        fetch_search_suggestions,
         normalize_cookie_header,
         poll_youtube_device_login,
         refresh_youtube_oauth_token,
@@ -89,6 +90,7 @@ except ImportError:
         fetch_lyrics,
         fetch_radio_tracks,
         fetch_remote_playlist_tracks,
+        fetch_search_suggestions,
         normalize_cookie_header,
         poll_youtube_device_login,
         refresh_youtube_oauth_token,
@@ -817,6 +819,16 @@ async def api_search(q: str = Query(..., min_length=1)) -> dict:
         return {"tracks": tracks}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Search failed: {exc}") from exc
+
+
+@protected_router.get("/search/suggestions")
+async def api_search_suggestions(
+    q: str = Query(..., min_length=1),
+    hl: str = Query("vi"),
+    gl: str = Query("VN"),
+) -> dict:
+    suggestions = await fetch_search_suggestions(q, hl=hl, gl=gl)
+    return {"suggestions": suggestions}
 
 
 @protected_router.get("/home")

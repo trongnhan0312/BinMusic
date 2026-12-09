@@ -23,8 +23,10 @@ _USER_AGENT = (
 
 STREAM_CACHE_TTL = 20 * 60  # 20 minutes
 HOME_CACHE_TTL = 5 * 60  # 5 minutes (strictly isolated per guest vs auth_<hash>)
+SUGGESTIONS_CACHE_TTL = 5 * 60  # 5 minutes
 _stream_cache: Dict[str, Tuple[dict, float]] = {}
 _home_cache: Dict[str, Tuple[dict, float]] = {}
+_suggestions_cache: Dict[str, Tuple[List[str], float]] = {}
 _yt_shared_http_client: Optional[httpx.AsyncClient] = None
 
 
@@ -554,6 +556,7 @@ def invalidate_audio_cache(video_id: str) -> None:
 def clear_all_caches() -> None:
     _stream_cache.clear()
     _home_cache.clear()
+    _suggestions_cache.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -612,6 +615,68 @@ def _collect_search_renderers(node: Any, tracks: List[dict], seen: Set[str]) -> 
     elif isinstance(node, list):
         for elem in node:
             _collect_search_renderers(elem, tracks, seen)
+
+
+def _fetch_ytmusic_suggestions_sync(query: str, hl: str) -> List[str]:
+    if _YTMusic is None:
+        return []
+    ytm = _YTMusic(language=hl)
+    raw = ytm.get_search_suggestions(query)
+    if not isinstance(raw, list):
+        return []
+    out: List[str] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            out.append(item.strip())
+    return out[:10]
+
+
+async def fetch_search_suggestions(query: str, hl: str = "vi", gl: str = "VN") -> List[str]:
+    trimmed = query.strip()
+    if not trimmed:
+        return []
+
+    cache_key = f"{hl.lower()}:{gl.upper()}:{trimmed.lower()}"
+    now = time.time()
+    cached = _suggestions_cache.get(cache_key)
+    if cached and cached[1] > now:
+        return cached[0]
+
+    suggestions: List[str] = []
+
+    # Priority 1: ytmusicapi search suggestions (if available)
+    if _YTMusic is not None:
+        try:
+            suggestions = await asyncio.wait_for(
+                asyncio.to_thread(_fetch_ytmusic_suggestions_sync, trimmed, hl),
+                timeout=3.0,
+            )
+        except Exception:
+            suggestions = []
+
+    # Priority 2: Fast YouTube Suggest endpoint fallback
+    if not suggestions:
+        try:
+            client = _get_yt_http_client()
+            resp = await client.get(
+                "https://suggestqueries.google.com/complete/search",
+                params={"client": "firefox", "ds": "yt", "hl": hl, "gl": gl, "q": trimmed},
+                headers={"User-Agent": _USER_AGENT},
+                timeout=3.5,
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                if isinstance(payload, list) and len(payload) >= 2 and isinstance(payload[1], list):
+                    suggestions = [str(s).strip() for s in payload[1] if isinstance(s, str) and s.strip()][:10]
+        except Exception:
+            suggestions = []
+
+    if suggestions:
+        if len(_suggestions_cache) > 300:
+            _suggestions_cache.clear()
+        _suggestions_cache[cache_key] = (suggestions, now + SUGGESTIONS_CACHE_TTL)
+
+    return suggestions
 
 
 async def search_youtube(query: str) -> List[dict]:
