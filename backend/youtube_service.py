@@ -1884,8 +1884,8 @@ async def fetch_home_page(
     }
 
 
-def _extract_music_chip_token(node: Any) -> Optional[str]:
-    """Finds the continuation token for the 'Music' / 'Âm nhạc' filter chip on YouTube Home."""
+def _extract_music_chip_command(node: Any) -> Optional[Dict[str, Any]]:
+    """Finds the exact InnerTube command (continuation or browseEndpoint) for the 'Music' / 'Âm nhạc' chip on YouTube Home."""
     if isinstance(node, dict):
         chip = node.get("chipCloudChipRenderer")
         if isinstance(chip, dict):
@@ -1894,14 +1894,21 @@ def _extract_music_chip_token(node: Any) -> Optional[str]:
                 nav = chip.get("navigationEndpoint") or {}
                 tok = (nav.get("continuationCommand") or {}).get("token")
                 if isinstance(tok, str) and tok:
-                    return tok
+                    return {"continuation": tok}
+                be = nav.get("browseEndpoint") or {}
+                bid = be.get("browseId")
+                if isinstance(bid, str) and bid:
+                    cmd: Dict[str, Any] = {"browseId": bid}
+                    if be.get("params"):
+                        cmd["params"] = be["params"]
+                    return cmd
         for val in node.values():
-            found = _extract_music_chip_token(val)
+            found = _extract_music_chip_command(val)
             if found:
                 return found
     elif isinstance(node, list):
         for elem in node:
-            found = _extract_music_chip_token(elem)
+            found = _extract_music_chip_command(elem)
             if found:
                 return found
     return None
@@ -1911,74 +1918,59 @@ async def fetch_youtube_music_chip_home(
     oauth_token: Optional[str] = None,
     cookie_header: Optional[str] = None,
 ) -> List[dict]:
-    """Fetches the exact personalized YouTube Home -> Music chip feed (My Mix, Mixes, Artist mixes for you)."""
+    """Fetches the exact personalized YouTube Home -> Music chip feed (My Mix, Mix - ..., Artist mixes for you)."""
     sections: List[dict] = []
 
-    # 1. Try YouTube TVHTML5 with OAuth Bearer (natively authorized for Google Device OAuth tokens!)
+    # 1. Primary: YouTube Home (FEwhat_to_watch) -> select the account's 'Music' / 'Âm nhạc' chip
+    client_configs = []
     if oauth_token:
-        for browse_id, default_title in (
-            ("FEtopics_music", "Âm nhạc dành cho bạn"),
-            ("FEwhat_to_watch", "Đề xuất từ YouTube của bạn"),
-        ):
-            try:
-                tv_data = await post_innertube(
-                    "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
-                    "https://www.youtube.com",
-                    "TVHTML5",
-                    "7.20250602.08.00",
-                    {"browseId": browse_id},
-                    oauth_token=oauth_token,
-                )
-                # If on FEwhat_to_watch and a Music chip token exists, fetch the Music-filtered feed
-                if browse_id == "FEwhat_to_watch":
-                    chip_tok = _extract_music_chip_token(tv_data)
-                    if chip_tok:
-                        chip_data = await post_innertube(
-                            "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
-                            "https://www.youtube.com",
-                            "TVHTML5",
-                            "7.20250602.08.00",
-                            {"continuation": chip_tok},
-                            oauth_token=oauth_token,
-                        )
-                        chip_secs = _parse_video_sections(chip_data, "Âm nhạc dành cho bạn")
-                        if chip_secs:
-                            sections = _merge_sections(sections, chip_secs)
-                            break
-                tv_secs = _parse_video_sections(tv_data, default_title)
-                if tv_secs:
-                    sections = _merge_sections(sections, tv_secs)
-                    if browse_id == "FEtopics_music" and len(sections) >= 2:
-                        break
-            except Exception:
-                continue
+        client_configs.append(("TVHTML5", "7.20250602.08.00"))
+    if cookie_header or oauth_token:
+        client_configs.append(("WEB", "2.20250602.01.00"))
 
-    # 2. Also try WEB FEwhat_to_watch -> Music chip continuation when cookie or oauth is present
-    if len(sections) < 2 and (cookie_header or oauth_token):
+    for client_name, client_ver in client_configs:
         try:
-            web_home = await post_innertube(
+            home_data = await post_innertube(
                 "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
                 "https://www.youtube.com",
-                "WEB",
-                "2.20250602.01.00",
+                client_name,
+                client_ver,
                 {"browseId": "FEwhat_to_watch"},
-                cookie_header=cookie_header,
+                cookie_header=cookie_header if client_name == "WEB" else None,
                 oauth_token=oauth_token,
             )
-            chip_tok = _extract_music_chip_token(web_home)
-            if chip_tok:
-                web_music = await post_innertube(
+            chip_cmd = _extract_music_chip_command(home_data)
+            if chip_cmd:
+                music_tab_data = await post_innertube(
                     "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
                     "https://www.youtube.com",
-                    "WEB",
-                    "2.20250602.01.00",
-                    {"continuation": chip_tok},
-                    cookie_header=cookie_header,
+                    client_name,
+                    client_ver,
+                    chip_cmd,
+                    cookie_header=cookie_header if client_name == "WEB" else None,
                     oauth_token=oauth_token,
                 )
-                web_secs = _parse_video_sections(web_music, "Âm nhạc dành cho bạn")
-                if web_secs:
-                    sections = _merge_sections(sections, web_secs)
+                chip_secs = _parse_video_sections(music_tab_data, "Đề xuất Âm nhạc từ YouTube")
+                if chip_secs:
+                    sections = _merge_sections(sections, chip_secs)
+                    break
+        except Exception:
+            continue
+
+    # 2. Fallback: TVHTML5 FEtopics_music (YouTube Music topic hub for signed-in TV OAuth)
+    if not sections and oauth_token:
+        try:
+            tv_data = await post_innertube(
+                "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                "https://www.youtube.com",
+                "TVHTML5",
+                "7.20250602.08.00",
+                {"browseId": "FEtopics_music"},
+                oauth_token=oauth_token,
+            )
+            tv_secs = _parse_video_sections(tv_data, "Đề xuất Âm nhạc từ YouTube")
+            if tv_secs:
+                sections = _merge_sections(sections, tv_secs)
         except Exception:
             pass
 
