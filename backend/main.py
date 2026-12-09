@@ -1013,4 +1013,8 @@ if _DIST_DIR.is_dir():
         if full_path and candidate.is_file():
             media_type, _ = mimetypes.guess_type(str(candidate))
             return FileResponse(str(candidate), media_type=media_type)
-        return FileResponse(str(_DIST_DIR / "index.html"), media_type="text/html")
+        return FileResponse(
+            str(_DIST_DIR / "index.html"),
+            media_type="text/html",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )

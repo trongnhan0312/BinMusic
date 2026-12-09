@@ -40,16 +40,37 @@ export default defineConfig({
         ],
       },
       workbox: {
-        navigateFallback: '/index.html',
-        navigateFallbackDenylist: [
-          /^\/api\//,
-          /^\/stream/,
-          /^\/audio/,
-          /^\/apple-touch-icon.*\.png$/,
-          /^\/favicon\.(png|ico)$/,
-          /^\/icons\//,
-        ],
+        skipWaiting: true,
+        clientsClaim: true,
+        cleanupOutdatedCaches: true,
+        // Let hashed JS/CSS/icons precache for speed, but always fetch HTML & manifest NetworkFirst
+        globPatterns: ['**/*.{js,css,png,svg,ico,woff2}'],
+        navigateFallback: null,
         runtimeCaching: [
+          {
+            urlPattern: ({ request }) => request.mode === 'navigate',
+            handler: 'NetworkFirst',
+            options: {
+              cacheName: 'pages-cache',
+              networkTimeoutSeconds: 4,
+              expiration: {
+                maxEntries: 10,
+                maxAgeSeconds: 60 * 60 * 24,
+              },
+            },
+          },
+          {
+            urlPattern: /\/(manifest\.webmanifest|manifest\.json)$/i,
+            handler: 'NetworkFirst',
+            options: {
+              cacheName: 'manifest-cache',
+              networkTimeoutSeconds: 3,
+              expiration: {
+                maxEntries: 4,
+                maxAgeSeconds: 60 * 60 * 24,
+              },
+            },
+          },
           {
             urlPattern: /^\/api\/.*/i,
             handler: 'NetworkOnly',

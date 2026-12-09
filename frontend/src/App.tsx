@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Home, ListMusic, Loader2, Lock, Search, Settings } from 'lucide-react';
 import { AddToPlaylistModal } from './components/AddToPlaylistModal';
 import { FullPlayerModal } from './components/FullPlayerModal';
@@ -30,6 +30,7 @@ type TabKey = 'home' | 'search' | 'library' | 'settings';
 const AppShell: React.FC = () => {
   const {
     currentTrack,
+    isPlaying,
     errorMessage,
     clearError,
     playSingleTrackWithRadio,
@@ -57,6 +58,59 @@ const AppShell: React.FC = () => {
   const [youtubeAccountName, setYoutubeAccountName] = useState<string | null>(null);
   const [isYoutubeCookieExpired, setIsYoutubeCookieExpired] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const hasUpdateReadyRef = useRef(false);
+  const isPlayingRef = useRef(isPlaying);
+  const reloadingForUpdateRef = useRef(false);
+  const prevTrackIdRef = useRef<string | null>(currentTrack?.videoID ?? null);
+
+  isPlayingRef.current = isPlaying;
+
+  // Seamless PWA auto-update: reload immediately if idle, or wait until paused / track switch
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+
+    const triggerSafeReload = () => {
+      if (reloadingForUpdateRef.current) return;
+      reloadingForUpdateRef.current = true;
+      window.location.reload();
+    };
+
+    const handleControllerChange = () => {
+      hasUpdateReadyRef.current = true;
+      if (!isPlayingRef.current) {
+        triggerSafeReload();
+      }
+    };
+
+    const handleVisibility = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        hasUpdateReadyRef.current &&
+        !isPlayingRef.current
+      ) {
+        triggerSafeReload();
+      }
+    };
+
+    navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
+
+  // Apply deferred update once user pauses or switches to a different track
+  useEffect(() => {
+    const curId = currentTrack?.videoID ?? null;
+    const trackChanged = prevTrackIdRef.current !== null && curId !== prevTrackIdRef.current;
+    prevTrackIdRef.current = curId;
+
+    if (hasUpdateReadyRef.current && (!isPlaying || trackChanged) && !reloadingForUpdateRef.current) {
+      reloadingForUpdateRef.current = true;
+      window.location.reload();
+    }
+  }, [isPlaying, currentTrack?.videoID]);
 
   useEffect(() => {
     fetchAuthStatus()
