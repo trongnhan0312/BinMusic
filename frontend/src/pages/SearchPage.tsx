@@ -1,5 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUpLeft, Clock, History, Loader2, Search, Trash2, WifiOff, X } from 'lucide-react';
+import {
+  ArrowUpLeft,
+  Clock,
+  History,
+  Loader2,
+  Mic,
+  MicOff,
+  Search,
+  Trash2,
+  WifiOff,
+  X,
+} from 'lucide-react';
 import { TrackRow } from '../components/TrackRow';
 import { usePlayer } from '../context/PlayerContext';
 import {
@@ -17,6 +28,46 @@ import {
   searchYouTube,
 } from '../services/api';
 import { Track } from '../types/music';
+
+interface BrowserSpeechRecognitionEvent {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: {
+      isFinal: boolean;
+      [altIndex: number]: { transcript: string };
+    };
+  };
+}
+
+interface BrowserSpeechRecognitionErrorEvent {
+  error: string;
+}
+
+interface BrowserSpeechRecognition {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  continuous: boolean;
+  onstart: (() => void) | null;
+  onend: (() => void) | null;
+  onresult: ((event: BrowserSpeechRecognitionEvent) => void) | null;
+  onerror: ((event: BrowserSpeechRecognitionErrorEvent) => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type BrowserSpeechRecognitionCtor = new () => BrowserSpeechRecognition;
+
+function getSpeechRecognitionCtor(): BrowserSpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as Window & {
+    SpeechRecognition?: BrowserSpeechRecognitionCtor;
+    webkitSpeechRecognition?: BrowserSpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition || w.webkitSpeechRecognition || null;
+}
 
 interface SearchPageProps {
   onOpenTrackActions: (track: Track) => void;
@@ -46,10 +97,15 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onOpenTrackActions }) =>
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [searchHistory, setSearchHistory] = useState<string[]>(() => getSearchHistory());
   const [pickedItems, setPickedItems] = useState<PickedSearchItem[]>(() => getPickedSearchItems());
+  const [isListening, setIsListening] = useState(false);
+  const [voiceMessage, setVoiceMessage] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const suggestAbortRef = useRef<AbortController | null>(null);
   const suggestTimerRef = useRef<number | null>(null);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const voiceTranscriptRef = useRef('');
+  const voiceSubmittedRef = useRef(false);
 
   // Live debounced (200ms) autocomplete with AbortController
   useEffect(() => {
@@ -96,6 +152,14 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onOpenTrackActions }) =>
       if (suggestTimerRef.current !== null) {
         window.clearTimeout(suggestTimerRef.current);
       }
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // ignore
+        }
+        recognitionRef.current = null;
+      }
     };
   }, []);
 
@@ -128,11 +192,105 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onOpenTrackActions }) =>
     }
   };
 
+  const handleToggleVoiceSearch = () => {
+    setVoiceMessage(null);
+
+    if (isListening && recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        setIsListening(false);
+      }
+      return;
+    }
+
+    const SpeechCtor = getSpeechRecognitionCtor();
+    if (!SpeechCtor) {
+      setVoiceMessage('Trình duyệt hiện tại chưa hỗ trợ tìm kiếm bằng giọng nói.');
+      return;
+    }
+
+    try {
+      const recognition = new SpeechCtor();
+      recognition.lang = 'vi-VN';
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+      recognition.continuous = false;
+
+      voiceTranscriptRef.current = '';
+      voiceSubmittedRef.current = false;
+
+      recognition.onstart = () => {
+        setIsListening(true);
+        setShowSuggestions(false);
+        setVoiceMessage(null);
+      };
+
+      recognition.onresult = (event) => {
+        let interimText = '';
+        let finalText = '';
+        for (let i = 0; i < event.results.length; i++) {
+          const res = event.results[i];
+          const text = res[0]?.transcript ?? '';
+          if (res.isFinal) {
+            finalText += text;
+          } else {
+            interimText += text;
+          }
+        }
+        const combined = (finalText || interimText).trim();
+        if (combined) {
+          voiceTranscriptRef.current = combined;
+          setQuery(combined);
+        }
+        if (finalText.trim() && !voiceSubmittedRef.current) {
+          voiceSubmittedRef.current = true;
+          setIsListening(false);
+          // Populate query, save to history, and fetch results list ONLY (never auto-play)
+          performSearch(undefined, finalText.trim());
+        }
+      };
+
+      recognition.onerror = (event) => {
+        setIsListening(false);
+        const code = event?.error || '';
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          setVoiceMessage('Vui lòng cấp quyền Micro cho trình duyệt để tìm kiếm bằng giọng nói.');
+        } else if (code === 'no-speech') {
+          setVoiceMessage('Không nghe thấy giọng nói, vui lòng thử lại.');
+        } else if (code === 'audio-capture') {
+          setVoiceMessage('Không tìm thấy thiết bị Micro.');
+        } else if (code !== 'aborted') {
+          setVoiceMessage('Không thể nhận diện giọng nói, vui lòng thử lại.');
+        }
+      };
+
+      recognition.onend = () => {
+        setIsListening(false);
+        if (recognitionRef.current === recognition) {
+          recognitionRef.current = null;
+        }
+        const fallbackTranscript = voiceTranscriptRef.current.trim();
+        if (fallbackTranscript && !voiceSubmittedRef.current) {
+          voiceSubmittedRef.current = true;
+          performSearch(undefined, fallbackTranscript);
+        }
+      };
+
+      recognitionRef.current = recognition;
+      recognition.start();
+    } catch {
+      setIsListening(false);
+      setVoiceMessage('Vui lòng cấp quyền Micro cho trình duyệt để tìm kiếm bằng giọng nói.');
+    }
+  };
+
   const handleClearQuery = () => {
     setQuery('');
     setResults([]);
     setHasSearched(false);
     setErrorMessage(null);
+    setVoiceMessage(null);
     setSuggestions([]);
     setShowSuggestions(false);
     setPickedItems(getPickedSearchItems());
@@ -205,6 +363,15 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onOpenTrackActions }) =>
                 <X size={16} />
               </button>
             )}
+            <button
+              type="button"
+              className={`search-mic-btn ${isListening ? 'is-listening' : ''}`}
+              onClick={handleToggleVoiceSearch}
+              aria-label={isListening ? 'Dừng nghe giọng nói' : 'Tìm kiếm bằng giọng nói'}
+              title={isListening ? 'Dừng nghe' : 'Tìm kiếm bằng giọng nói'}
+            >
+              {isListening ? <MicOff size={16} /> : <Mic size={16} />}
+            </button>
           </div>
           {trimmedQuery.length > 0 && (
             <button type="submit" className="pill-accent" disabled={isSearching}>
@@ -212,6 +379,20 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onOpenTrackActions }) =>
             </button>
           )}
         </form>
+
+        {isListening && (
+          <div className="voice-status-banner is-listening" role="status" aria-live="polite">
+            <span className="voice-pulse-dot" />
+            <span>Đang nghe... Hãy đọc tên bài hát hoặc nghệ sĩ</span>
+          </div>
+        )}
+
+        {!isListening && voiceMessage && (
+          <div className="voice-status-banner is-error" role="alert">
+            <MicOff size={14} className="danger-text shrink-0" />
+            <span>{voiceMessage}</span>
+          </div>
+        )}
 
         {/* Live Search Autocomplete Dropdown */}
         {showingSuggestionsPanel && (
