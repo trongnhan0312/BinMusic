@@ -938,13 +938,38 @@ app.include_router(protected_router)
 app.include_router(protected_router, prefix="/api")
 
 
-# Serve built Vite PWA (`frontend/dist`) with proper MIME types and SPA fallback
+# Serve built Vite PWA (`frontend/dist`) with strict no-cache on entry files & immutable cache on hashed assets
+_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+}
+
+
+class ImmutableStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code == 200:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
 _DIST_DIR = _ROOT_DIR / "frontend" / "dist"
 if _DIST_DIR.is_dir():
     if (_DIST_DIR / "assets").is_dir():
-        app.mount("/assets", StaticFiles(directory=str(_DIST_DIR / "assets")), name="assets")
+        app.mount("/assets", ImmutableStaticFiles(directory=str(_DIST_DIR / "assets")), name="assets")
     if (_DIST_DIR / "icons").is_dir():
         app.mount("/icons", StaticFiles(directory=str(_DIST_DIR / "icons")), name="icons")
+
+    @app.api_route("/version.json", methods=["GET", "HEAD"])
+    async def serve_version_json():
+        version_path = _DIST_DIR / "version.json"
+        if version_path.is_file():
+            return FileResponse(
+                str(version_path),
+                media_type="application/json",
+                headers=_NO_CACHE_HEADERS,
+            )
+        raise HTTPException(status_code=404)
 
     @app.api_route("/manifest.webmanifest", methods=["GET", "HEAD"])
     async def serve_manifest():
@@ -953,7 +978,18 @@ if _DIST_DIR.is_dir():
             return FileResponse(
                 str(manifest_path),
                 media_type="application/manifest+json",
-                headers={"Cache-Control": "no-cache"},
+                headers=_NO_CACHE_HEADERS,
+            )
+        raise HTTPException(status_code=404)
+
+    @app.api_route("/manifest.json", methods=["GET", "HEAD"])
+    async def serve_manifest_json():
+        manifest_path = _DIST_DIR / "manifest.json"
+        if manifest_path.is_file():
+            return FileResponse(
+                str(manifest_path),
+                media_type="application/manifest+json",
+                headers=_NO_CACHE_HEADERS,
             )
         raise HTTPException(status_code=404)
 
@@ -966,7 +1002,7 @@ if _DIST_DIR.is_dir():
                 media_type="application/javascript",
                 headers={
                     "Service-Worker-Allowed": "/",
-                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                    **_NO_CACHE_HEADERS,
                 },
             )
         raise HTTPException(status_code=404)
@@ -1016,5 +1052,5 @@ if _DIST_DIR.is_dir():
         return FileResponse(
             str(_DIST_DIR / "index.html"),
             media_type="text/html",
-            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+            headers=_NO_CACHE_HEADERS,
         )

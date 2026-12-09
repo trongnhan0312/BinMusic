@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Home, ListMusic, Loader2, Lock, Search, Settings } from 'lucide-react';
+import { Home, ListMusic, Loader2, Lock, RefreshCw, Search, Settings } from 'lucide-react';
 import { AddToPlaylistModal } from './components/AddToPlaylistModal';
 import { FullPlayerModal } from './components/FullPlayerModal';
 import { MiniPlayerBar } from './components/MiniPlayerBar';
@@ -24,6 +24,7 @@ import {
   verifyPasscode,
 } from './services/api';
 import { RemotePlaylist, Track, YouTubeAuthStatus } from './types/music';
+import { applyAppUpdateNow, startAutoUpdateWatcher } from './utils/autoUpdate';
 
 type TabKey = 'home' | 'search' | 'library' | 'settings';
 
@@ -58,59 +59,25 @@ const AppShell: React.FC = () => {
   const [youtubeAccountName, setYoutubeAccountName] = useState<string | null>(null);
   const [isYoutubeCookieExpired, setIsYoutubeCookieExpired] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const hasUpdateReadyRef = useRef(false);
+  const [hasUpdateAvailable, setHasUpdateAvailable] = useState(false);
   const isPlayingRef = useRef(isPlaying);
-  const reloadingForUpdateRef = useRef(false);
-  const prevTrackIdRef = useRef<string | null>(currentTrack?.videoID ?? null);
 
   isPlayingRef.current = isPlaying;
 
-  // Seamless PWA auto-update: reload immediately if idle, or wait until paused / track switch
+  // Proactive version.json + SW auto-update watcher (reload immediately when idle, show banner if playing)
   useEffect(() => {
-    if (!('serviceWorker' in navigator)) return;
-
-    const triggerSafeReload = () => {
-      if (reloadingForUpdateRef.current) return;
-      reloadingForUpdateRef.current = true;
-      window.location.reload();
-    };
-
-    const handleControllerChange = () => {
-      hasUpdateReadyRef.current = true;
-      if (!isPlayingRef.current) {
-        triggerSafeReload();
-      }
-    };
-
-    const handleVisibility = () => {
-      if (
-        document.visibilityState === 'visible' &&
-        hasUpdateReadyRef.current &&
-        !isPlayingRef.current
-      ) {
-        triggerSafeReload();
-      }
-    };
-
-    navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
-    document.addEventListener('visibilitychange', handleVisibility);
-    return () => {
-      navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
-      document.removeEventListener('visibilitychange', handleVisibility);
-    };
+    return startAutoUpdateWatcher({
+      isPlaying: () => isPlayingRef.current,
+      onUpdateAvailable: () => setHasUpdateAvailable(true),
+    });
   }, []);
 
-  // Apply deferred update once user pauses or switches to a different track
+  // Automatically apply pending update once playback pauses/stops
   useEffect(() => {
-    const curId = currentTrack?.videoID ?? null;
-    const trackChanged = prevTrackIdRef.current !== null && curId !== prevTrackIdRef.current;
-    prevTrackIdRef.current = curId;
-
-    if (hasUpdateReadyRef.current && (!isPlaying || trackChanged) && !reloadingForUpdateRef.current) {
-      reloadingForUpdateRef.current = true;
-      window.location.reload();
+    if (hasUpdateAvailable && !isPlaying) {
+      applyAppUpdateNow();
     }
-  }, [isPlaying, currentTrack?.videoID]);
+  }, [hasUpdateAvailable, isPlaying]);
 
   useEffect(() => {
     fetchAuthStatus()
@@ -304,6 +271,17 @@ const AppShell: React.FC = () => {
 
   return (
     <div className="app-shell">
+      {hasUpdateAvailable && (
+        <button
+          type="button"
+          className="pwa-update-banner"
+          onClick={() => applyAppUpdateNow()}
+        >
+          <RefreshCw size={14} className="accent-text shrink-0" />
+          <span>Đã có bản cập nhật mới — Chạm để làm mới</span>
+        </button>
+      )}
+
       <main className={`app-main ${currentTrack ? 'has-mini' : ''}`}>{renderMainContent()}</main>
 
       {/* Bottom Floating MiniPlayer + Tab Bar */}

@@ -2375,3 +2375,25 @@ button:disabled {
   white-space: nowrap;
   box-shadow: var(--lg-shadow-bar);
 }
+
+.pwa-update-banner {
+  position: fixed;
+  top: calc(10px + var(--safe-top));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 95;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-radius: 9999px;
+  background: var(--lg-bar-bg);
+  backdrop-filter: var(--lg-blur-bar);
+  -webkit-backdrop-filter: var(--lg-blur-bar);
+  border: 1px solid rgba(0, 229, 163, 0.42);
+  box-shadow: var(--lg-shadow-bar);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}

@@ -1,10 +1,33 @@
-import { defineConfig } from 'vite';
+import fs from 'node:fs';
+import path from 'node:path';
+import { defineConfig, Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 
+const APP_BUILD_ID = Date.now().toString();
+
+function versionJsonPlugin(buildId: string): Plugin {
+  return {
+    name: 'binmusic-version-json',
+    writeBundle(options) {
+      const outDir = options.dir || path.resolve(__dirname, 'dist');
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(outDir, 'version.json'),
+        JSON.stringify({ buildId }, null, 2),
+        'utf-8'
+      );
+    },
+  };
+}
+
 export default defineConfig({
+  define: {
+    __APP_BUILD_ID__: JSON.stringify(APP_BUILD_ID),
+  },
   plugins: [
     react(),
+    versionJsonPlugin(APP_BUILD_ID),
     VitePWA({
       registerType: 'autoUpdate',
       includeAssets: [
@@ -43,10 +66,14 @@ export default defineConfig({
         skipWaiting: true,
         clientsClaim: true,
         cleanupOutdatedCaches: true,
-        // Let hashed JS/CSS/icons precache for speed, but always fetch HTML & manifest NetworkFirst
-        globPatterns: ['**/*.{js,css,png,svg,ico,woff2}'],
+        // Only precache content-hashed /assets/* files & icons (never index.html or version.json)
+        globPatterns: ['assets/**/*.{js,css}', 'icons/**/*.png'],
         navigateFallback: null,
         runtimeCaching: [
+          {
+            urlPattern: /\/version\.json$/i,
+            handler: 'NetworkOnly',
+          },
           {
             urlPattern: ({ request }) => request.mode === 'navigate',
             handler: 'NetworkFirst',
