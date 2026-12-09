@@ -1,0 +1,898 @@
+import asyncio
+import logging
+import mimetypes
+import os
+import re
+import sys
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+_ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(_ROOT_DIR / ".env")
+
+try:
+    from backend.services.streamer import (
+        HEAD_CACHE_BYTES,
+        MAX_CONCURRENT_STREAMS,
+        REMUX_WAIT_MAX_BYTES,
+        acquire_stream_slot,
+        clear_all_caches,
+        ensure_disk_cached_audio,
+        get_active_stream_count,
+        get_cached_audio_path,
+        get_cached_stream_count,
+        get_head_cache,
+        get_yt_dlp_version,
+        invalidate_audio_cache,
+        resolve_audio_info_async,
+        schedule_disk_cache_download,
+        set_shared_http_client,
+        store_head_cache,
+        update_cached_filesize,
+        warm_innertube_visitor_data,
+    )
+    from backend.youtube_service import (
+        fetch_home_page,
+        fetch_initial_home,
+        fetch_lyrics,
+        fetch_radio_tracks,
+        fetch_remote_playlist_tracks,
+        fetch_sponsorblock_segments,
+        poll_youtube_device_login,
+        refresh_youtube_oauth_token,
+        search_youtube,
+        start_youtube_device_login,
+        validate_video_id,
+    )
+except ImportError:
+    from services.streamer import (
+        HEAD_CACHE_BYTES,
+        MAX_CONCURRENT_STREAMS,
+        REMUX_WAIT_MAX_BYTES,
+        acquire_stream_slot,
+        clear_all_caches,
+        ensure_disk_cached_audio,
+        get_active_stream_count,
+        get_cached_audio_path,
+        get_cached_stream_count,
+        get_head_cache,
+        get_yt_dlp_version,
+        invalidate_audio_cache,
+        resolve_audio_info_async,
+        schedule_disk_cache_download,
+        set_shared_http_client,
+        store_head_cache,
+        update_cached_filesize,
+        warm_innertube_visitor_data,
+    )
+    from youtube_service import (
+        fetch_home_page,
+        fetch_initial_home,
+        fetch_lyrics,
+        fetch_radio_tracks,
+        fetch_remote_playlist_tracks,
+        fetch_sponsorblock_segments,
+        poll_youtube_device_login,
+        refresh_youtube_oauth_token,
+        search_youtube,
+        start_youtube_device_login,
+        validate_video_id,
+    )
+
+logger = logging.getLogger("binmusic.api")
+if not logger.handlers:
+    _handler = logging.StreamHandler(sys.stderr)
+    _handler.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s %(message)s"))
+    logger.addHandler(_handler)
+logger.setLevel(logging.INFO)
+
+stream_access_logger = logging.getLogger("binmusic.streamlog")
+if not stream_access_logger.handlers:
+    _stdout_handler = logging.StreamHandler(sys.stdout)
+    _stdout_handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s"))
+    stream_access_logger.addHandler(_stdout_handler)
+stream_access_logger.setLevel(logging.INFO)
+stream_access_logger.propagate = False
+
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("application/javascript", ".js")
+
+_START_TIME = time.time()
+
+
+def get_configured_passcode() -> str:
+    return os.getenv("ACCESS_PASSCODE", "").strip()
+
+
+async def verify_access(
+    request: Request,
+    x_access_passcode: Optional[str] = Header(None, alias="X-Access-Passcode"),
+) -> None:
+    expected = get_configured_passcode()
+    if not expected:
+        return
+    provided = (x_access_passcode or request.query_params.get("passcode") or "").strip()
+    if provided != expected:
+        raise HTTPException(status_code=401, detail="Passcode required or invalid")
+
+
+class PasscodePayload(BaseModel):
+    passcode: str
+
+
+class PrefetchPayload(BaseModel):
+    videoIDs: List[str]
+
+
+class DevicePollPayload(BaseModel):
+    device_code: str
+
+
+class OAuthRefreshPayload(BaseModel):
+    refresh_token: str
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    http_client = httpx.AsyncClient(
+        http2=True,
+        timeout=httpx.Timeout(connect=5.0, read=15.0, write=15.0, pool=5.0),
+        follow_redirects=True,
+        limits=httpx.Limits(
+            max_keepalive_connections=30,
+            max_connections=60,
+            keepalive_expiry=60.0,
+        ),
+    )
+    application.state.http_client = http_client
+    set_shared_http_client(http_client)
+    asyncio.create_task(warm_innertube_visitor_data(http_client))
+    try:
+        yield
+    finally:
+        set_shared_http_client(None)
+        await http_client.aclose()
+
+
+app = FastAPI(title="BinMusic Self-Host Server", version="2.3.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+public_router = APIRouter()
+protected_router = APIRouter(dependencies=[Depends(verify_access)])
+
+
+@public_router.api_route("/health", methods=["GET", "HEAD"])
+def health() -> dict:
+    return {
+        "status": "ok",
+        "service": "BinMusic",
+        "yt_dlp_version": get_yt_dlp_version(),
+        "uptime_seconds": round(time.time() - _START_TIME, 1),
+        "cached_streams": get_cached_stream_count(),
+        "active_streams": get_active_stream_count(),
+        "max_concurrent_streams": MAX_CONCURRENT_STREAMS,
+        "passcode_required": bool(get_configured_passcode()),
+    }
+
+
+@public_router.get("/auth/status")
+def auth_status(
+    request: Request,
+    x_access_passcode: Optional[str] = Header(None, alias="X-Access-Passcode"),
+) -> dict:
+    expected = get_configured_passcode()
+    if not expected:
+        return {"passcodeRequired": False, "authorized": True}
+    provided = (x_access_passcode or request.query_params.get("passcode") or "").strip()
+    return {"passcodeRequired": True, "authorized": provided == expected}
+
+
+@public_router.post("/auth/verify")
+def auth_verify(payload: PasscodePayload) -> dict:
+    expected = get_configured_passcode()
+    if not expected:
+        return {"ok": True}
+    if payload.passcode.strip() != expected:
+        raise HTTPException(status_code=401, detail="Mã truy cập không đúng.")
+    return {"ok": True}
+
+
+@protected_router.post("/auth/youtube/device/start")
+async def youtube_device_start() -> dict:
+    try:
+        return await start_youtube_device_login()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Không thể tạo mã đăng nhập Google: {exc}") from exc
+
+
+@protected_router.post("/auth/youtube/device/poll")
+async def youtube_device_poll(payload: DevicePollPayload) -> dict:
+    try:
+        return await poll_youtube_device_login(payload.device_code)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Lỗi kiểm tra đăng nhập Google: {exc}") from exc
+
+
+@protected_router.post("/auth/youtube/refresh")
+async def youtube_oauth_refresh(payload: OAuthRefreshPayload) -> dict:
+    try:
+        return await refresh_youtube_oauth_token(payload.refresh_token)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Lỗi làm mới phiên Google: {exc}") from exc
+
+
+_RANGE_RE = re.compile(r"^bytes=(\d+)-(\d*)$")
+
+
+def _parse_range_header(raw_range: Optional[str]) -> Tuple[bool, int, Optional[int]]:
+    if not raw_range:
+        return False, 0, None
+    m = _RANGE_RE.match(raw_range.strip())
+    if not m:
+        return False, 0, None
+    start = int(m.group(1))
+    end = int(m.group(2)) if m.group(2) else None
+    return True, start, end
+
+
+def _build_stream_headers(
+    video_id: str,
+    content_type: str,
+    content_length: Optional[int],
+    content_range: Optional[str],
+    duration: float = 0.0,
+) -> dict:
+    headers = {
+        "Content-Type": content_type,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=3600",
+        "ETag": f'"{video_id}"',
+    }
+    if duration:
+        headers["X-Audio-Duration"] = str(duration)
+    if content_range is not None:
+        headers["Content-Range"] = content_range
+    if content_length is not None:
+        headers["Content-Length"] = str(content_length)
+    return headers
+
+
+def _log_stream(method: str, video_id: str, req_range: Optional[str], resp_range: Optional[str], source: str) -> None:
+    stream_access_logger.info(
+        "STREAM %s %s req_range=%s resp_range=%s source=%s",
+        method,
+        video_id,
+        req_range or "none",
+        resp_range or "full",
+        source,
+    )
+
+
+@protected_router.get("/audio")
+async def get_audio_stream(
+    request: Request,
+    v: str = Query(..., description="11-character YouTube video ID"),
+    refresh: bool = Query(False),
+) -> dict:
+    video_id = validate_video_id(v)
+    if not video_id:
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    try:
+        return await resolve_audio_info_async(
+            video_id,
+            force_refresh=refresh,
+            http_client=request.app.state.http_client,
+        )
+    except ValueError as exc:
+        logger.error("Audio resolve 404 for video_id=%s: %s", video_id, exc)
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error("Audio resolve 502 for video_id=%s: %s", video_id, exc)
+        raise HTTPException(status_code=502, detail=f"Stream extraction failed: {exc}") from exc
+
+
+@protected_router.post("/prefetch")
+async def prefetch_streams(request: Request, payload: PrefetchPayload) -> dict:
+    """Warms stream URL, 512KB head RAM cache, and full M4A disk cache in background."""
+    valid_ids = []
+    for raw in payload.videoIDs[:3]:
+        vid = validate_video_id(raw)
+        if vid and vid not in valid_ids:
+            valid_ids.append(vid)
+
+    http_client: httpx.AsyncClient = request.app.state.http_client
+    for vid in valid_ids:
+        schedule_disk_cache_download(vid, http_client=http_client)
+    return {"queued": valid_ids}
+
+
+def _serve_disk_cache_response(
+    request: Request,
+    video_id: str,
+    disk_path: Path,
+    raw_range: Optional[str],
+    duration: float = 0.0,
+):
+    total = disk_path.stat().st_size
+    update_cached_filesize(video_id, total)
+    has_range, start, req_end = _parse_range_header(raw_range)
+
+    if has_range:
+        if start >= total:
+            return Response(
+                status_code=416,
+                headers={
+                    "Content-Range": f"bytes */{total}",
+                    "Accept-Ranges": "bytes",
+                    "ETag": f'"{video_id}"',
+                },
+            )
+        end = min(req_end, total - 1) if req_end is not None else total - 1
+        if end < start:
+            return Response(
+                status_code=416,
+                headers={
+                    "Content-Range": f"bytes */{total}",
+                    "Accept-Ranges": "bytes",
+                    "ETag": f'"{video_id}"',
+                },
+            )
+        status_code = 206
+        content_range = f"bytes {start}-{end}/{total}"
+    else:
+        start = 0
+        end = total - 1
+        status_code = 200
+        content_range = None
+
+    length = end - start + 1
+    headers = _build_stream_headers(
+        video_id,
+        "audio/mp4",
+        length,
+        content_range,
+        duration=duration,
+    )
+    _log_stream(
+        request.method,
+        video_id,
+        raw_range,
+        content_range or f"bytes 0-{total - 1}/{total}",
+        "disk",
+    )
+
+    if request.method == "HEAD":
+        return Response(status_code=status_code, headers=headers, media_type="audio/mp4")
+
+    async def disk_iterator():
+        fp = await asyncio.to_thread(open, disk_path, "rb")
+        try:
+            await asyncio.to_thread(fp.seek, start)
+            remaining = length
+            while remaining > 0:
+                chunk_len = min(65536, remaining)
+                chunk = await asyncio.to_thread(fp.read, chunk_len)
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+        finally:
+            await asyncio.to_thread(fp.close)
+
+    return StreamingResponse(
+        disk_iterator(),
+        status_code=status_code,
+        headers=headers,
+        media_type="audio/mp4",
+    )
+
+
+async def _proxy_stream_response(request: Request, raw_video_id: str, force_retry: bool):
+    """Proxies YouTube MP4/M4A audio cleanly as 1 continuous Range stream for Safari CoreMedia."""
+    video_id = validate_video_id(raw_video_id)
+    if not video_id:
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+
+    raw_range = request.headers.get("range")
+    http_client: httpx.AsyncClient = request.app.state.http_client
+
+    if force_retry:
+        invalidate_audio_cache(video_id)
+    else:
+        cached_disk_path = get_cached_audio_path(video_id)
+        if cached_disk_path is not None:
+            return _serve_disk_cache_response(request, video_id, cached_disk_path, raw_range)
+
+    try:
+        info = await resolve_audio_info_async(
+            video_id,
+            force_refresh=force_retry,
+            http_client=http_client,
+        )
+    except Exception as exc:
+        logger.error("Stream extract failed for video_id=%s: %s", video_id, exc)
+        raise HTTPException(status_code=502, detail=f"Cannot resolve stream: {exc}") from exc
+
+    # Ensure standard tracks <= 25MB are remuxed to progressive +faststart M4A for Safari CoreMedia
+    filesize = info.get("filesize")
+    if not force_retry and (filesize is None or int(filesize) <= REMUX_WAIT_MAX_BYTES):
+        disk_path = await ensure_disk_cached_audio(video_id, http_client=http_client)
+        if disk_path is not None:
+            return _serve_disk_cache_response(
+                request,
+                video_id,
+                disk_path,
+                raw_range,
+                duration=float(info.get("duration") or 0),
+            )
+    elif not force_retry:
+        schedule_disk_cache_download(video_id, http_client=http_client)
+
+    has_range, start, req_end = _parse_range_header(raw_range)
+    total: Optional[int] = info.get("filesize")
+    duration = float(info.get("duration") or 0)
+    cached_ct = info.get("content_type") or "audio/mp4"
+    final_ct = cached_ct if cached_ct in ("audio/mp4", "video/mp4") else "audio/mp4"
+
+    if has_range and total is not None and start >= total:
+        return Response(
+            status_code=416,
+            headers={
+                "Content-Range": f"bytes */{total}",
+                "Accept-Ranges": "bytes",
+                "ETag": f'"{video_id}"',
+            },
+        )
+
+    # Check if 512KB RAM HEAD_CACHE can satisfy the probe/head completely or stitch with 1 upstream tail
+    head_bytes = None if force_retry else get_head_cache(video_id)
+    if head_bytes and total is not None and total > 0:
+        resolved_end = min(req_end, total - 1) if (has_range and req_end is not None) else total - 1
+        req_start = start if has_range else 0
+        if req_start < len(head_bytes) and resolved_end >= req_start:
+            # Case A: Entire requested range fits inside RAM HEAD_CACHE (e.g. bytes=0-1 probe or small track)
+            if resolved_end < len(head_bytes):
+                ram_slice = head_bytes[req_start : resolved_end + 1]
+                content_range = f"bytes {req_start}-{resolved_end}/{total}" if has_range else None
+                headers = _build_stream_headers(
+                    video_id,
+                    final_ct,
+                    len(ram_slice),
+                    content_range,
+                    duration=duration,
+                )
+                status_code = 206 if has_range else 200
+                _log_stream(
+                    request.method,
+                    video_id,
+                    raw_range,
+                    content_range or f"bytes 0-{total - 1}/{total}",
+                    "head",
+                )
+                if request.method == "HEAD":
+                    return Response(status_code=status_code, headers=headers, media_type=final_ct)
+                return Response(content=ram_slice, status_code=status_code, headers=headers, media_type=final_ct)
+
+    # Decide whether we stitch head_bytes + single upstream tail request, or stream pure upstream
+    ram_prefix = b""
+    upstream_range_hdr: Optional[str] = None
+    expected_resp_range: Optional[str] = None
+    expected_content_len: Optional[int] = None
+    source_label = "upstream"
+
+    if has_range:
+        resolved_end = (
+            min(req_end, total - 1)
+            if (req_end is not None and total is not None)
+            else (total - 1 if (req_end is None and total is not None) else req_end)
+        )
+        if (
+            head_bytes
+            and total is not None
+            and resolved_end is not None
+            and start < len(head_bytes)
+            and resolved_end >= len(head_bytes)
+            and (len(head_bytes) == min(HEAD_CACHE_BYTES, total))
+        ):
+            ram_prefix = head_bytes[start:]
+            upstream_range_hdr = f"bytes={len(head_bytes)}-{resolved_end}"
+            expected_resp_range = f"bytes {start}-{resolved_end}/{total}"
+            expected_content_len = resolved_end - start + 1
+            source_label = "head+upstream"
+        elif resolved_end is not None:
+            upstream_range_hdr = f"bytes={start}-{resolved_end}"
+            if total is not None:
+                expected_resp_range = f"bytes {start}-{resolved_end}/{total}"
+            expected_content_len = resolved_end - start + 1
+        else:
+            upstream_range_hdr = raw_range
+    elif (
+        head_bytes
+        and total is not None
+        and total > len(head_bytes)
+        and len(head_bytes) == HEAD_CACHE_BYTES
+    ):
+        ram_prefix = head_bytes
+        upstream_range_hdr = f"bytes={len(head_bytes)}-{total - 1}"
+        expected_content_len = total
+        source_label = "head+upstream"
+
+    req_headers = dict(info.get("http_headers") or {})
+    if upstream_range_hdr:
+        req_headers["Range"] = upstream_range_hdr
+
+    slot_cm = acquire_stream_slot(timeout_seconds=5.0)
+    try:
+        await slot_cm.__aenter__()
+    except asyncio.TimeoutError:
+        logger.warning("Stream slot limit reached (%s) for video_id=%s", MAX_CONCURRENT_STREAMS, video_id)
+        raise HTTPException(
+            status_code=503,
+            detail=f"Server is busy (limit {MAX_CONCURRENT_STREAMS} concurrent streams).",
+        )
+
+    upstream_resp = None
+
+    try:
+        upstream_req = http_client.build_request("GET", info["stream_url"], headers=req_headers)
+        upstream_resp = await http_client.send(upstream_req, stream=True)
+
+        if upstream_resp.status_code in (403, 410):
+            logger.warning(
+                "Upstream HTTP %s for video_id=%s; invalidating cache & refreshing URL",
+                upstream_resp.status_code,
+                video_id,
+            )
+            await upstream_resp.aclose()
+            invalidate_audio_cache(video_id)
+            info = await resolve_audio_info_async(
+                video_id,
+                force_refresh=True,
+                http_client=http_client,
+            )
+            ram_prefix = b""
+            source_label = "upstream"
+            total = info.get("filesize")
+            if has_range:
+                resolved_end = (
+                    min(req_end, total - 1)
+                    if (req_end is not None and total is not None)
+                    else (total - 1 if (req_end is None and total is not None) else req_end)
+                )
+                upstream_range_hdr = (
+                    f"bytes={start}-{resolved_end}" if resolved_end is not None else raw_range
+                )
+                expected_resp_range = (
+                    f"bytes {start}-{resolved_end}/{total}"
+                    if (total is not None and resolved_end is not None)
+                    else None
+                )
+                expected_content_len = (resolved_end - start + 1) if resolved_end is not None else None
+            else:
+                upstream_range_hdr = None
+                expected_resp_range = None
+                expected_content_len = total
+
+            req_headers = dict(info.get("http_headers") or {})
+            if upstream_range_hdr:
+                req_headers["Range"] = upstream_range_hdr
+            upstream_req = http_client.build_request("GET", info["stream_url"], headers=req_headers)
+            upstream_resp = await http_client.send(upstream_req, stream=True)
+
+        if upstream_resp.status_code >= 400:
+            code = upstream_resp.status_code
+            logger.error("Upstream returned HTTP %s for video_id=%s", code, video_id)
+            await upstream_resp.aclose()
+            await slot_cm.__aexit__(None, None, None)
+            raise HTTPException(status_code=502, detail=f"Upstream audio HTTP {code}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Upstream stream request failed for video_id=%s: %s", video_id, exc)
+        if upstream_resp is not None:
+            await upstream_resp.aclose()
+        await slot_cm.__aexit__(None, None, None)
+        raise HTTPException(status_code=502, detail=f"Stream error: {exc}") from exc
+
+    # Re-resolve Content-Type cleanly
+    cached_ct = info.get("content_type") or "audio/mp4"
+    upstream_ct = (upstream_resp.headers.get("Content-Type") or "").lower()
+    if "mp4" in cached_ct or "m4a" in cached_ct or "mp4" in upstream_ct:
+        final_ct = cached_ct if cached_ct in ("audio/mp4", "video/mp4") else "audio/mp4"
+    else:
+        final_ct = cached_ct
+
+    if source_label == "head+upstream":
+        final_status = 206 if has_range else 200
+        final_content_range = expected_resp_range
+        final_content_length = expected_content_len
+    else:
+        final_status = upstream_resp.status_code
+        final_content_range = upstream_resp.headers.get("Content-Range") or expected_resp_range
+        up_len_hdr = upstream_resp.headers.get("Content-Length")
+        final_content_length = (
+            int(up_len_hdr) if (up_len_hdr and up_len_hdr.isdigit()) else expected_content_len
+        )
+        # Learn exact total filesize from upstream Content-Range when initial filesize was missing
+        if final_content_range and "/" in final_content_range:
+            total_part = final_content_range.rsplit("/", 1)[-1].strip()
+            if total_part.isdigit():
+                update_cached_filesize(video_id, int(total_part))
+
+    response_headers = _build_stream_headers(
+        video_id,
+        final_ct,
+        final_content_length,
+        final_content_range,
+        duration=float(info.get("duration") or duration),
+    )
+
+    _log_stream(
+        request.method,
+        video_id,
+        raw_range,
+        final_content_range or (f"bytes 0-{final_content_length - 1}/{final_content_length}" if final_content_length else None),
+        source_label,
+    )
+
+    if request.method == "HEAD":
+        await upstream_resp.aclose()
+        await slot_cm.__aexit__(None, None, None)
+        return Response(
+            status_code=final_status,
+            headers=response_headers,
+            media_type=final_ct,
+        )
+
+    should_capture_head = (not has_range or start == 0) and not ram_prefix and get_head_cache(video_id) is None
+
+    async def byte_iterator():
+        head_capture = bytearray() if should_capture_head else None
+        head_flushed = False
+        try:
+            if ram_prefix:
+                yield ram_prefix
+            async for chunk in upstream_resp.aiter_bytes(chunk_size=65536):
+                if head_capture is not None and not head_flushed:
+                    rem = HEAD_CACHE_BYTES - len(head_capture)
+                    if rem > 0:
+                        head_capture.extend(chunk[:rem])
+                    if len(head_capture) >= HEAD_CACHE_BYTES:
+                        store_head_cache(video_id, bytes(head_capture))
+                        head_flushed = True
+                yield chunk
+            if head_capture is not None and not head_flushed and len(head_capture) > 0:
+                store_head_cache(video_id, bytes(head_capture))
+        finally:
+            await upstream_resp.aclose()
+            await slot_cm.__aexit__(None, None, None)
+
+    return StreamingResponse(
+        byte_iterator(),
+        status_code=final_status,
+        headers=response_headers,
+        media_type=final_ct,
+    )
+
+
+@protected_router.api_route("/stream", methods=["GET", "HEAD"])
+async def proxy_audio_stream_query(
+    request: Request,
+    v: str = Query(..., description="11-character YouTube video ID"),
+    retry: int = Query(0),
+):
+    return await _proxy_stream_response(request, v, force_retry=(retry == 1))
+
+
+@protected_router.api_route("/stream/{video_id}", methods=["GET", "HEAD"])
+async def proxy_audio_stream_path(
+    request: Request,
+    video_id: str,
+    retry: int = Query(0),
+):
+    return await _proxy_stream_response(request, video_id, force_retry=(retry == 1))
+
+
+@protected_router.get("/search")
+async def api_search(q: str = Query(..., min_length=1)) -> dict:
+    try:
+        tracks = await search_youtube(q)
+        return {"tracks": tracks}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Search failed: {exc}") from exc
+
+
+@protected_router.get("/home")
+async def api_home(
+    mode: str = Query("music"),
+    continuation: Optional[str] = Query(None),
+    x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
+    x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
+) -> dict:
+    try:
+        if continuation:
+            return await fetch_home_page(
+                mode=mode,
+                continuation=continuation,
+                cookie_header=x_youtube_cookie,
+                oauth_token=x_youtube_oauth,
+            )
+        return await fetch_initial_home(
+            mode=mode,
+            cookie_header=x_youtube_cookie,
+            oauth_token=x_youtube_oauth,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Home feed failed: {exc}") from exc
+
+
+@protected_router.get("/playlist")
+async def api_playlist(
+    browseId: Optional[str] = Query(None),
+    playlistId: Optional[str] = Query(None),
+    seedVideoId: Optional[str] = Query(None),
+    isMix: bool = Query(False),
+    x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
+) -> dict:
+    try:
+        tracks = await fetch_remote_playlist_tracks(
+            browse_id=browseId,
+            playlist_id=playlistId,
+            seed_video_id=seedVideoId,
+            is_mix=isMix,
+            cookie_header=x_youtube_cookie,
+        )
+        return {"tracks": tracks}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Playlist load failed: {exc}") from exc
+
+
+@protected_router.get("/radio")
+async def api_radio(
+    v: str = Query(...),
+    title: str = Query(""),
+    exclude: str = Query(""),
+    limit: int = Query(22, ge=1, le=50),
+    x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
+) -> dict:
+    video_id = validate_video_id(v)
+    if not video_id:
+        raise HTTPException(status_code=400, detail="Invalid video ID")
+    exclude_ids: List[str] = [item.strip() for item in exclude.split(",") if item.strip()]
+    try:
+        tracks = await fetch_radio_tracks(
+            video_id=video_id,
+            seed_title=title,
+            exclude_ids=exclude_ids,
+            cookie_header=x_youtube_cookie,
+            limit=limit,
+        )
+        return {"tracks": tracks}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Radio failed: {exc}") from exc
+
+
+@protected_router.get("/lyrics")
+async def api_lyrics(
+    title: str = Query(..., min_length=1),
+    artist: str = Query(""),
+    duration: float = Query(0.0),
+) -> dict:
+    result = await fetch_lyrics(title=title, artist=artist, duration=duration)
+    return {"lyrics": result}
+
+
+@protected_router.get("/sponsorblock")
+async def api_sponsorblock(v: str = Query(...)) -> dict:
+    video_id = validate_video_id(v)
+    if not video_id:
+        raise HTTPException(status_code=400, detail="Invalid video ID")
+    segments = await fetch_sponsorblock_segments(video_id)
+    return {"segments": segments}
+
+
+@protected_router.post("/cache/clear")
+def api_clear_cache() -> dict:
+    clear_all_caches()
+    return {"cleared": True}
+
+
+app.include_router(public_router)
+app.include_router(public_router, prefix="/api")
+app.include_router(protected_router)
+app.include_router(protected_router, prefix="/api")
+
+
+# Serve built Vite PWA (`frontend/dist`) with proper MIME types and SPA fallback
+_DIST_DIR = _ROOT_DIR / "frontend" / "dist"
+if _DIST_DIR.is_dir():
+    if (_DIST_DIR / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=str(_DIST_DIR / "assets")), name="assets")
+    if (_DIST_DIR / "icons").is_dir():
+        app.mount("/icons", StaticFiles(directory=str(_DIST_DIR / "icons")), name="icons")
+
+    @app.api_route("/manifest.webmanifest", methods=["GET", "HEAD"])
+    async def serve_manifest():
+        manifest_path = _DIST_DIR / "manifest.webmanifest"
+        if manifest_path.is_file():
+            return FileResponse(
+                str(manifest_path),
+                media_type="application/manifest+json",
+                headers={"Cache-Control": "no-cache"},
+            )
+        raise HTTPException(status_code=404)
+
+    @app.api_route("/sw.js", methods=["GET", "HEAD"])
+    async def serve_sw():
+        sw_path = _DIST_DIR / "sw.js"
+        if sw_path.is_file():
+            return FileResponse(
+                str(sw_path),
+                media_type="application/javascript",
+                headers={
+                    "Service-Worker-Allowed": "/",
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                },
+            )
+        raise HTTPException(status_code=404)
+
+    @app.api_route("/apple-touch-icon.png", methods=["GET", "HEAD"])
+    async def serve_apple_touch_icon():
+        icon_path = _DIST_DIR / "apple-touch-icon.png"
+        if icon_path.is_file():
+            return FileResponse(
+                str(icon_path),
+                media_type="image/png",
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
+        raise HTTPException(status_code=404)
+
+    @app.api_route("/apple-touch-icon-precomposed.png", methods=["GET", "HEAD"])
+    async def serve_apple_touch_icon_precomposed():
+        icon_path = _DIST_DIR / "apple-touch-icon-precomposed.png"
+        if icon_path.is_file():
+            return FileResponse(
+                str(icon_path),
+                media_type="image/png",
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
+        raise HTTPException(status_code=404)
+
+    @app.api_route("/favicon.png", methods=["GET", "HEAD"])
+    @app.api_route("/favicon.ico", methods=["GET", "HEAD"])
+    async def serve_favicon():
+        icon_path = _DIST_DIR / "favicon.png"
+        if icon_path.is_file():
+            return FileResponse(
+                str(icon_path),
+                media_type="image/png",
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
+        raise HTTPException(status_code=404)
+
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"])
+    async def serve_spa(full_path: str):
+        if full_path in ("api", "stream", "audio") or full_path.startswith(("api/", "stream/", "audio/")):
+            raise HTTPException(status_code=404)
+        candidate = _DIST_DIR / full_path
+        if full_path and candidate.is_file():
+            media_type, _ = mimetypes.guess_type(str(candidate))
+            return FileResponse(str(candidate), media_type=media_type)
+        return FileResponse(str(_DIST_DIR / "index.html"), media_type="text/html")

@@ -1,0 +1,386 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  ListFilter,
+  ListMusic,
+  Loader2,
+  MoreHorizontal,
+  Play,
+  RefreshCw,
+  UserPlus,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import { usePlayer } from '../context/PlayerContext';
+import {
+  fetchHomeFeed,
+  fetchRemotePlaylistTracks,
+  isYouTubeLoggedIn,
+  prefetchTrackStreams,
+} from '../services/api';
+import {
+  HomeFeedMode,
+  HomeFilterMode,
+  HomeSection,
+  RemotePlaylist,
+  Track,
+} from '../types/music';
+import { getThumbnailFallback } from '../utils/time';
+
+interface HomePageProps {
+  authRevision: number;
+  onOpenRemotePlaylist: (playlist: RemotePlaylist) => void;
+  onOpenTrackActions: (track: Track) => void;
+  onShowToast: (msg: string) => void;
+}
+
+export const HomePage: React.FC<HomePageProps> = ({
+  authRevision,
+  onOpenRemotePlaylist,
+  onOpenTrackActions,
+  onShowToast,
+}) => {
+  const { currentTrack, playSingleTrackWithRadio, playPlaylist } = usePlayer();
+
+  const [feedMode, setFeedMode] = useState<HomeFeedMode>('music');
+  const [filterMode, setFilterMode] = useState<HomeFilterMode>('all');
+  const [sections, setSections] = useState<HomeSection[]>([]);
+  const [continuationToken, setContinuationToken] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [quickPlayingId, setQuickPlayingId] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+
+  const isLoggedIn = isYouTubeLoggedIn();
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+
+  const loadInitial = useCallback(
+    async (showLoader = true) => {
+      if (showLoader) setIsLoading(true);
+      setErrorMessage(null);
+      setContinuationToken(null);
+      try {
+        const page = await fetchHomeFeed(feedMode);
+        setSections(page.sections ?? []);
+        setContinuationToken(page.continuationToken ?? null);
+        const topTrackIDs = (page.sections ?? [])
+          .flatMap((s) => s.items)
+          .filter((i): i is { kind: 'track'; id: string; track: Track } => i.kind === 'track')
+          .slice(0, 3)
+          .map((i) => i.track.videoID);
+        if (topTrackIDs.length) {
+          prefetchTrackStreams(topTrackIDs).catch(() => {});
+        }
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Không thể tải Trang chủ.');
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [feedMode]
+  );
+
+  useEffect(() => {
+    loadInitial(true);
+  }, [loadInitial, authRevision]);
+
+  const loadMore = useCallback(async () => {
+    if (isLoading || isLoadingMore || !continuationToken) return;
+    setIsLoadingMore(true);
+    try {
+      const next = await fetchHomeFeed(feedMode, continuationToken);
+      setSections((prev) => {
+        const merged = prev.map((s) => ({ ...s, items: [...s.items] }));
+        const byTitle = new Map<string, number>();
+        merged.forEach((s, idx) => byTitle.set(s.title.toLowerCase(), idx));
+
+        for (const incoming of next.sections ?? []) {
+          if (!incoming.items.length) continue;
+          const key = incoming.title.toLowerCase();
+          const idx = byTitle.get(key);
+          if (idx !== undefined) {
+            const seenIds = new Set(merged[idx].items.map((x) => x.id));
+            for (const item of incoming.items) {
+              if (!seenIds.has(item.id)) {
+                seenIds.add(item.id);
+                merged[idx].items.push(item);
+              }
+            }
+          } else {
+            byTitle.set(key, merged.length);
+            merged.push(incoming);
+          }
+        }
+        return merged;
+      });
+      setContinuationToken(next.continuationToken ?? null);
+    } catch {
+      setContinuationToken(null);
+    } finally {
+      setIsLoadingMore(false);
+    }
+  }, [continuationToken, feedMode, isLoading, isLoadingMore]);
+
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          loadMore();
+        }
+      },
+      { rootMargin: '250px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [loadMore]);
+
+  const displayedSections = useMemo(() => {
+    if (filterMode === 'all') return sections;
+    return sections
+      .map((sec) => ({
+        ...sec,
+        items: sec.items.filter((it) => it.kind === 'playlist'),
+      }))
+      .filter((sec) => sec.items.length > 0);
+  }, [filterMode, sections]);
+
+  const handleQuickPlayPlaylist = async (e: React.MouseEvent, playlist: RemotePlaylist) => {
+    e.stopPropagation();
+    if (quickPlayingId) return;
+    setQuickPlayingId(playlist.id);
+    try {
+      const tracks = await fetchRemotePlaylistTracks(playlist);
+      if (tracks.length > 0) {
+        playPlaylist(tracks, 0, false);
+      } else {
+        onShowToast('Không tìm thấy bài hát trong danh sách này');
+      }
+    } catch {
+      onShowToast('Không thể phát danh sách này');
+    } finally {
+      setQuickPlayingId(null);
+    }
+  };
+
+  return (
+    <div className="page-container">
+      <header className="page-top-header">
+        <h1>Trang chủ</h1>
+        <div className="header-actions">
+          <button
+            type="button"
+            className={`filter-chip ${filterMode === 'playlistsOnly' ? 'is-active' : ''}`}
+            onClick={() =>
+              setFilterMode((prev) => (prev === 'all' ? 'playlistsOnly' : 'all'))
+            }
+          >
+            <ListFilter size={15} />
+            <span>{filterMode === 'playlistsOnly' ? 'Playlist & Mix' : 'Tất cả'}</span>
+          </button>
+
+          <button
+            type="button"
+            className="icon-hit-btn"
+            onClick={() => loadInitial(true)}
+            aria-label="Làm mới Trang chủ"
+          >
+            <RefreshCw size={18} className={isLoading ? 'spin' : ''} />
+          </button>
+
+          {isLoggedIn && (
+            <span title="Đã kết nối YouTube" className="accent-text" style={{ display: 'flex' }}>
+              <CheckCircle2 size={18} />
+            </span>
+          )}
+        </div>
+      </header>
+
+      <div className="segmented-control">
+        <button
+          type="button"
+          className={`segmented-btn ${feedMode === 'music' ? 'is-active' : ''}`}
+          onClick={() => setFeedMode('music')}
+        >
+          Nhạc đề xuất
+        </button>
+        <button
+          type="button"
+          className={`segmented-btn ${feedMode === 'video' ? 'is-active' : ''}`}
+          onClick={() => setFeedMode('video')}
+        >
+          Video đề xuất
+        </button>
+      </div>
+
+      {!isLoggedIn && !bannerDismissed && (
+        <div className="guest-banner">
+          <UserPlus size={18} className="accent-text shrink-0" />
+          <span>Đăng nhập Cookie YouTube trong Cài đặt để xem đề xuất riêng của bạn</span>
+          <button
+            type="button"
+            className="icon-hit-btn-sm"
+            onClick={() => setBannerDismissed(true)}
+            aria-label="Ẩn thông báo"
+          >
+            <X size={15} />
+          </button>
+        </div>
+      )}
+
+      {isLoading && sections.length === 0 ? (
+        <div className="center-state">
+          <Loader2 size={32} className="spin accent-text" />
+          <p>Đang tải đề xuất...</p>
+        </div>
+      ) : errorMessage && sections.length === 0 ? (
+        <div className="center-state">
+          <WifiOff size={36} className="muted-icon" />
+          <h3>Không thể tải Trang chủ</h3>
+          <p>{errorMessage}</p>
+          <button type="button" className="pill-accent" onClick={() => loadInitial(true)}>
+            Thử lại
+          </button>
+        </div>
+      ) : displayedSections.length === 0 ? (
+        <div className="center-state">
+          <ListMusic size={36} className="muted-icon" />
+          <h3>
+            {filterMode === 'playlistsOnly'
+              ? 'Chưa có Playlist & Mix ở mục này'
+              : 'Chưa có nội dung đề xuất'}
+          </h3>
+          {filterMode === 'playlistsOnly' && (
+            <button type="button" className="pill-accent" onClick={() => setFilterMode('all')}>
+              Xem tất cả
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="home-sections">
+          {displayedSections.map((section) => {
+            const sectionTracks = section.items
+              .filter((i): i is { kind: 'track'; id: string; track: Track } => i.kind === 'track')
+              .map((i) => i.track);
+
+            return (
+              <section key={section.id} className="home-shelf">
+                <div className="shelf-header">
+                  <h2>{section.title}</h2>
+                  {sectionTracks.length > 0 && (
+                    <button
+                      type="button"
+                      className="text-btn accent-text"
+                      onClick={() => playPlaylist(sectionTracks, 0, false)}
+                    >
+                      Phát tất cả
+                    </button>
+                  )}
+                </div>
+
+                <div className="shelf-scroll">
+                  {section.items.map((item) => {
+                    if (item.kind === 'playlist') {
+                      const pl = item.playlist;
+                      const isQuick = quickPlayingId === pl.id;
+                      return (
+                        <div
+                          key={item.id}
+                          className={`home-card ${feedMode === 'video' ? 'is-wide' : ''}`}
+                          onClick={() => onOpenRemotePlaylist(pl)}
+                          role="button"
+                          tabIndex={0}
+                        >
+                          <div className="home-card-art-wrap is-playlist">
+                            <img
+                              src={getThumbnailFallback(pl.seedVideoId ?? '', pl.thumbnailURL)}
+                              alt={pl.title}
+                              className="home-card-img"
+                              loading="lazy"
+                            />
+                            <span className={`card-badge ${pl.isMix ? 'is-mix' : ''}`}>
+                              <ListMusic size={10} />
+                              {pl.isMix ? 'Mix' : 'Playlist'}
+                            </span>
+                            <button
+                              type="button"
+                              className="card-quick-play"
+                              aria-label="Phát ngay"
+                              onClick={(e) => handleQuickPlayPlaylist(e, pl)}
+                            >
+                              {isQuick ? (
+                                <Loader2 size={14} className="spin" />
+                              ) : (
+                                <Play size={14} fill="currentColor" style={{ marginLeft: 1 }} />
+                              )}
+                            </button>
+                          </div>
+                          <div className="home-card-title">{pl.title}</div>
+                          <div className="home-card-sub">{pl.subtitle}</div>
+                        </div>
+                      );
+                    }
+
+                    const tr = item.track;
+                    const isCurrent = currentTrack?.videoID === tr.videoID;
+                    return (
+                      <div
+                        key={item.id}
+                        className={`home-card ${feedMode === 'video' ? 'is-wide' : ''}`}
+                        onPointerDown={() => {
+                          prefetchTrackStreams([tr.videoID], true).catch(() => {});
+                        }}
+                        onClick={() => playSingleTrackWithRadio(tr)}
+                        role="button"
+                        tabIndex={0}
+                      >
+                        <div className={`home-card-art-wrap ${isCurrent ? 'is-current' : ''}`}>
+                          <img
+                            src={getThumbnailFallback(tr.videoID, tr.thumbnailURL)}
+                            alt={tr.title}
+                            className="home-card-img"
+                            loading="lazy"
+                          />
+                        </div>
+                        <div className="home-card-foot">
+                          <div className="home-card-text">
+                            <div className={`home-card-title ${isCurrent ? 'accent-text' : ''}`}>
+                              {tr.title}
+                            </div>
+                            <div className="home-card-sub">{tr.channelName}</div>
+                          </div>
+                          <button
+                            type="button"
+                            className="icon-hit-btn-sm"
+                            aria-label="Tùy chọn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenTrackActions(tr);
+                            }}
+                          >
+                            <MoreHorizontal size={16} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            );
+          })}
+
+          <div ref={sentinelRef} className="load-more-sentinel">
+            {isLoadingMore && (
+              <div className="inline-status">
+                <Loader2 size={16} className="spin accent-text" />
+                <span>Đang tải thêm đề xuất...</span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

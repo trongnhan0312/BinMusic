@@ -1,0 +1,1538 @@
+import hashlib
+import re
+import time
+import unicodedata
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import yt_dlp
+
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+)
+
+STREAM_CACHE_TTL = 20 * 60  # 20 minutes
+_stream_cache: Dict[str, Tuple[dict, float]] = {}
+
+
+def validate_video_id(candidate: Optional[str]) -> Optional[str]:
+    if not candidate:
+        return None
+    cleaned = candidate.strip()
+    return cleaned if _VIDEO_ID_RE.match(cleaned) else None
+
+
+def extract_video_id_from_url(raw: str) -> Optional[str]:
+    trimmed = raw.strip()
+    if not trimmed.startswith(("http://", "https://")):
+        return None
+    parsed = urlparse(trimmed)
+    host = (parsed.hostname or "").lower()
+    valid_hosts = {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be",
+        "www.youtu.be",
+    }
+    if host not in valid_hosts:
+        return None
+
+    if "youtu.be" in host:
+        parts = [p for p in parsed.path.split("/") if p]
+        return validate_video_id(parts[0]) if parts else None
+
+    qs = parse_qs(parsed.query)
+    if "v" in qs and qs["v"]:
+        vid = validate_video_id(qs["v"][0])
+        if vid:
+            return vid
+
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) >= 2 and parts[0].lower() in {"shorts", "embed", "live", "v"}:
+        return validate_video_id(parts[1])
+    return None
+
+
+def parse_youtube_duration(text: Optional[str]) -> float:
+    if not text or ":" not in text:
+        return 0.0
+    parts = [p.strip() for p in text.strip().split(":")]
+    if len(parts) not in (2, 3):
+        return 0.0
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return 0.0
+    if any(n < 0 for n in nums):
+        return 0.0
+    if len(nums) == 2:
+        mins, secs = nums
+        return float(mins * 60 + secs) if secs < 60 else 0.0
+    hours, mins, secs = nums
+    return float(hours * 3600 + mins * 60 + secs) if (mins < 60 and secs < 60) else 0.0
+
+
+def extract_text(obj: Any) -> Optional[str]:
+    if not isinstance(obj, dict):
+        return None
+    simple = obj.get("simpleText")
+    if isinstance(simple, str) and simple:
+        return simple
+    runs = obj.get("runs")
+    if isinstance(runs, list):
+        joined = "".join(r.get("text", "") for r in runs if isinstance(r, dict))
+        return joined or None
+    return None
+
+
+def extract_thumbnail_url(obj: Any) -> Optional[str]:
+    if isinstance(obj, dict):
+        thumbs = obj.get("thumbnails")
+        if isinstance(thumbs, list) and thumbs:
+            last = thumbs[-1]
+            if isinstance(last, dict) and isinstance(last.get("url"), str):
+                url = last["url"]
+                return f"https:{url}" if url.startswith("//") else url
+        sources = obj.get("sources")
+        if isinstance(sources, list) and sources:
+            last = sources[-1]
+            if isinstance(last, dict) and isinstance(last.get("url"), str):
+                url = last["url"]
+                return f"https:{url}" if url.startswith("//") else url
+        for val in obj.values():
+            found = extract_thumbnail_url(val)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for elem in obj:
+            found = extract_thumbnail_url(elem)
+            if found:
+                return found
+    return None
+
+
+def make_sapisidhash_header(cookie_header: Optional[str], origin: str) -> Optional[str]:
+    if not cookie_header:
+        return None
+    cookie_map: Dict[str, str] = {}
+    for pair in cookie_header.split(";"):
+        if "=" in pair:
+            k, v = pair.split("=", 1)
+            cookie_map[k.strip()] = v.strip()
+    sapisid = cookie_map.get("SAPISID") or cookie_map.get("__Secure-3PAPISID")
+    if not sapisid:
+        return None
+    ts = int(time.time())
+    raw = f"{ts} {sapisid} {origin}"
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()
+    return f"SAPISIDHASH {ts}_{digest}"
+
+
+def _yt_oauth_creds() -> Tuple[str, str]:
+    import os
+    cid = os.getenv(
+        "YOUTUBE_OAUTH_CLIENT_ID",
+        "861556708454-d6dlm3lh05idd8npek18k6be8ba3oc68.apps.googleusercontent.com",
+    ).strip()
+    csec = os.getenv("YOUTUBE_OAUTH_CLIENT_SECRET", "SboVhoG9s0rNafixCSGGKXAT").strip()
+    return cid, csec
+
+
+async def start_youtube_device_login() -> dict:
+    cid, _ = _yt_oauth_creds()
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        resp = await client.post(
+            "https://oauth2.googleapis.com/device/code",
+            data={
+                "client_id": cid,
+                "scope": "https://www.googleapis.com/auth/youtube",
+            },
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def poll_youtube_device_login(device_code: str) -> dict:
+    cid, csec = _yt_oauth_creds()
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        resp = await client.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": cid,
+                "client_secret": csec,
+                "device_code": device_code,
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            },
+        )
+        data = resp.json()
+        if resp.status_code == 200 and data.get("access_token"):
+            return {"status": "authorized", **data}
+        err = data.get("error", "")
+        if err in ("authorization_pending", "slow_down"):
+            return {"status": "pending", "error": err}
+        return {"status": "error", "error": data.get("error_description") or err or f"HTTP {resp.status_code}"}
+
+
+async def refresh_youtube_oauth_token(refresh_token: str) -> dict:
+    cid, csec = _yt_oauth_creds()
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        resp = await client.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": cid,
+                "client_secret": csec,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def post_innertube(
+    url: str,
+    origin: str,
+    client_name: str,
+    client_version: str,
+    extra_body: Dict[str, Any],
+    cookie_header: Optional[str] = None,
+    oauth_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": _USER_AGENT,
+        "Origin": origin,
+        "X-Origin": origin,
+        "Referer": f"{origin}/",
+    }
+    auth_header = make_sapisidhash_header(cookie_header, origin)
+    if cookie_header and auth_header:
+        headers["Cookie"] = cookie_header
+        headers["Authorization"] = auth_header
+        headers["X-Goog-AuthUser"] = "0"
+    elif oauth_token:
+        headers["Authorization"] = f"Bearer {oauth_token}"
+
+    body: Dict[str, Any] = {
+        "context": {
+            "client": {
+                "clientName": client_name,
+                "clientVersion": client_version,
+                "hl": "vi",
+                "gl": "VN",
+            }
+        }
+    }
+    body.update(extra_body)
+
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        resp = await client.post(url, headers=headers, json=body)
+        resp.raise_for_status()
+        return resp.json()
+
+
+# ---------------------------------------------------------------------------
+# Audio Stream Resolution (yt-dlp, cached)
+# ---------------------------------------------------------------------------
+
+
+def resolve_audio_info(video_id: str, force_refresh: bool = False) -> dict:
+    now = time.time()
+    if not force_refresh:
+        cached = _stream_cache.get(video_id)
+        if cached and cached[1] > now:
+            return {**cached[0], "cached": True}
+
+    ydl_opts = {
+        "format": "140/bestaudio[ext=m4a]/bestaudio",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "extract_flat": False,
+        "cachedir": False,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["ios", "android"],
+            }
+        },
+    }
+
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+        stream_url = info.get("url")
+        if not stream_url:
+            raise ValueError("No audio stream URL found")
+
+        # Read accurate `dur=` from stream URL if available
+        duration = float(info.get("duration") or 0)
+        qs = parse_qs(urlparse(stream_url).query)
+        if "dur" in qs and qs["dur"]:
+            try:
+                dur_param = float(qs["dur"][0])
+                if dur_param > 0:
+                    duration = dur_param
+            except ValueError:
+                pass
+
+        payload = {
+            "stream_url": stream_url,
+            "duration": duration,
+            "title": info.get("title") or "",
+            "channelName": info.get("uploader") or info.get("channel") or "YouTube",
+            "thumbnailURL": info.get("thumbnail") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+            "ext": info.get("ext") or "m4a",
+            "mimeType": "audio/mp4" if (info.get("ext") in (None, "m4a", "mp4")) else "audio/webm",
+            "cached": False,
+        }
+
+    # Respect YouTube `expire=` query param minus 2 minutes
+    expiry = now + STREAM_CACHE_TTL
+    qs = parse_qs(urlparse(payload["stream_url"]).query)
+    if "expire" in qs and qs["expire"]:
+        try:
+            url_exp = float(qs["expire"][0]) - 120
+            if url_exp > now:
+                expiry = min(expiry, url_exp)
+        except ValueError:
+            pass
+
+    _stream_cache[video_id] = (payload, expiry)
+    return payload
+
+
+def invalidate_audio_cache(video_id: str) -> None:
+    _stream_cache.pop(video_id, None)
+
+
+def clear_all_caches() -> None:
+    _stream_cache.clear()
+
+
+# ---------------------------------------------------------------------------
+# Search (InnerTube + Direct URL)
+# ---------------------------------------------------------------------------
+
+
+def _parse_video_renderer(renderer: Dict[str, Any]) -> Optional[dict]:
+    vid = validate_video_id(renderer.get("videoId"))
+    if not vid:
+        return None
+    nav = renderer.get("navigationEndpoint") or {}
+    if isinstance(nav, dict) and "reelWatchEndpoint" in nav:
+        return None
+
+    title = extract_text(renderer.get("title")) or "Không có tiêu đề"
+    channel = (
+        extract_text(renderer.get("ownerText"))
+        or extract_text(renderer.get("longBylineText"))
+        or extract_text(renderer.get("shortBylineText"))
+        or "YouTube"
+    )
+    duration = parse_youtube_duration(extract_text(renderer.get("lengthText")))
+    thumb = extract_thumbnail_url(renderer.get("thumbnail")) or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+    return {
+        "videoID": vid,
+        "title": title,
+        "channelName": channel,
+        "duration": duration,
+        "thumbnailURL": thumb,
+    }
+
+
+def _collect_search_renderers(node: Any, tracks: List[dict], seen: Set[str]) -> None:
+    if isinstance(node, dict):
+        if any(
+            k in node
+            for k in (
+                "adSlotRenderer",
+                "promotedSparklesWebRenderer",
+                "promotedVideoRenderer",
+                "channelRenderer",
+                "playlistRenderer",
+            )
+        ):
+            return
+        vr = node.get("videoRenderer")
+        if isinstance(vr, dict):
+            parsed = _parse_video_renderer(vr)
+            if parsed and parsed["videoID"] not in seen:
+                seen.add(parsed["videoID"])
+                tracks.append(parsed)
+            return
+        for val in node.values():
+            _collect_search_renderers(val, tracks, seen)
+    elif isinstance(node, list):
+        for elem in node:
+            _collect_search_renderers(elem, tracks, seen)
+
+
+async def search_youtube(query: str) -> List[dict]:
+    trimmed = query.strip()
+    if not trimmed:
+        return []
+
+    direct_vid = extract_video_id_from_url(trimmed) or validate_video_id(trimmed)
+    if direct_vid:
+        try:
+            data = await post_innertube(
+                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                "https://www.youtube.com",
+                "WEB",
+                "2.20240826.01.00",
+                {"videoId": direct_vid},
+            )
+            details = data.get("videoDetails") or {}
+            if details.get("title"):
+                return [
+                    {
+                        "videoID": direct_vid,
+                        "title": details["title"],
+                        "channelName": details.get("author") or "YouTube",
+                        "duration": float(details.get("lengthSeconds") or 0),
+                        "thumbnailURL": extract_thumbnail_url(details.get("thumbnail"))
+                        or f"https://i.ytimg.com/vi/{direct_vid}/hqdefault.jpg",
+                    }
+                ]
+        except Exception:
+            pass
+        return [
+            {
+                "videoID": direct_vid,
+                "title": f"YouTube Video ({direct_vid})",
+                "channelName": "YouTube",
+                "duration": 0.0,
+                "thumbnailURL": f"https://i.ytimg.com/vi/{direct_vid}/hqdefault.jpg",
+            }
+        ]
+
+    data = await post_innertube(
+        "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+        "https://www.youtube.com",
+        "WEB",
+        "2.20240826.01.00",
+        {"query": trimmed, "params": "EgIQAQ=="},
+    )
+    tracks: List[dict] = []
+    seen: Set[str] = set()
+    _collect_search_renderers(data, tracks, seen)
+    return tracks
+
+
+# ---------------------------------------------------------------------------
+# Smart Radio / Up Next (Anti-Duplicate Core Song Title Filter)
+# ---------------------------------------------------------------------------
+
+_BRACKET_RE = re.compile(r"\([^\)]*\)|\[[^\]]*\]|【[^】]*】|\|.*$")
+_NOISE_WORDS = [
+    "official music video",
+    "music video",
+    "lyric video",
+    "sped up",
+    "official",
+    "lyrics",
+    "lyric",
+    "audio",
+    "karaoke",
+    "beat",
+    "cover",
+    "remix",
+    "live",
+    "slowed",
+    "reverb",
+    "lofi",
+    "lo-fi",
+    "mv",
+    "m/v",
+    "hd",
+    "4k",
+    "full",
+    "acoustic",
+    "instrumental",
+    "mashup",
+    "version",
+    "ver",
+]
+_NOISE_PATTERNS = [re.compile(r"\b" + re.escape(w) + r"\b", re.IGNORECASE) for w in _NOISE_WORDS]
+
+
+def normalize_song_title(title: str) -> str:
+    cleaned = title.lower().replace("đ", "d")
+    cleaned = "".join(
+        ch for ch in unicodedata.normalize("NFD", cleaned) if unicodedata.category(ch) != "Mn"
+    )
+    cleaned = _BRACKET_RE.sub(" ", cleaned)
+    for pat in _NOISE_PATTERNS:
+        cleaned = pat.sub(" ", cleaned)
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", cleaned)
+    return " ".join(cleaned.split())
+
+
+def _is_duplicate_core(candidate: str, reference: str) -> bool:
+    if not candidate or not reference:
+        return False
+    if candidate == reference:
+        return True
+    if len(reference) >= 4 and reference in candidate:
+        return True
+    if len(candidate) >= 4 and candidate in reference:
+        return True
+    return False
+
+
+def _collect_radio_items(node: Any, panel: List[dict], secondary: List[dict], seen: Set[str]) -> None:
+    if isinstance(node, dict):
+        if any(
+            k in node
+            for k in ("adSlotRenderer", "promotedSparklesWebRenderer", "reelItemRenderer", "shortsLockupViewModel")
+        ):
+            return
+        for key, target in (("playlistPanelVideoRenderer", panel), ("compactVideoRenderer", secondary)):
+            renderer = node.get(key)
+            if isinstance(renderer, dict):
+                vid = validate_video_id(renderer.get("videoId"))
+                if vid and vid not in seen:
+                    seen.add(vid)
+                    target.append(
+                        {
+                            "videoID": vid,
+                            "title": extract_text(renderer.get("title")) or "Không có tiêu đề",
+                            "channelName": extract_text(renderer.get("shortBylineText"))
+                            or extract_text(renderer.get("longBylineText"))
+                            or "YouTube",
+                            "duration": parse_youtube_duration(extract_text(renderer.get("lengthText"))),
+                            "thumbnailURL": extract_thumbnail_url(renderer.get("thumbnail"))
+                            or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                        }
+                    )
+                return
+
+        lockup = node.get("lockupViewModel")
+        if isinstance(lockup, dict) and "VIDEO" in str(lockup.get("contentType", "")).upper():
+            cmd = (
+                lockup.get("rendererContext", {})
+                .get("commandContext", {})
+                .get("onTap", {})
+                .get("innertubeCommand", {})
+            )
+            vid = validate_video_id(cmd.get("watchEndpoint", {}).get("videoId") or lockup.get("contentId"))
+            if vid and vid not in seen:
+                seen.add(vid)
+                meta = (lockup.get("metadata") or {}).get("lockupMetadataViewModel") or {}
+                title = (meta.get("title") or {}).get("content") or "Không có tiêu đề"
+                rows = (meta.get("metadata") or {}).get("contentMetadataViewModel", {}).get("metadataRows") or []
+                artist = "YouTube"
+                if rows and isinstance(rows[0], dict):
+                    parts = rows[0].get("metadataParts") or []
+                    if parts and isinstance(parts[0], dict):
+                        artist = (parts[0].get("text") or {}).get("content") or "YouTube"
+                secondary.append(
+                    {
+                        "videoID": vid,
+                        "title": title,
+                        "channelName": artist,
+                        "duration": 0.0,
+                        "thumbnailURL": extract_thumbnail_url(lockup.get("contentImage"))
+                        or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                    }
+                )
+            return
+
+        for val in node.values():
+            _collect_radio_items(val, panel, secondary, seen)
+    elif isinstance(node, list):
+        for elem in node:
+            _collect_radio_items(elem, panel, secondary, seen)
+
+
+async def fetch_radio_tracks(
+    video_id: str,
+    seed_title: str = "",
+    exclude_ids: Optional[List[str]] = None,
+    cookie_header: Optional[str] = None,
+    limit: int = 22,
+) -> List[dict]:
+    excluded_vids: Set[str] = set(exclude_ids or [])
+    excluded_vids.add(video_id)
+    seed_core = normalize_song_title(seed_title)
+    seen_cores: Set[str] = {seed_core} if seed_core else set()
+
+    raw_candidates: List[dict] = []
+    # Priority 1: YouTube Music Radio (WEB_REMIX)
+    try:
+        music_json = await post_innertube(
+            "https://music.youtube.com/youtubei/v1/next?prettyPrint=false",
+            "https://music.youtube.com",
+            "WEB_REMIX",
+            "1.20240826.01.00",
+            {"videoId": video_id, "playlistId": f"RDAMVM{video_id}", "isAudioOnly": True},
+            cookie_header=cookie_header,
+        )
+        panel, secondary = [], []
+        _collect_radio_items(music_json, panel, secondary, set())
+        raw_candidates = panel + secondary
+    except Exception:
+        raw_candidates = []
+
+    if not raw_candidates:
+        web_json = await post_innertube(
+            "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
+            "https://www.youtube.com",
+            "WEB",
+            "2.20240826.01.00",
+            {"videoId": video_id, "playlistId": f"RD{video_id}"},
+            cookie_header=cookie_header,
+        )
+        panel, secondary = [], []
+        _collect_radio_items(web_json, panel, secondary, set())
+        raw_candidates = panel + secondary
+
+    accepted: List[dict] = []
+    for item in raw_candidates:
+        if len(accepted) >= limit:
+            break
+        vid = item["videoID"]
+        if vid in excluded_vids:
+            continue
+        dur = float(item.get("duration") or 0)
+        if dur > 0 and (dur < 45 or dur > 15 * 60):
+            continue
+        core = normalize_song_title(item.get("title", ""))
+        if core:
+            if _is_duplicate_core(core, seed_core) or any(_is_duplicate_core(core, c) for c in seen_cores):
+                continue
+            seen_cores.add(core)
+        excluded_vids.add(vid)
+        accepted.append(item)
+
+    return accepted
+
+
+# ---------------------------------------------------------------------------
+# Home Feed (Music + Video + Playlists/Mixes + Continuation Pagination)
+# ---------------------------------------------------------------------------
+
+
+def _extract_continuation_token(node: Any) -> Optional[str]:
+    if isinstance(node, dict):
+        conts = node.get("continuations")
+        if isinstance(conts, list) and conts:
+            first = conts[0]
+            if isinstance(first, dict):
+                token = (first.get("nextContinuationData") or {}).get("continuation")
+                if isinstance(token, str) and token:
+                    return token
+        cont_item = node.get("continuationItemRenderer")
+        if isinstance(cont_item, dict):
+            token = (
+                cont_item.get("continuationEndpoint", {})
+                .get("continuationCommand", {})
+                .get("token")
+            )
+            if isinstance(token, str) and token:
+                return token
+        for val in node.values():
+            found = _extract_continuation_token(val)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for elem in node:
+            found = _extract_continuation_token(elem)
+            if found:
+                return found
+    return None
+
+
+def _strip_vl(browse_id: Optional[str]) -> Optional[str]:
+    if browse_id and browse_id.startswith("VL") and len(browse_id) > 2:
+        return browse_id[2:]
+    return None
+
+
+def _find_video_id_nested(node: Any) -> Optional[str]:
+    if isinstance(node, dict):
+        we = node.get("watchEndpoint")
+        if isinstance(we, dict):
+            vid = validate_video_id(we.get("videoId"))
+            if vid:
+                return vid
+        pid = node.get("playlistItemData")
+        if isinstance(pid, dict):
+            vid = validate_video_id(pid.get("videoId"))
+            if vid:
+                return vid
+        vid = validate_video_id(node.get("videoId"))
+        if vid:
+            return vid
+        for val in node.values():
+            found = _find_video_id_nested(val)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for elem in node:
+            found = _find_video_id_nested(elem)
+            if found:
+                return found
+    return None
+
+
+def _duration_from_subtitle(subtitle: str) -> float:
+    for part in reversed([p.strip() for p in subtitle.split("•")]):
+        dur = parse_youtube_duration(part)
+        if dur > 0:
+            return dur
+    return 0.0
+
+
+def _make_playlist_item(
+    browse_id: Optional[str],
+    playlist_id: Optional[str],
+    seed_video_id: Optional[str],
+    title: str,
+    subtitle: str,
+    thumbnail: str,
+    is_mix: bool,
+) -> dict:
+    pid = playlist_id or browse_id or title
+    return {
+        "kind": "playlist",
+        "id": f"playlist-{pid}",
+        "playlist": {
+            "id": pid,
+            "browseId": browse_id,
+            "playlistId": playlist_id,
+            "seedVideoId": seed_video_id,
+            "title": title,
+            "subtitle": subtitle or ("YouTube Mix" if is_mix else "Playlist"),
+            "thumbnailURL": thumbnail
+            or (f"https://i.ytimg.com/vi/{seed_video_id}/hqdefault.jpg" if seed_video_id else ""),
+            "isMix": is_mix,
+        },
+    }
+
+
+def _make_track_item(track: dict) -> dict:
+    return {
+        "kind": "track",
+        "id": f"track-{track['videoID']}",
+        "track": track,
+    }
+
+
+def _parse_music_two_row(item: Dict[str, Any]) -> Optional[dict]:
+    title = extract_text(item.get("title")) or "Không có tiêu đề"
+    subtitle = extract_text(item.get("subtitle")) or "YouTube Music"
+    thumb = extract_thumbnail_url(item.get("thumbnailRenderer")) or ""
+    nav = item.get("navigationEndpoint") or {}
+
+    browse_ep = nav.get("browseEndpoint") or {}
+    browse_id = browse_ep.get("browseId")
+    if isinstance(browse_id, str) and (browse_id.startswith("VL") or browse_id.startswith("MPRE")):
+        pid = _strip_vl(browse_id)
+        is_mix = browse_id.startswith("VLRD") or (pid or "").startswith("RD") or "mix" in title.lower()
+        return _make_playlist_item(browse_id, pid, None, title, subtitle, thumb, is_mix)
+
+    watch_pl = nav.get("watchPlaylistEndpoint") or {}
+    if isinstance(watch_pl.get("playlistId"), str) and watch_pl["playlistId"]:
+        pid = watch_pl["playlistId"]
+        is_mix = pid.startswith("RD") or "mix" in title.lower()
+        return _make_playlist_item(None, pid, None, title, subtitle, thumb, is_mix)
+
+    watch_ep = nav.get("watchEndpoint") or {}
+    vid = validate_video_id(watch_ep.get("videoId"))
+    if vid:
+        pid = watch_ep.get("playlistId")
+        dur = _duration_from_subtitle(subtitle)
+        if isinstance(pid, str) and pid.startswith("RD") and dur <= 0:
+            return _make_playlist_item(None, pid, vid, title, subtitle, thumb, True)
+        channel = subtitle.split("•")[0].strip() or "YouTube Music"
+        return _make_track_item(
+            {
+                "videoID": vid,
+                "title": title,
+                "channelName": channel,
+                "duration": dur,
+                "thumbnailURL": thumb or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+            }
+        )
+
+    nested_vid = _find_video_id_nested(item)
+    if nested_vid:
+        channel = subtitle.split("•")[0].strip() or "YouTube Music"
+        return _make_track_item(
+            {
+                "videoID": nested_vid,
+                "title": title,
+                "channelName": channel,
+                "duration": _duration_from_subtitle(subtitle),
+                "thumbnailURL": thumb or f"https://i.ytimg.com/vi/{nested_vid}/hqdefault.jpg",
+            }
+        )
+    return None
+
+
+def _parse_music_responsive_item(item: Dict[str, Any]) -> Optional[dict]:
+    title = "Không có tiêu đề"
+    subtitle = "YouTube Music"
+    duration = 0.0
+
+    flex = item.get("flexColumns") or []
+    if len(flex) > 0 and isinstance(flex[0], dict):
+        col = flex[0].get("musicResponsiveListItemFlexColumnRenderer") or {}
+        title = extract_text(col.get("text")) or title
+    if len(flex) > 1 and isinstance(flex[1], dict):
+        col = flex[1].get("musicResponsiveListItemFlexColumnRenderer") or {}
+        subtitle = extract_text(col.get("text")) or subtitle
+        duration = _duration_from_subtitle(subtitle)
+
+    fixed = item.get("fixedColumns") or []
+    if fixed and isinstance(fixed[0], dict):
+        col = fixed[0].get("musicResponsiveListItemFixedColumnRenderer") or {}
+        parsed = parse_youtube_duration(extract_text(col.get("text")))
+        if parsed > 0:
+            duration = parsed
+
+    thumb = extract_thumbnail_url(item.get("thumbnail")) or ""
+    nav = item.get("navigationEndpoint") or {}
+
+    browse_id = (nav.get("browseEndpoint") or {}).get("browseId")
+    if isinstance(browse_id, str) and (browse_id.startswith("VL") or browse_id.startswith("MPRE")):
+        pid = _strip_vl(browse_id)
+        is_mix = browse_id.startswith("VLRD") or (pid or "").startswith("RD")
+        return _make_playlist_item(browse_id, pid, None, title, subtitle, thumb, is_mix)
+
+    watch_pl_id = (nav.get("watchPlaylistEndpoint") or {}).get("playlistId")
+    if isinstance(watch_pl_id, str) and watch_pl_id:
+        return _make_playlist_item(None, watch_pl_id, None, title, subtitle, thumb, watch_pl_id.startswith("RD"))
+
+    vid = _find_video_id_nested(item)
+    if not vid:
+        return None
+    artist = subtitle.split("•")[0].strip() or "YouTube Music"
+    return _make_track_item(
+        {
+            "videoID": vid,
+            "title": title,
+            "channelName": artist,
+            "duration": duration,
+            "thumbnailURL": thumb or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+        }
+    )
+
+
+def _collect_music_shelves(node: Any, sections: List[dict]) -> None:
+    if isinstance(node, dict):
+        for key in ("musicCarouselShelfRenderer", "musicShelfRenderer"):
+            shelf = node.get(key)
+            if isinstance(shelf, dict):
+                header = shelf.get("header") or {}
+                basic = header.get("musicCarouselShelfBasicHeaderRenderer") or {}
+                title = extract_text(basic.get("title")) or extract_text(shelf.get("title")) or "Đề xuất âm nhạc"
+                items: List[dict] = []
+                seen: Set[str] = set()
+                for entry in shelf.get("contents") or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    parsed = None
+                    if "musicTwoRowItemRenderer" in entry:
+                        parsed = _parse_music_two_row(entry["musicTwoRowItemRenderer"])
+                    elif "musicResponsiveListItemRenderer" in entry:
+                        parsed = _parse_music_responsive_item(entry["musicResponsiveListItemRenderer"])
+                    if parsed and parsed["id"] not in seen:
+                        seen.add(parsed["id"])
+                        items.append(parsed)
+                if items:
+                    sections.append(
+                        {"id": f"music-{len(sections)}-{title}", "title": title, "items": items}
+                    )
+                return
+        for val in node.values():
+            _collect_music_shelves(val, sections)
+    elif isinstance(node, list):
+        for elem in node:
+            _collect_music_shelves(elem, sections)
+
+
+def _is_ad_or_shorts(d: Dict[str, Any]) -> bool:
+    if any(
+        k in d
+        for k in (
+            "adSlotRenderer",
+            "promotedSparklesWebRenderer",
+            "promotedVideoRenderer",
+            "reelShelfRenderer",
+            "reelItemRenderer",
+            "shortsLockupViewModel",
+        )
+    ):
+        return True
+    rs = d.get("richShelfRenderer")
+    if isinstance(rs, dict):
+        title = (extract_text(rs.get("title")) or "").lower()
+        if "shorts" in title:
+            return True
+    return False
+
+
+def _parse_video_home_renderer(d: Dict[str, Any]) -> Optional[dict]:
+    vr = d.get("videoRenderer") or d.get("gridVideoRenderer")
+    if isinstance(vr, dict):
+        track = _parse_video_renderer(vr)
+        return _make_track_item(track) if track else None
+
+    for key, force_mix in (("playlistRenderer", False), ("radioRenderer", True)):
+        pr = d.get(key)
+        if isinstance(pr, dict):
+            nav = pr.get("navigationEndpoint") or {}
+            we = nav.get("watchEndpoint") or {}
+            be = nav.get("browseEndpoint") or {}
+            pid = pr.get("playlistId") or we.get("playlistId")
+            bid = be.get("browseId")
+            seed = validate_video_id(we.get("videoId"))
+            if not pid and not bid:
+                return None
+            title = extract_text(pr.get("title")) or "Danh sách phát"
+            channel = (
+                extract_text(pr.get("shortBylineText"))
+                or extract_text(pr.get("longBylineText"))
+                or ("YouTube Mix" if force_mix else "Playlist")
+            )
+            count = extract_text(pr.get("videoCountText"))
+            subtitle = " • ".join(p for p in (channel, count) if p)
+            thumb = extract_thumbnail_url(pr.get("thumbnail")) or extract_thumbnail_url(pr.get("thumbnails")) or ""
+            is_mix = force_mix or (isinstance(pid, str) and pid.startswith("RD"))
+            return _make_playlist_item(bid, pid, seed, title, subtitle, thumb, is_mix)
+
+    lockup = d.get("lockupViewModel")
+    if isinstance(lockup, dict):
+        ctype = str(lockup.get("contentType") or "").upper()
+        cid = str(lockup.get("contentId") or "")
+        meta = (lockup.get("metadata") or {}).get("lockupMetadataViewModel") or {}
+        title = (meta.get("title") or {}).get("content") or "Không có tiêu đề"
+        rows = (meta.get("metadata") or {}).get("contentMetadataViewModel", {}).get("metadataRows") or []
+        sub_parts: List[str] = []
+        for row in rows:
+            if isinstance(row, dict):
+                for part in row.get("metadataParts") or []:
+                    if isinstance(part, dict):
+                        txt = (part.get("text") or {}).get("content")
+                        if txt:
+                            sub_parts.append(txt)
+        subtitle = " • ".join(sub_parts[:2])
+        thumb = extract_thumbnail_url(lockup.get("contentImage")) or ""
+        cmd = (
+            lockup.get("rendererContext", {})
+            .get("commandContext", {})
+            .get("onTap", {})
+            .get("innertubeCommand", {})
+        )
+        we = cmd.get("watchEndpoint") or {}
+        be = cmd.get("browseEndpoint") or {}
+        ep_vid = validate_video_id(we.get("videoId"))
+        ep_pid = we.get("playlistId")
+        ep_bid = be.get("browseId")
+
+        is_mix = "MIX" in ctype or (isinstance(ep_pid, str) and ep_pid.startswith("RD")) or cid.startswith("RD")
+        is_pl = "PLAYLIST" in ctype or is_mix
+        if is_pl:
+            pid = ep_pid or (cid or None)
+            bid = ep_bid or (f"VL{pid}" if pid and not is_mix else None)
+            if not pid and not bid:
+                return None
+            return _make_playlist_item(bid, pid, ep_vid, title, subtitle, thumb, is_mix)
+        if "VIDEO" in ctype or ep_vid:
+            vid = ep_vid or validate_video_id(cid)
+            if not vid:
+                return None
+            return _make_track_item(
+                {
+                    "videoID": vid,
+                    "title": title,
+                    "channelName": subtitle or "YouTube",
+                    "duration": 0.0,
+                    "thumbnailURL": thumb or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                }
+            )
+    return None
+
+
+def _collect_video_shelves(
+    node: Any,
+    named_sections: List[dict],
+    loose_items: List[dict],
+    seen: Set[str],
+) -> None:
+    if isinstance(node, dict):
+        if _is_ad_or_shorts(node):
+            return
+        shelf = node.get("shelfRenderer")
+        if isinstance(shelf, dict):
+            title = extract_text(shelf.get("title")) or "Đề xuất"
+            shelf_items: List[dict] = []
+            _collect_video_shelves(shelf.get("content"), named_sections, shelf_items, seen)
+            if shelf_items:
+                named_sections.append(
+                    {"id": f"video-shelf-{len(named_sections)}-{title}", "title": title, "items": shelf_items}
+                )
+            return
+        parsed = _parse_video_home_renderer(node)
+        if parsed and parsed["id"] not in seen:
+            seen.add(parsed["id"])
+            loose_items.append(parsed)
+            return
+        for val in node.values():
+            _collect_video_shelves(val, named_sections, loose_items, seen)
+    elif isinstance(node, list):
+        for elem in node:
+            _collect_video_shelves(elem, named_sections, loose_items, seen)
+
+
+def _parse_video_sections(data: Dict[str, Any], default_title: str) -> List[dict]:
+    named: List[dict] = []
+    loose: List[dict] = []
+    _collect_video_shelves(data, named, loose, set())
+    result: List[dict] = []
+    if loose:
+        titles = [default_title, "Khám phá thêm", "Danh sách & Mix gợi ý", "Đề xuất khác"]
+        chunk_size = 12
+        for idx, start in enumerate(range(0, min(len(loose), chunk_size * 5), chunk_size)):
+            sl = loose[start : start + chunk_size]
+            result.append(
+                {
+                    "id": f"video-chunk-{idx}-{sl[0]['id']}",
+                    "title": titles[idx] if idx < len(titles) else "Đề xuất khác",
+                    "items": sl,
+                }
+            )
+    result.extend(named)
+    return result
+
+
+def _merge_sections(existing: List[dict], incoming: List[dict]) -> List[dict]:
+    result = [dict(s, items=list(s["items"])) for s in existing]
+    by_title = {s["title"].lower(): idx for idx, s in enumerate(result)}
+    for sec in incoming:
+        if not sec.get("items"):
+            continue
+        key = sec["title"].lower()
+        if key in by_title:
+            target = result[by_title[key]]
+            seen_ids = {i["id"] for i in target["items"]}
+            for item in sec["items"]:
+                if item["id"] not in seen_ids:
+                    seen_ids.add(item["id"])
+                    target["items"].append(item)
+        else:
+            by_title[key] = len(result)
+            result.append(sec)
+    return result
+
+
+async def fetch_oauth_user_sections(oauth_token: str) -> List[dict]:
+    """Fetches the signed-in user's personal YouTube playlists and liked tracks via OAuth Bearer."""
+    headers = {"Authorization": f"Bearer {oauth_token}"}
+    sections: List[dict] = []
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        # 1. Liked music / videos
+        try:
+            r_likes = await client.get(
+                "https://www.googleapis.com/youtube/v3/videos",
+                params={"part": "snippet,contentDetails", "myRating": "like", "maxResults": 16},
+                headers=headers,
+            )
+            if r_likes.status_code == 200:
+                like_items = []
+                for item in r_likes.json().get("items") or []:
+                    vid = validate_video_id(item.get("id"))
+                    if not vid:
+                        continue
+                    snip = item.get("snippet") or {}
+                    thumbs = snip.get("thumbnails") or {}
+                    thumb = (
+                        (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url")
+                        or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                    )
+                    dur = _parse_iso8601_duration((item.get("contentDetails") or {}).get("duration"))
+                    like_items.append(
+                        _make_track_item(
+                            {
+                                "videoID": vid,
+                                "title": snip.get("title") or "Không có tiêu đề",
+                                "channelName": snip.get("channelTitle") or "YouTube",
+                                "duration": dur,
+                                "thumbnailURL": thumb,
+                            }
+                        )
+                    )
+                if like_items:
+                    sections.append(
+                        {"id": "oauth-liked", "title": "Video bạn đã thích", "items": like_items}
+                    )
+        except Exception:
+            pass
+
+        # 2. User's personal YouTube playlists
+        try:
+            r_pl = await client.get(
+                "https://www.googleapis.com/youtube/v3/playlists",
+                params={"part": "snippet,contentDetails", "mine": "true", "maxResults": 16},
+                headers=headers,
+            )
+            if r_pl.status_code == 200:
+                pl_items = []
+                for item in r_pl.json().get("items") or []:
+                    pid = item.get("id")
+                    if not pid:
+                        continue
+                    snip = item.get("snippet") or {}
+                    thumbs = snip.get("thumbnails") or {}
+                    thumb = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url") or ""
+                    count = (item.get("contentDetails") or {}).get("itemCount", 0)
+                    pl_items.append(
+                        _make_playlist_item(
+                            f"VL{pid}",
+                            pid,
+                            None,
+                            snip.get("title") or "Playlist của bạn",
+                            f"{count} bài hát",
+                            thumb,
+                            False,
+                        )
+                    )
+                if pl_items:
+                    sections.append(
+                        {"id": "oauth-playlists", "title": "Playlist YouTube của bạn", "items": pl_items}
+                    )
+        except Exception:
+            pass
+
+    return sections
+
+
+def _parse_iso8601_duration(iso: Optional[str]) -> float:
+    if not iso or not iso.startswith("PT"):
+        return 0.0
+    m = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", iso)
+    if not m:
+        return 0.0
+    h = int(m.group(1) or 0)
+    mins = int(m.group(2) or 0)
+    secs = int(m.group(3) or 0)
+    return float(h * 3600 + mins * 60 + secs)
+
+
+async def fetch_home_page(
+    mode: str = "music",
+    continuation: Optional[str] = None,
+    cookie_header: Optional[str] = None,
+    oauth_token: Optional[str] = None,
+) -> dict:
+    if mode == "video":
+        extra = {"continuation": continuation} if continuation else {"browseId": "FEwhat_to_watch"}
+        data = await post_innertube(
+            "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+            "https://www.youtube.com",
+            "WEB",
+            "2.20240826.01.00",
+            extra,
+            cookie_header=cookie_header,
+        )
+        default_title = "Khám phá thêm" if continuation else ("Đề xuất cho bạn" if (cookie_header or oauth_token) else "Video thịnh hành")
+        return {
+            "sections": _parse_video_sections(data, default_title),
+            "continuationToken": _extract_continuation_token(data),
+        }
+
+    extra = {"continuation": continuation} if continuation else {"browseId": "FEmusic_home"}
+    data = await post_innertube(
+        "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false",
+        "https://music.youtube.com",
+        "WEB_REMIX",
+        "1.20240826.01.00",
+        extra,
+        cookie_header=cookie_header,
+    )
+    sections: List[dict] = []
+    _collect_music_shelves(data, sections)
+    return {"sections": sections, "continuationToken": _extract_continuation_token(data)}
+
+
+async def fetch_initial_home(
+    mode: str = "music",
+    cookie_header: Optional[str] = None,
+    oauth_token: Optional[str] = None,
+) -> dict:
+    merged: List[dict] = []
+    token: Optional[str] = None
+
+    if oauth_token and not cookie_header:
+        try:
+            user_sections = await fetch_oauth_user_sections(oauth_token)
+            merged = _merge_sections(merged, user_sections)
+        except Exception:
+            pass
+
+    for page_idx in range(3):
+        try:
+            page = await fetch_home_page(
+                mode=mode,
+                continuation=None if page_idx == 0 else token,
+                cookie_header=cookie_header,
+                oauth_token=oauth_token,
+            )
+        except Exception:
+            break
+        merged = _merge_sections(merged, page["sections"])
+        token = page.get("continuationToken")
+        if not token or len(merged) >= 10:
+            break
+
+    # Guest / sparse fallback
+    if len(merged) < 3:
+        if mode == "music":
+            try:
+                explore = await post_innertube(
+                    "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                    "https://music.youtube.com",
+                    "WEB_REMIX",
+                    "1.20240826.01.00",
+                    {"browseId": "FEmusic_explore"},
+                    cookie_header=cookie_header,
+                )
+                extra_secs: List[dict] = []
+                _collect_music_shelves(explore, extra_secs)
+                merged = _merge_sections(merged, extra_secs)
+            except Exception:
+                pass
+            if len(merged) < 2:
+                for label, q in (
+                    ("Nhạc Việt thịnh hành", "nhạc trẻ việt nam thịnh hành 2025"),
+                    ("Chill & Lofi", "lofi chill music mix"),
+                    ("Quốc tế nổi bật", "top pop hits 2025 official audio"),
+                ):
+                    try:
+                        found = await search_youtube(q)
+                        if found:
+                            merged = _merge_sections(
+                                merged,
+                                [{"id": f"fb-{label}", "title": label, "items": [_make_track_item(t) for t in found[:12]]}],
+                            )
+                    except Exception:
+                        pass
+        else:
+            try:
+                trending = await post_innertube(
+                    "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                    "https://www.youtube.com",
+                    "WEB",
+                    "2.20240826.01.00",
+                    {"browseId": "FEtrending"},
+                    cookie_header=cookie_header,
+                )
+                merged = _merge_sections(merged, _parse_video_sections(trending, "Thịnh hành trên YouTube"))
+            except Exception:
+                pass
+            if len(merged) < 2:
+                for label, q in (
+                    ("MV Âm nhạc nổi bật", "official music video việt nam 2025"),
+                    ("Live & Acoustic", "live acoustic session music"),
+                ):
+                    try:
+                        found = await search_youtube(q)
+                        if found:
+                            merged = _merge_sections(
+                                merged,
+                                [{"id": f"fb-{label}", "title": label, "items": [_make_track_item(t) for t in found[:12]]}],
+                            )
+                    except Exception:
+                        pass
+
+    return {"sections": merged, "continuationToken": token}
+
+
+# ---------------------------------------------------------------------------
+# Remote Playlist / Mix Tracks
+# ---------------------------------------------------------------------------
+
+
+def _collect_playlist_tracks_browse(node: Any, tracks: List[dict], seen: Set[str]) -> None:
+    if isinstance(node, dict):
+        if "musicResponsiveListItemRenderer" in node:
+            parsed = _parse_music_responsive_item(node["musicResponsiveListItemRenderer"])
+            if parsed and parsed["kind"] == "track":
+                t = parsed["track"]
+                if t["videoID"] not in seen:
+                    seen.add(t["videoID"])
+                    tracks.append(t)
+            return
+        if "playlistVideoRenderer" in node:
+            t = _parse_video_renderer(node["playlistVideoRenderer"])
+            if t and t["videoID"] not in seen:
+                seen.add(t["videoID"])
+                tracks.append(t)
+            return
+        for val in node.values():
+            _collect_playlist_tracks_browse(val, tracks, seen)
+    elif isinstance(node, list):
+        for elem in node:
+            _collect_playlist_tracks_browse(elem, tracks, seen)
+
+
+async def fetch_remote_playlist_tracks(
+    browse_id: Optional[str] = None,
+    playlist_id: Optional[str] = None,
+    seed_video_id: Optional[str] = None,
+    is_mix: bool = False,
+    cookie_header: Optional[str] = None,
+) -> List[dict]:
+    radio_mix = is_mix or (isinstance(playlist_id, str) and playlist_id.startswith("RD"))
+
+    if not radio_mix and browse_id:
+        for url, origin, cname, cver in (
+            ("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false", "https://music.youtube.com", "WEB_REMIX", "1.20240826.01.00"),
+            ("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false", "https://www.youtube.com", "WEB", "2.20240826.01.00"),
+        ):
+            try:
+                data = await post_innertube(url, origin, cname, cver, {"browseId": browse_id}, cookie_header)
+                tracks: List[dict] = []
+                _collect_playlist_tracks_browse(data, tracks, set())
+                if tracks:
+                    return tracks
+            except Exception:
+                pass
+
+    resolved_pid = playlist_id or _strip_vl(browse_id)
+    if resolved_pid:
+        extra: Dict[str, Any] = {"playlistId": resolved_pid}
+        if seed_video_id:
+            extra["videoId"] = seed_video_id
+        for url, origin, cname, cver in (
+            ("https://music.youtube.com/youtubei/v1/next?prettyPrint=false", "https://music.youtube.com", "WEB_REMIX", "1.20240826.01.00"),
+            ("https://www.youtube.com/youtubei/v1/next?prettyPrint=false", "https://www.youtube.com", "WEB", "2.20240826.01.00"),
+        ):
+            try:
+                data = await post_innertube(url, origin, cname, cver, extra, cookie_header)
+                panel, secondary = [], []
+                _collect_radio_items(data, panel, secondary, set())
+                if panel:
+                    return panel
+                if secondary:
+                    return secondary
+            except Exception:
+                pass
+
+        vl_id = resolved_pid if resolved_pid.startswith("VL") else f"VL{resolved_pid}"
+        try:
+            data = await post_innertube(
+                "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                "https://www.youtube.com",
+                "WEB",
+                "2.20240826.01.00",
+                {"browseId": vl_id},
+                cookie_header,
+            )
+            tracks = []
+            _collect_playlist_tracks_browse(data, tracks, set())
+            if tracks:
+                return tracks
+        except Exception:
+            pass
+
+    if seed_video_id:
+        return await fetch_radio_tracks(seed_video_id, cookie_header=cookie_header, limit=20)
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Lyrics (LRCLib with Word-by-Word Timing) & SponsorBlock
+# ---------------------------------------------------------------------------
+
+_LINE_TS_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]")
+_WORD_TS_RE = re.compile(r"<(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?>")
+_TITLE_CLEAN_RES = [
+    re.compile(
+        r"\s*[\(\[](?:official\s*(?:music\s*)?video|official\s*audio|official\s*mv|mv|m/v|lyrics?|lyric\s*video|hd|4k|audio|visualizer|live|feat\.?|ft\.?|cùng\s+với|with)[^\)\]]*[\)\]]",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\s*\|\s*.*$"),
+    re.compile(r"\s*-\s*(?:official\s*(?:music\s*)?video|official\s*mv|mv)\s*$", re.IGNORECASE),
+]
+
+
+def _parse_ts_groups(m: re.Match) -> float:
+    mins = int(m.group(1))
+    secs = int(m.group(2))
+    frac_str = m.group(3)
+    frac = 0.0
+    if frac_str:
+        if len(frac_str) == 1:
+            frac = int(frac_str) / 10.0
+        elif len(frac_str) == 2:
+            frac = int(frac_str) / 100.0
+        else:
+            frac = int(frac_str) / 1000.0
+    return mins * 60.0 + secs + frac
+
+
+def _build_word_timings(raw_text: str, start_time: float, end_time: float) -> Tuple[str, List[dict]]:
+    matches = list(_WORD_TS_RE.finditer(raw_text))
+    if matches:
+        words: List[dict] = []
+        clean_tokens: List[str] = []
+        for idx, m in enumerate(matches):
+            w_start = _parse_ts_groups(m)
+            c_start = m.end()
+            c_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_text)
+            seg = raw_text[c_start:c_end].strip()
+            if not seg:
+                continue
+            w_end = _parse_ts_groups(matches[idx + 1]) if idx + 1 < len(matches) else max(w_start + 0.35, end_time)
+            words.append({"id": len(words), "text": seg, "startTime": w_start, "endTime": w_end})
+            clean_tokens.append(seg)
+        if words:
+            return " ".join(clean_tokens), words
+
+    tokens = raw_text.split()
+    if not tokens:
+        return raw_text, []
+    total_dur = max(0.5, end_time - start_time)
+    weights = [max(len(t), 2) for t in tokens]
+    total_weight = sum(weights)
+    words = []
+    cursor = start_time
+    for idx, tok in enumerate(tokens):
+        span = total_dur * (weights[idx] / total_weight)
+        w_end = cursor + span
+        words.append({"id": idx, "text": tok, "startTime": cursor, "endTime": w_end})
+        cursor = w_end
+    return raw_text, words
+
+
+def _parse_lrc(lrc: str) -> List[dict]:
+    raw_entries: List[Tuple[float, str]] = []
+    for line in lrc.splitlines():
+        matches = list(_LINE_TS_RE.finditer(line))
+        if not matches:
+            continue
+        text = line[matches[-1].end() :].strip()
+        if not text:
+            continue
+        for m in matches:
+            raw_entries.append((_parse_ts_groups(m), text))
+
+    raw_entries.sort(key=lambda x: x[0])
+    out: List[dict] = []
+    for idx, (start_time, raw_text) in enumerate(raw_entries):
+        next_start = raw_entries[idx + 1][0] if idx + 1 < len(raw_entries) else (start_time + 5.0)
+        est = max(1.8, min(6.5, len(raw_text) * 0.11))
+        end_time = max(start_time + 0.6, min(next_start, start_time + est))
+        clean_text, words = _build_word_timings(raw_text, start_time, end_time)
+        out.append(
+            {
+                "id": idx,
+                "time": start_time,
+                "endTime": end_time,
+                "text": clean_text,
+                "words": words,
+            }
+        )
+    return out
+
+
+async def fetch_lyrics(title: str, artist: str = "", duration: float = 0.0) -> Optional[dict]:
+    cleaned_title = title
+    for pat in _TITLE_CLEAN_RES:
+        cleaned_title = pat.sub("", cleaned_title)
+    cleaned_title = cleaned_title.strip()
+
+    cleaned_artist = artist.strip()
+    for suffix in (" - Topic", "VEVO", " Official", " Music"):
+        if cleaned_artist.lower().endswith(suffix.lower()):
+            cleaned_artist = cleaned_artist[: -len(suffix)].strip()
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        for q in (f"{cleaned_title} {cleaned_artist}".strip(), cleaned_title):
+            if not q:
+                continue
+            try:
+                resp = await client.get(
+                    "https://lrclib.net/api/search",
+                    params={"q": q},
+                    headers={"User-Agent": "BinMusic/2.0 (Web)"},
+                )
+                if resp.status_code != 200:
+                    continue
+                hits = resp.json()
+                if not isinstance(hits, list) or not hits:
+                    continue
+
+                def pick_closest(items: List[dict]) -> Optional[dict]:
+                    if not items:
+                        return None
+                    if duration <= 0:
+                        return items[0]
+                    return min(items, key=lambda h: abs(float(h.get("duration") or duration) - duration))
+
+                synced_hits = [h for h in hits if h.get("syncedLyrics")]
+                best_synced = pick_closest(synced_hits)
+                if best_synced:
+                    lines = _parse_lrc(best_synced["syncedLyrics"])
+                    if lines:
+                        return {"lines": lines, "isSynced": True, "source": "LRCLib"}
+
+                plain_hits = [h for h in hits if h.get("plainLyrics")]
+                best_plain = pick_closest(plain_hits)
+                if best_plain:
+                    lines = [
+                        {"id": i, "time": None, "endTime": None, "text": ln.strip(), "words": []}
+                        for i, ln in enumerate(best_plain["plainLyrics"].splitlines())
+                        if ln.strip()
+                    ]
+                    if lines:
+                        return {"lines": lines, "isSynced": False, "source": "LRCLib"}
+            except Exception:
+                continue
+    return None
+
+
+async def fetch_sponsorblock_segments(video_id: str) -> List[dict]:
+    digest = hashlib.sha256(video_id.encode("utf-8")).hexdigest()
+    prefix = digest[:4]
+    url = f"https://sponsor.ajay.app/api/skipSegments/{prefix}"
+    params = {
+        "categories": '["music_offtopic","sponsor","selfpromo","interaction"]',
+        "actionType": "skip",
+    }
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        try:
+            resp = await client.get(url, params=params)
+            if resp.status_code == 404:
+                return []
+            resp.raise_for_status()
+            videos = resp.json()
+            out: List[dict] = []
+            for v in videos:
+                if v.get("videoID") != video_id:
+                    continue
+                for seg in v.get("segments") or []:
+                    coords = seg.get("segment") or []
+                    if seg.get("actionType") == "skip" and len(coords) >= 2 and coords[1] > coords[0] + 0.5:
+                        out.append(
+                            {
+                                "start": float(coords[0]),
+                                "end": float(coords[1]),
+                                "videoDuration": float(seg.get("videoDuration") or 0),
+                                "category": seg.get("category") or "music_offtopic",
+                            }
+                        )
+            out.sort(key=lambda s: s["start"])
+            return out
+        except Exception:
+            return []
