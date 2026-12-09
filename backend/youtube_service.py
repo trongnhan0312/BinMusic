@@ -294,11 +294,163 @@ def _extract_account_name(node: Any) -> Optional[str]:
     return None
 
 
+async def fetch_google_user_profile(oauth_token: str) -> dict:
+    """Fetches Google userinfo (name, email, avatar) + YouTube channel fallback using OAuth Bearer token."""
+    token = (oauth_token or "").strip()
+    if not token:
+        return {"valid": False, "expired": False, "name": None, "email": None, "avatar": None}
+
+    headers = {"Authorization": f"Bearer {token}"}
+    client = _get_yt_http_client()
+
+    async def _get_userinfo() -> Tuple[int, dict]:
+        try:
+            r = await client.get(
+                "https://www.googleapis.com/oauth2/v2/userinfo",
+                headers=headers,
+                timeout=7.0,
+            )
+            return r.status_code, (r.json() if r.status_code == 200 else {})
+        except Exception:
+            return 0, {}
+
+    async def _get_yt_channel() -> Tuple[int, dict]:
+        try:
+            r = await client.get(
+                "https://www.googleapis.com/youtube/v3/channels",
+                params={"part": "snippet", "mine": "true"},
+                headers=headers,
+                timeout=7.0,
+            )
+            return r.status_code, (r.json() if r.status_code == 200 else {})
+        except Exception:
+            return 0, {}
+
+    (ui_code, ui_data), (ch_code, ch_data) = await asyncio.gather(_get_userinfo(), _get_yt_channel())
+
+    name = ui_data.get("name") or ui_data.get("given_name")
+    email = ui_data.get("email")
+    avatar = ui_data.get("picture")
+
+    ch_items = ch_data.get("items") or []
+    if ch_items and isinstance(ch_items[0], dict):
+        snip = ch_items[0].get("snippet") or {}
+        if not name:
+            name = snip.get("title")
+        if not avatar:
+            thumbs = snip.get("thumbnails") or {}
+            avatar = (thumbs.get("default") or thumbs.get("medium") or {}).get("url")
+
+    if ui_code == 200 or ch_code == 200:
+        return {
+            "valid": True,
+            "expired": False,
+            "name": name,
+            "email": email,
+            "avatar": avatar,
+        }
+
+    # Final lightweight fallback via Google tokeninfo (handles accounts without a YouTube channel or missing userinfo scope)
+    try:
+        ti = await client.get(
+            "https://oauth2.googleapis.com/tokeninfo",
+            params={"access_token": token},
+            timeout=6.0,
+        )
+        if ti.status_code == 200:
+            ti_data = ti.json()
+            return {
+                "valid": True,
+                "expired": False,
+                "name": name or ti_data.get("email"),
+                "email": email or ti_data.get("email"),
+                "avatar": avatar,
+            }
+        if ti.status_code in (400, 401):
+            return {"valid": False, "expired": True, "name": None, "email": None, "avatar": None}
+    except Exception:
+        pass
+
+    return {
+        "valid": False,
+        "expired": (ui_code == 401 or ch_code == 401),
+        "name": None,
+        "email": None,
+        "avatar": None,
+    }
+
+
+async def resolve_valid_oauth_token(
+    oauth_token: Optional[str] = None,
+    refresh_token: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[dict]]:
+    """Returns (active_access_token, refreshed_token_payload_or_None)."""
+    token = (oauth_token or "").strip()
+    ref = (refresh_token or "").strip()
+    if token:
+        prof = await fetch_google_user_profile(token)
+        if prof["valid"]:
+            return token, None
+        if not prof["expired"] and not ref:
+            return token, None
+    if ref:
+        try:
+            refreshed = await refresh_youtube_oauth_token(ref)
+            new_tok = str(refreshed.get("access_token") or "").strip()
+            if new_tok:
+                return new_tok, refreshed
+        except Exception:
+            pass
+    return (token or None), None
+
+
 async def verify_youtube_auth_status(
     cookie_header: Optional[str] = None,
     oauth_token: Optional[str] = None,
+    refresh_token: Optional[str] = None,
 ) -> dict:
-    """Verifies whether the supplied YouTube Cookie or OAuth token is currently active."""
+    """Verifies whether the supplied Google OAuth token is currently active (auto-refreshes if expired)."""
+    token = (oauth_token or "").strip()
+    ref = (refresh_token or "").strip()
+
+    if token or ref:
+        active_token, refreshed = await resolve_valid_oauth_token(token, ref)
+        if active_token:
+            prof = await fetch_google_user_profile(active_token)
+            if prof["valid"]:
+                result = {
+                    "loggedIn": True,
+                    "connected": True,
+                    "accountName": prof["name"],
+                    "accountEmail": prof["email"],
+                    "accountAvatar": prof["avatar"],
+                    "expired": False,
+                    "hasCredentials": True,
+                }
+                if refreshed and refreshed.get("access_token"):
+                    result["newAccessToken"] = refreshed["access_token"]
+                    result["expiresIn"] = refreshed.get("expires_in", 3600)
+                return result
+            return {
+                "loggedIn": False,
+                "connected": False,
+                "accountName": None,
+                "accountEmail": None,
+                "accountAvatar": None,
+                "expired": bool(prof["expired"]),
+                "hasCredentials": True,
+            }
+        return {
+            "loggedIn": False,
+            "connected": False,
+            "accountName": None,
+            "accountEmail": None,
+            "accountAvatar": None,
+            "expired": True,
+            "hasCredentials": True,
+        }
+
+    # Optional legacy cookie check only if explicitly supplied
     norm_cookie = normalize_cookie_header(cookie_header)
     if norm_cookie:
         try:
@@ -315,59 +467,22 @@ async def verify_youtube_auth_status(
             if account_name or logged_out is False:
                 return {
                     "loggedIn": True,
+                    "connected": True,
                     "accountName": account_name,
+                    "accountEmail": None,
+                    "accountAvatar": None,
                     "expired": False,
                     "hasCredentials": True,
                 }
-            return {
-                "loggedIn": False,
-                "accountName": None,
-                "expired": True,
-                "hasCredentials": True,
-            }
         except Exception:
-            return {
-                "loggedIn": False,
-                "accountName": None,
-                "expired": True,
-                "hasCredentials": True,
-            }
-
-    if oauth_token:
-        try:
-            client = _get_yt_http_client()
-            resp = await client.get(
-                "https://www.googleapis.com/youtube/v3/channels",
-                params={"part": "snippet", "mine": "true"},
-                headers={"Authorization": f"Bearer {oauth_token.strip()}"},
-                timeout=8.0,
-            )
-            if resp.status_code == 200:
-                items = resp.json().get("items") or []
-                title = (items[0].get("snippet") or {}).get("title") if items else None
-                return {
-                    "loggedIn": True,
-                    "accountName": title,
-                    "expired": False,
-                    "hasCredentials": True,
-                }
-            return {
-                "loggedIn": False,
-                "accountName": None,
-                "expired": resp.status_code in (401, 403),
-                "hasCredentials": True,
-            }
-        except Exception:
-            return {
-                "loggedIn": False,
-                "accountName": None,
-                "expired": False,
-                "hasCredentials": True,
-            }
+            pass
 
     return {
         "loggedIn": False,
+        "connected": False,
         "accountName": None,
+        "accountEmail": None,
+        "accountAvatar": None,
         "expired": False,
         "hasCredentials": False,
     }
@@ -386,14 +501,21 @@ def _yt_oauth_creds() -> Tuple[str, str]:
 async def start_youtube_device_login() -> dict:
     cid, _ = _yt_oauth_creds()
     client = _get_yt_http_client()
-    resp = await client.post(
-        "https://oauth2.googleapis.com/device/code",
-        data={
-            "client_id": cid,
-            "scope": "https://www.googleapis.com/auth/youtube",
-        },
-        timeout=12.0,
-    )
+    # Request openid + email + profile + youtube.readonly; fall back to youtube.readonly if client restricts scopes
+    for scope in (
+        "openid email profile https://www.googleapis.com/auth/youtube.readonly",
+        "https://www.googleapis.com/auth/youtube.readonly",
+        "https://www.googleapis.com/auth/youtube",
+    ):
+        resp = await client.post(
+            "https://oauth2.googleapis.com/device/code",
+            data={"client_id": cid, "scope": scope},
+            timeout=12.0,
+        )
+        if resp.status_code == 200:
+            return resp.json()
+        if resp.status_code != 400:
+            resp.raise_for_status()
     resp.raise_for_status()
     return resp.json()
 
@@ -413,7 +535,17 @@ async def poll_youtube_device_login(device_code: str) -> dict:
     )
     data = resp.json()
     if resp.status_code == 200 and data.get("access_token"):
-        return {"status": "authorized", **data}
+        prof = await fetch_google_user_profile(data["access_token"])
+        clear_home_cache(oauth_token=data["access_token"])
+        return {
+            "status": "authorized",
+            **data,
+            "user": {
+                "name": prof.get("name"),
+                "email": prof.get("email"),
+                "avatar": prof.get("avatar"),
+            },
+        }
     err = data.get("error", "")
     if err in ("authorization_pending", "slow_down"):
         return {"status": "pending", "error": err}
@@ -1345,85 +1477,132 @@ def _merge_sections(existing: List[dict], incoming: List[dict]) -> List[dict]:
 
 
 async def fetch_oauth_user_sections(oauth_token: str) -> List[dict]:
-    """Fetches the signed-in user's personal YouTube playlists and liked tracks via OAuth Bearer."""
+    """Fetches the signed-in Google/YouTube user's liked music, personal playlists, and subscribed channels."""
     headers = {"Authorization": f"Bearer {oauth_token}"}
     sections: List[dict] = []
     client = _get_yt_http_client()
 
-    # 1. Liked music / videos
-    try:
-        r_likes = await client.get(
+    async def _req(url: str, params: dict) -> Optional[dict]:
+        try:
+            r = await client.get(url, params=params, headers=headers, timeout=9.0)
+            return r.json() if r.status_code == 200 else None
+        except Exception:
+            return None
+
+    likes_data, pl_data, subs_data = await asyncio.gather(
+        _req(
             "https://www.googleapis.com/youtube/v3/videos",
-            params={"part": "snippet,contentDetails", "myRating": "like", "maxResults": 16},
-            headers=headers,
-            timeout=10.0,
-        )
-        if r_likes.status_code == 200:
-            like_items = []
-            for item in r_likes.json().get("items") or []:
-                vid = validate_video_id(item.get("id"))
-                if not vid:
-                    continue
-                snip = item.get("snippet") or {}
-                thumbs = snip.get("thumbnails") or {}
-                thumb = (
-                    (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url")
-                    or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
-                )
-                dur = _parse_iso8601_duration((item.get("contentDetails") or {}).get("duration"))
-                like_items.append(
-                    _make_track_item(
-                        {
-                            "videoID": vid,
-                            "title": snip.get("title") or "Không có tiêu đề",
-                            "channelName": snip.get("channelTitle") or "YouTube",
-                            "duration": dur,
-                            "thumbnailURL": thumb,
-                        }
-                    )
-                )
-            if like_items:
-                sections.append(
-                    {"id": "oauth-liked", "title": "Video bạn đã thích", "items": like_items}
-                )
-    except Exception:
-        pass
+            {"part": "snippet,contentDetails", "myRating": "like", "maxResults": 20},
+        ),
+        _req(
+            "https://www.googleapis.com/youtube/v3/playlists",
+            {"part": "snippet,contentDetails", "mine": "true", "maxResults": 16},
+        ),
+        _req(
+            "https://www.googleapis.com/youtube/v3/subscriptions",
+            {"part": "snippet", "mine": "true", "maxResults": 12, "order": "relevance"},
+        ),
+    )
+
+    # 1. Liked music / videos (prioritize YouTube Music categoryId == "10")
+    seed_artists: List[str] = []
+    if likes_data:
+        music_likes: List[dict] = []
+        all_likes: List[dict] = []
+        for item in likes_data.get("items") or []:
+            vid = validate_video_id(item.get("id"))
+            if not vid:
+                continue
+            snip = item.get("snippet") or {}
+            thumbs = snip.get("thumbnails") or {}
+            thumb = (
+                (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url")
+                or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            )
+            dur = _parse_iso8601_duration((item.get("contentDetails") or {}).get("duration"))
+            channel = snip.get("channelTitle") or "YouTube"
+            entry = _make_track_item(
+                {
+                    "videoID": vid,
+                    "title": snip.get("title") or "Không có tiêu đề",
+                    "channelName": channel,
+                    "duration": dur,
+                    "thumbnailURL": thumb,
+                }
+            )
+            all_likes.append(entry)
+            if str(snip.get("categoryId") or "") == "10":
+                music_likes.append(entry)
+                if channel and channel not in seed_artists:
+                    seed_artists.append(channel)
+        chosen_likes = music_likes if len(music_likes) >= 3 else all_likes
+        if chosen_likes:
+            sections.append(
+                {
+                    "id": "oauth-liked",
+                    "title": "Nhạc bạn đã thích" if music_likes else "Video bạn đã thích",
+                    "items": chosen_likes[:16],
+                }
+            )
 
     # 2. User's personal YouTube playlists
-    try:
-        r_pl = await client.get(
-            "https://www.googleapis.com/youtube/v3/playlists",
-            params={"part": "snippet,contentDetails", "mine": "true", "maxResults": 16},
-            headers=headers,
-            timeout=10.0,
-        )
-        if r_pl.status_code == 200:
-            pl_items = []
-            for item in r_pl.json().get("items") or []:
-                pid = item.get("id")
-                if not pid:
-                    continue
-                snip = item.get("snippet") or {}
-                thumbs = snip.get("thumbnails") or {}
-                thumb = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url") or ""
-                count = (item.get("contentDetails") or {}).get("itemCount", 0)
-                pl_items.append(
-                    _make_playlist_item(
-                        f"VL{pid}",
-                        pid,
-                        None,
-                        snip.get("title") or "Playlist của bạn",
-                        f"{count} bài hát",
-                        thumb,
-                        False,
-                    )
+    if pl_data:
+        pl_items = []
+        for item in pl_data.get("items") or []:
+            pid = item.get("id")
+            if not pid:
+                continue
+            snip = item.get("snippet") or {}
+            thumbs = snip.get("thumbnails") or {}
+            thumb = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url") or ""
+            count = (item.get("contentDetails") or {}).get("itemCount", 0)
+            pl_items.append(
+                _make_playlist_item(
+                    f"VL{pid}",
+                    pid,
+                    None,
+                    snip.get("title") or "Playlist của bạn",
+                    f"{count} bài hát",
+                    thumb,
+                    False,
                 )
-            if pl_items:
-                sections.append(
-                    {"id": "oauth-playlists", "title": "Playlist YouTube của bạn", "items": pl_items}
-                )
-    except Exception:
-        pass
+            )
+        if pl_items:
+            sections.append(
+                {"id": "oauth-playlists", "title": "Playlist YouTube của bạn", "items": pl_items}
+            )
+
+    # 3. Subscribed music channels -> fetch fresh tracks tailored to the user's subscriptions
+    sub_channels: List[str] = []
+    if subs_data:
+        for item in subs_data.get("items") or []:
+            snip = item.get("snippet") or {}
+            ch_title = str(snip.get("title") or "").strip()
+            if ch_title and ch_title not in sub_channels:
+                sub_channels.append(ch_title)
+
+    taste_queries = (sub_channels[:2] or seed_artists[:2])
+    if taste_queries:
+        rec_items: List[dict] = []
+        seen_rec: Set[str] = set()
+        for artist_name in taste_queries:
+            try:
+                found = await search_youtube(f"{artist_name} music")
+                for t in found[:6]:
+                    vid = t.get("videoID")
+                    if vid and vid not in seen_rec:
+                        seen_rec.add(vid)
+                        rec_items.append(_make_track_item(t))
+            except Exception:
+                continue
+        if rec_items:
+            sections.append(
+                {
+                    "id": "oauth-subs-recs",
+                    "title": "Từ kênh bạn theo dõi" if sub_channels else "Đề xuất theo gu của bạn",
+                    "items": rec_items[:12],
+                }
+            )
 
     return sections
 
@@ -1590,10 +1769,12 @@ async def fetch_initial_home(
     mode: str = "music",
     cookie_header: Optional[str] = None,
     oauth_token: Optional[str] = None,
+    refresh_token: Optional[str] = None,
     force_refresh: bool = False,
 ) -> dict:
     norm_cookie = normalize_cookie_header(cookie_header)
-    cache_key = _home_cache_key(mode, norm_cookie, oauth_token)
+    active_oauth, refreshed_oauth = await resolve_valid_oauth_token(oauth_token, refresh_token) if (oauth_token or refresh_token) else (None, None)
+    cache_key = _home_cache_key(mode, norm_cookie, active_oauth)
     now = time.time()
     if not force_refresh:
         cached = _home_cache.get(cache_key)
@@ -1605,11 +1786,11 @@ async def fetch_initial_home(
     personalized = False
     cookie_expired = False
 
-    if oauth_token and not norm_cookie:
+    if active_oauth:
         try:
-            user_sections = await fetch_oauth_user_sections(oauth_token)
+            user_sections = await fetch_oauth_user_sections(active_oauth)
+            personalized = True
             if user_sections:
-                personalized = True
                 merged = _merge_sections(merged, user_sections)
         except Exception:
             pass
@@ -1636,7 +1817,7 @@ async def fetch_initial_home(
                 mode=mode,
                 continuation=None if page_idx == 0 else token,
                 cookie_header=norm_cookie,
-                oauth_token=oauth_token,
+                oauth_token=active_oauth,
             )
         except Exception:
             break
@@ -1717,6 +1898,9 @@ async def fetch_initial_home(
         "personalized": personalized,
         "cookieExpired": cookie_expired,
     }
+    if refreshed_oauth and refreshed_oauth.get("access_token"):
+        result["newAccessToken"] = refreshed_oauth["access_token"]
+        result["expiresIn"] = refreshed_oauth.get("expires_in", 3600)
     if merged:
         _home_cache[cache_key] = (result, time.time() + HOME_CACHE_TTL)
     return result

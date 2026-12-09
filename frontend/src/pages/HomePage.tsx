@@ -33,8 +33,8 @@ interface HomePageProps {
   authRevision: number;
   isYoutubeLoggedIn: boolean;
   youtubeAccountName: string | null;
-  isYoutubeCookieExpired: boolean;
-  onCookieExpired: () => void;
+  isYoutubeSessionExpired: boolean;
+  onSessionExpired: () => void;
   onOpenRemotePlaylist: (playlist: RemotePlaylist) => void;
   onOpenTrackActions: (track: Track) => void;
   onShowToast: (msg: string) => void;
@@ -44,8 +44,8 @@ export const HomePage: React.FC<HomePageProps> = ({
   authRevision,
   isYoutubeLoggedIn,
   youtubeAccountName,
-  isYoutubeCookieExpired,
-  onCookieExpired,
+  isYoutubeSessionExpired,
+  onSessionExpired,
   onOpenRemotePlaylist,
   onOpenTrackActions,
   onShowToast,
@@ -82,7 +82,7 @@ export const HomePage: React.FC<HomePageProps> = ({
         setContinuationToken(page.continuationToken ?? null);
         setIsPersonalized(Boolean(page.personalized));
         if (page.cookieExpired) {
-          onCookieExpired();
+          onSessionExpired();
         }
         const topTrackIDs = (page.sections ?? [])
           .flatMap((s) => s.items)
@@ -98,7 +98,7 @@ export const HomePage: React.FC<HomePageProps> = ({
         setIsLoading(false);
       }
     },
-    [feedMode, onCookieExpired]
+    [feedMode, onSessionExpired]
   );
 
   useEffect(() => {
@@ -247,7 +247,7 @@ export const HomePage: React.FC<HomePageProps> = ({
         </button>
       </div>
 
-      {isPersonalized && !isYoutubeCookieExpired && (
+      {(isPersonalized || isYoutubeLoggedIn) && !isYoutubeSessionExpired && (
         <div
           className="guest-banner lg-surface"
           style={{
@@ -259,7 +259,7 @@ export const HomePage: React.FC<HomePageProps> = ({
         >
           <Sparkles size={15} className="accent-text shrink-0" />
           <span style={{ flex: 1, color: 'rgba(255,255,255,0.92)', fontWeight: 500 }}>
-            Đề xuất cá nhân hóa từ YouTube Music{youtubeAccountName ? ` • ${youtubeAccountName}` : ''}
+            Đề xuất cá nhân hóa từ YouTube{youtubeAccountName ? ` • ${youtubeAccountName}` : ''}
           </span>
           <button
             type="button"
@@ -272,7 +272,7 @@ export const HomePage: React.FC<HomePageProps> = ({
         </div>
       )}
 
-      {isYoutubeCookieExpired && (
+      {isYoutubeSessionExpired && (
         <div
           className="guest-banner"
           style={{
@@ -282,15 +282,15 @@ export const HomePage: React.FC<HomePageProps> = ({
         >
           <AlertTriangle size={17} className="danger-text shrink-0" />
           <span style={{ color: '#fecaca' }}>
-            Cookie YouTube đã hết hạn, vui lòng cập nhật lại trong Cài đặt
+            Phiên đăng nhập Google đã hết hạn, vui lòng đăng nhập lại trong Cài đặt
           </span>
         </div>
       )}
 
-      {!isPersonalized && !isYoutubeLoggedIn && !isYoutubeCookieExpired && !bannerDismissed && (
+      {!isPersonalized && !isYoutubeLoggedIn && !isYoutubeSessionExpired && !bannerDismissed && (
         <div className="guest-banner">
           <UserPlus size={18} className="accent-text shrink-0" />
-          <span>Kết nối Cookie YouTube trong Cài đặt để nhận đề xuất đúng gu của bạn</span>
+          <span>Đăng nhập Google trong Cài đặt để nhận đề xuất nhạc đúng gu của bạn</span>
           <button
             type="button"
             className="icon-hit-btn-sm"

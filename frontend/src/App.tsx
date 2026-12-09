@@ -19,6 +19,7 @@ import {
   fetchAuthStatus,
   fetchHomeFeed,
   fetchYouTubeAuthStatus,
+  getStoredYouTubeOAuth,
   invalidateClientHomeCache,
   isYouTubeLoggedIn,
   verifyPasscode,
@@ -56,8 +57,16 @@ const AppShell: React.FC = () => {
   const [playlistModalTrack, setPlaylistModalTrack] = useState<Track | null>(null);
   const [authRevision, setAuthRevision] = useState(0);
   const [isYoutubeLoggedIn, setIsYoutubeLoggedIn] = useState<boolean>(() => isYouTubeLoggedIn());
-  const [youtubeAccountName, setYoutubeAccountName] = useState<string | null>(null);
-  const [isYoutubeCookieExpired, setIsYoutubeCookieExpired] = useState(false);
+  const [youtubeAccountName, setYoutubeAccountName] = useState<string | null>(
+    () => getStoredYouTubeOAuth()?.name ?? null
+  );
+  const [youtubeAccountEmail, setYoutubeAccountEmail] = useState<string | null>(
+    () => getStoredYouTubeOAuth()?.email ?? null
+  );
+  const [youtubeAccountAvatar, setYoutubeAccountAvatar] = useState<string | null>(
+    () => getStoredYouTubeOAuth()?.avatar ?? null
+  );
+  const [isYoutubeSessionExpired, setIsYoutubeSessionExpired] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [hasUpdateAvailable, setHasUpdateAvailable] = useState(false);
   const isPlayingRef = useRef(isPlaying);
@@ -90,33 +99,65 @@ const AppShell: React.FC = () => {
       .finally(() => setCheckingAccess(false));
   }, []);
 
-  useEffect(() => {
-    if (checkingAccess || lockedByPasscode) return;
+  const syncYouTubeAuthStatus = () => {
     if (!isYouTubeLoggedIn()) {
       setIsYoutubeLoggedIn(false);
       setYoutubeAccountName(null);
-      setIsYoutubeCookieExpired(false);
+      setYoutubeAccountEmail(null);
+      setYoutubeAccountAvatar(null);
+      setIsYoutubeSessionExpired(false);
       return;
     }
     fetchYouTubeAuthStatus()
       .then((st) => {
-        setIsYoutubeLoggedIn(Boolean(st.loggedIn));
-        setYoutubeAccountName(st.accountName ?? null);
-        setIsYoutubeCookieExpired(Boolean(st.expired));
+        if (st.loggedIn) {
+          setIsYoutubeLoggedIn(true);
+          setYoutubeAccountName((prev) => st.accountName ?? prev);
+          setYoutubeAccountEmail((prev) => st.accountEmail ?? prev);
+          setYoutubeAccountAvatar((prev) => st.accountAvatar ?? prev);
+          setIsYoutubeSessionExpired(false);
+        } else if (st.expired) {
+          setIsYoutubeLoggedIn(false);
+          setIsYoutubeSessionExpired(true);
+        }
       })
       .catch(() => {
-        // Keep optimistic local state if offline
+        // Keep optimistic local state if offline or transient network hiccup
       });
+  };
+
+  useEffect(() => {
+    if (checkingAccess || lockedByPasscode) return;
+    syncYouTubeAuthStatus();
   }, [checkingAccess, lockedByPasscode, authRevision]);
+
+  // Re-sync auth state when user returns to the app from Google sign-in tab
+  useEffect(() => {
+    if (checkingAccess || lockedByPasscode) return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        syncYouTubeAuthStatus();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [checkingAccess, lockedByPasscode]);
 
   const handleAuthChanged = (override?: YouTubeAuthStatus) => {
     invalidateClientHomeCache();
     if (override) {
       setIsYoutubeLoggedIn(Boolean(override.loggedIn));
       setYoutubeAccountName(override.accountName ?? null);
-      setIsYoutubeCookieExpired(Boolean(override.expired));
+      setYoutubeAccountEmail(override.accountEmail ?? null);
+      setYoutubeAccountAvatar(override.accountAvatar ?? null);
+      setIsYoutubeSessionExpired(Boolean(override.expired));
     } else {
-      setIsYoutubeLoggedIn(isYouTubeLoggedIn());
+      const stored = getStoredYouTubeOAuth();
+      setIsYoutubeLoggedIn(Boolean(stored?.access_token));
+      setYoutubeAccountName(stored?.name ?? null);
+      setYoutubeAccountEmail(stored?.email ?? null);
+      setYoutubeAccountAvatar(stored?.avatar ?? null);
+      setIsYoutubeSessionExpired(false);
     }
     // Pre-refresh both Music & Video home tabs in background so switching tabs is instant
     Promise.all([
@@ -221,11 +262,10 @@ const AppShell: React.FC = () => {
           authRevision={authRevision}
           isYoutubeLoggedIn={isYoutubeLoggedIn}
           youtubeAccountName={youtubeAccountName}
-          isYoutubeCookieExpired={isYoutubeCookieExpired}
-          onCookieExpired={() => {
+          isYoutubeSessionExpired={isYoutubeSessionExpired}
+          onSessionExpired={() => {
             setIsYoutubeLoggedIn(false);
-            setYoutubeAccountName(null);
-            setIsYoutubeCookieExpired(true);
+            setIsYoutubeSessionExpired(true);
           }}
           onOpenRemotePlaylist={setSelectedRemotePlaylist}
           onOpenTrackActions={setActionTrack}
@@ -262,7 +302,9 @@ const AppShell: React.FC = () => {
       <SettingsPage
         isYoutubeLoggedIn={isYoutubeLoggedIn}
         youtubeAccountName={youtubeAccountName}
-        isYoutubeCookieExpired={isYoutubeCookieExpired}
+        youtubeAccountEmail={youtubeAccountEmail}
+        youtubeAccountAvatar={youtubeAccountAvatar}
+        isYoutubeSessionExpired={isYoutubeSessionExpired}
         onAuthChanged={handleAuthChanged}
         onShowToast={showToast}
       />

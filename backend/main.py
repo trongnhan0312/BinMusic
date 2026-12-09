@@ -257,40 +257,45 @@ async def youtube_oauth_refresh(payload: OAuthRefreshPayload) -> dict:
         raise HTTPException(status_code=502, detail=f"Lỗi làm mới phiên Google: {exc}") from exc
 
 
+def _extract_bearer_or_oauth(
+    authorization: Optional[str],
+    x_youtube_oauth: Optional[str],
+) -> Optional[str]:
+    if x_youtube_oauth and x_youtube_oauth.strip():
+        return x_youtube_oauth.strip()
+    if authorization:
+        auth = authorization.strip()
+        if auth.lower().startswith("bearer "):
+            tok = auth[7:].strip()
+            if tok:
+                return tok
+    return None
+
+
 @protected_router.get("/auth/youtube/status")
+@protected_router.get("/auth/me")
 async def youtube_auth_status(
+    authorization: Optional[str] = Header(None, alias="Authorization"),
     x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
     x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
+    x_youtube_refresh: Optional[str] = Header(None, alias="X-YouTube-Refresh"),
 ) -> dict:
+    oauth_tok = _extract_bearer_or_oauth(authorization, x_youtube_oauth)
     return await verify_youtube_auth_status(
         cookie_header=x_youtube_cookie,
-        oauth_token=x_youtube_oauth,
+        oauth_token=oauth_tok,
+        refresh_token=x_youtube_refresh,
     )
-
-
-@protected_router.post("/auth/youtube/cookie")
-async def youtube_save_and_verify_cookie(payload: YouTubeCookiePayload) -> dict:
-    normalized = normalize_cookie_header(payload.cookie)
-    if not normalized:
-        raise HTTPException(
-            status_code=400,
-            detail="Không tìm thấy SAPISID hoặc __Secure-3PAPISID trong chuỗi Cookie.",
-        )
-    clear_home_cache(cookie_header=normalized)
-    status = await verify_youtube_auth_status(cookie_header=normalized)
-    return {
-        "ok": status["loggedIn"],
-        "normalizedCookie": normalized,
-        **status,
-    }
 
 
 @protected_router.post("/auth/youtube/logout")
 async def youtube_logout(
+    authorization: Optional[str] = Header(None, alias="Authorization"),
     x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
     x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
 ) -> dict:
-    clear_home_cache(cookie_header=x_youtube_cookie, oauth_token=x_youtube_oauth)
+    oauth_tok = _extract_bearer_or_oauth(authorization, x_youtube_oauth)
+    clear_home_cache(cookie_header=x_youtube_cookie, oauth_token=oauth_tok)
     return {"ok": True}
 
 
@@ -832,25 +837,30 @@ async def api_search_suggestions(
 
 
 @protected_router.get("/home")
+@protected_router.get("/recommendations")
 async def api_home(
     mode: str = Query("music"),
     continuation: Optional[str] = Query(None),
     refresh: bool = Query(False),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
     x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
     x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
+    x_youtube_refresh: Optional[str] = Header(None, alias="X-YouTube-Refresh"),
 ) -> dict:
+    oauth_tok = _extract_bearer_or_oauth(authorization, x_youtube_oauth)
     try:
         if continuation:
             return await fetch_home_page(
                 mode=mode,
                 continuation=continuation,
                 cookie_header=x_youtube_cookie,
-                oauth_token=x_youtube_oauth,
+                oauth_token=oauth_tok,
             )
         return await fetch_initial_home(
             mode=mode,
             cookie_header=x_youtube_cookie,
-            oauth_token=x_youtube_oauth,
+            oauth_token=oauth_tok,
+            refresh_token=x_youtube_refresh,
             force_refresh=refresh,
         )
     except Exception as exc:

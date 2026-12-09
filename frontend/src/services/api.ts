@@ -9,7 +9,7 @@ import {
 } from '../types/music';
 
 const API_BASE_KEY = 'binmusic_api_base_url';
-const YOUTUBE_COOKIE_KEY = 'binmusic_youtube_cookie';
+const LEGACY_YOUTUBE_COOKIE_KEY = 'binmusic_youtube_cookie';
 const YOUTUBE_OAUTH_KEY = 'binmusic_youtube_oauth';
 const ACCESS_PASSCODE_KEY = 'binmusic_access_passcode';
 const AUDIO_QUALITY_KEY = 'binmusic_audio_quality';
@@ -32,6 +32,9 @@ export interface YouTubeOAuthTokens {
   access_token: string;
   refresh_token?: string;
   expires_at: number;
+  name?: string | null;
+  email?: string | null;
+  avatar?: string | null;
 }
 
 export function getStoredPasscode(): string {
@@ -64,107 +67,6 @@ export function setApiBaseUrl(url: string): void {
   }
 }
 
-export function getStoredYouTubeCookie(): string {
-  return localStorage.getItem(YOUTUBE_COOKIE_KEY)?.trim() ?? '';
-}
-
-export function normalizeRawCookieInput(rawCookie: string): string | null {
-  const text = rawCookie.trim();
-  if (!text) return null;
-
-  const map = new Map<string, string>();
-
-  // 1. JSON array or object (e.g. Cookie-Editor export)
-  if (text.startsWith('[') || text.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(text);
-      const list = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed?.cookies)
-          ? parsed.cookies
-          : null;
-      if (list) {
-        for (const entry of list) {
-          if (entry && typeof entry.name === 'string' && entry.value !== undefined) {
-            const k = entry.name.trim();
-            const v = String(entry.value).trim();
-            if (k && v) map.set(k, v);
-          }
-        }
-      } else if (parsed && typeof parsed === 'object') {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (typeof v === 'string' && k.trim() && v.trim()) {
-            map.set(k.trim(), v.trim());
-          }
-        }
-      }
-    } catch {
-      // fall through
-    }
-  }
-
-  // 2. Netscape cookies.txt format (tab-separated)
-  if (map.size === 0 && text.includes('\t')) {
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith('#')) continue;
-      const parts = line.split('\t');
-      if (parts.length >= 7) {
-        const k = parts[5].trim();
-        const v = parts[6].trim();
-        if (k && v) map.set(k, v);
-      }
-    }
-  }
-
-  // 3. Standard HTTP Cookie header format
-  if (map.size === 0) {
-    let cleaned = text.replace(/^cookie\s*:\s*/i, '').replace(/[\r\n]+/g, ' ').trim();
-    if (
-      (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
-      (cleaned.startsWith("'") && cleaned.endsWith("'"))
-    ) {
-      cleaned = cleaned.slice(1, -1).trim();
-    }
-    for (const pair of cleaned.split(';')) {
-      const idx = pair.indexOf('=');
-      if (idx > 0) {
-        const k = pair.slice(0, idx).trim();
-        const v = pair.slice(idx + 1).trim();
-        if (k && v) map.set(k, v);
-      }
-    }
-  }
-
-  if (!map.has('SAPISID') && !map.has('__Secure-3PAPISID') && !map.has('__Secure-1PAPISID')) {
-    return null;
-  }
-
-  // Keep only safe ASCII header characters
-  const pairs: string[] = [];
-  for (const [k, v] of map.entries()) {
-    const safeK = k.replace(/[^\x21-\x7E]/g, '');
-    const safeV = v.replace(/[^\x20-\x7E]/g, '');
-    if (safeK && safeV) {
-      pairs.push(`${safeK}=${safeV}`);
-    }
-  }
-  return pairs.length ? pairs.join('; ') : null;
-}
-
-export function saveYouTubeCookie(rawCookie: string): boolean {
-  const normalized = normalizeRawCookieInput(rawCookie);
-  if (!normalized) {
-    return false;
-  }
-  localStorage.setItem(YOUTUBE_COOKIE_KEY, normalized);
-  return true;
-}
-
-export function clearYouTubeCookie(): void {
-  localStorage.removeItem(YOUTUBE_COOKIE_KEY);
-}
-
 export function getStoredYouTubeOAuth(): YouTubeOAuthTokens | null {
   try {
     const raw = localStorage.getItem(YOUTUBE_OAUTH_KEY);
@@ -180,6 +82,9 @@ export function saveYouTubeOAuth(data: {
   access_token: string;
   refresh_token?: string;
   expires_in?: number;
+  name?: string | null;
+  email?: string | null;
+  avatar?: string | null;
 }): void {
   const existing = getStoredYouTubeOAuth();
   const expiresAt = Date.now() + Math.max(60, (data.expires_in ?? 3600) - 60) * 1000;
@@ -187,38 +92,80 @@ export function saveYouTubeOAuth(data: {
     access_token: data.access_token,
     refresh_token: data.refresh_token ?? existing?.refresh_token,
     expires_at: expiresAt,
+    name: data.name !== undefined ? data.name : existing?.name ?? null,
+    email: data.email !== undefined ? data.email : existing?.email ?? null,
+    avatar: data.avatar !== undefined ? data.avatar : existing?.avatar ?? null,
   };
+  localStorage.removeItem(LEGACY_YOUTUBE_COOKIE_KEY);
   localStorage.setItem(YOUTUBE_OAUTH_KEY, JSON.stringify(payload));
 }
 
 export function clearYouTubeOAuth(): void {
   localStorage.removeItem(YOUTUBE_OAUTH_KEY);
+  localStorage.removeItem(LEGACY_YOUTUBE_COOKIE_KEY);
 }
 
 export function isYouTubeLoggedIn(): boolean {
-  return Boolean(getStoredYouTubeCookie() || getStoredYouTubeOAuth());
+  return Boolean(getStoredYouTubeOAuth()?.access_token);
 }
 
 export function logoutYouTubeAll(): void {
-  clearYouTubeCookie();
   clearYouTubeOAuth();
 }
 
 function buildHeaders(): HeadersInit {
   const headers: Record<string, string> = {};
-  const cookie = getStoredYouTubeCookie();
-  if (cookie) {
-    headers['X-YouTube-Cookie'] = cookie;
-  }
   const oauth = getStoredYouTubeOAuth();
   if (oauth?.access_token) {
+    headers['Authorization'] = `Bearer ${oauth.access_token}`;
     headers['X-YouTube-OAuth'] = oauth.access_token;
+  }
+  if (oauth?.refresh_token) {
+    headers['X-YouTube-Refresh'] = oauth.refresh_token;
   }
   const passcode = getStoredPasscode();
   if (passcode) {
     headers['X-Access-Passcode'] = passcode;
   }
   return headers;
+}
+
+let _refreshInFlight: Promise<boolean> | null = null;
+
+export async function ensureFreshYouTubeOAuth(): Promise<boolean> {
+  const oauth = getStoredYouTubeOAuth();
+  if (!oauth?.access_token) return false;
+  if (Date.now() < oauth.expires_at) return true;
+  if (!oauth.refresh_token) return true;
+
+  if (!_refreshInFlight) {
+    _refreshInFlight = (async () => {
+      try {
+        const res = await fetchJson<{ access_token?: string; expires_in?: number }>(
+          '/auth/youtube/refresh',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refresh_token: oauth.refresh_token }),
+          }
+        );
+        if (res.access_token) {
+          saveYouTubeOAuth({
+            access_token: res.access_token,
+            refresh_token: oauth.refresh_token,
+            expires_in: res.expires_in ?? 3600,
+          });
+          return true;
+        }
+      } catch {
+        // Backend will also attempt refresh via X-YouTube-Refresh header
+      }
+      return false;
+    })().finally(() => {
+      _refreshInFlight = null;
+    });
+  }
+  return _refreshInFlight;
 }
 
 export async function fetchAuthStatus(): Promise<{
@@ -391,6 +338,11 @@ export async function pollYouTubeDeviceLogin(deviceCode: string): Promise<{
   access_token?: string;
   refresh_token?: string;
   expires_in?: number;
+  user?: {
+    name?: string | null;
+    email?: string | null;
+    avatar?: string | null;
+  };
   error?: string;
 }> {
   return fetchJson('/auth/youtube/device/poll', {
@@ -535,32 +487,29 @@ export function clearPickedSearchItems(): void {
 }
 
 export async function fetchYouTubeAuthStatus(): Promise<YouTubeAuthStatus> {
-  return fetchJson<YouTubeAuthStatus>('/auth/youtube/status');
-}
-
-export async function saveAndVerifyYouTubeCookie(rawCookie: string): Promise<{
-  ok: boolean;
-  loggedIn: boolean;
-  accountName?: string | null;
-  expired?: boolean;
-  normalizedCookie?: string;
-}> {
-  const res = await fetchJson<{
-    ok: boolean;
-    loggedIn: boolean;
-    accountName?: string | null;
-    expired?: boolean;
-    normalizedCookie?: string;
-  }>('/auth/youtube/cookie', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ cookie: rawCookie }),
-  });
-  if (res.ok && res.loggedIn && res.normalizedCookie) {
-    localStorage.setItem(YOUTUBE_COOKIE_KEY, res.normalizedCookie);
-    invalidateClientHomeCache();
+  await ensureFreshYouTubeOAuth();
+  const status = await fetchJson<YouTubeAuthStatus>('/auth/youtube/status');
+  const existing = getStoredYouTubeOAuth();
+  if (status.newAccessToken) {
+    saveYouTubeOAuth({
+      access_token: status.newAccessToken,
+      refresh_token: existing?.refresh_token,
+      expires_in: status.expiresIn ?? 3600,
+      name: status.accountName ?? existing?.name ?? null,
+      email: status.accountEmail ?? existing?.email ?? null,
+      avatar: status.accountAvatar ?? existing?.avatar ?? null,
+    });
+  } else if (status.loggedIn && existing?.access_token) {
+    saveYouTubeOAuth({
+      access_token: existing.access_token,
+      refresh_token: existing.refresh_token,
+      expires_in: Math.max(60, Math.round((existing.expires_at - Date.now()) / 1000) + 60),
+      name: status.accountName ?? existing.name ?? null,
+      email: status.accountEmail ?? existing.email ?? null,
+      avatar: status.accountAvatar ?? existing.avatar ?? null,
+    });
   }
-  return res;
+  return status;
 }
 
 export async function logoutYouTubeServer(): Promise<void> {
@@ -593,6 +542,7 @@ export async function fetchHomeFeed(
     const cached = _homeFeedCache.get(mode);
     if (cached) return cached;
   }
+  await ensureFreshYouTubeOAuth();
   const params = new URLSearchParams({ mode });
   if (continuation) {
     params.set('continuation', continuation);
@@ -601,6 +551,14 @@ export async function fetchHomeFeed(
     params.set('refresh', '1');
   }
   const page = await fetchJson<HomeFeedPage>(`/home?${params.toString()}`);
+  if (page.newAccessToken) {
+    const existing = getStoredYouTubeOAuth();
+    saveYouTubeOAuth({
+      access_token: page.newAccessToken,
+      refresh_token: existing?.refresh_token,
+      expires_in: page.expiresIn ?? 3600,
+    });
+  }
   if (!continuation) {
     _homeFeedCache.set(mode, page);
   }

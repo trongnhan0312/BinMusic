@@ -40,13 +40,20 @@ export interface HomeFeedPage {
   continuationToken: string | null;
   personalized?: boolean;
   cookieExpired?: boolean;
+  newAccessToken?: string;
+  expiresIn?: number;
 }
 
 export interface YouTubeAuthStatus {
   loggedIn: boolean;
+  connected?: boolean;
   accountName?: string | null;
+  accountEmail?: string | null;
+  accountAvatar?: string | null;
   expired?: boolean;
   hasCredentials?: boolean;
+  newAccessToken?: string;
+  expiresIn?: number;
 }
 
 export type HomeFeedMode = 'music' | 'video';
