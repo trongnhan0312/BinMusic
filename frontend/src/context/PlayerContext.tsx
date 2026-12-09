@@ -152,8 +152,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const ctx = new AudioCtxCtor();
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.72;
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0.68;
 
       const source = ctx.createMediaElementSource(audio);
       source.connect(analyser);
@@ -524,6 +524,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         audio.volume = 1.0;
         audio.src = src;
         audio.playbackRate = rateRef.current;
+        // Initialize & resume Web Audio AnalyserNode inside playback user gesture so Safari/Chrome never suspend it
+        getAnalyserNode();
         if (audioCtxRef.current?.state === 'suspended') {
           audioCtxRef.current.resume().catch(() => {});
         }
@@ -889,6 +891,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return;
     }
 
+    getAnalyserNode();
     if (audioCtxRef.current?.state === 'suspended') {
       audioCtxRef.current.resume().catch(() => {});
     }
@@ -1556,11 +1559,21 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const netConn = getNetworkConnection();
     netConn?.addEventListener?.('change', handleNetworkRecovered);
 
+    const unlockAudioCtx = () => {
+      if (audioCtxRef.current?.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
+    };
+    window.addEventListener('pointerdown', unlockAudioCtx, { passive: true });
+    window.addEventListener('touchstart', unlockAudioCtx, { passive: true });
+
     bindMediaSessionHandlers();
 
     return () => {
       clearSkipDebounceTimer();
       clearStallAndRetryTimers();
+      window.removeEventListener('pointerdown', unlockAudioCtx);
+      window.removeEventListener('touchstart', unlockAudioCtx);
       audio.removeEventListener('timeupdate', onTimeUpdate);
       audio.removeEventListener('loadedmetadata', onLoadedMetadata);
       audio.removeEventListener('playing', onPlaying);

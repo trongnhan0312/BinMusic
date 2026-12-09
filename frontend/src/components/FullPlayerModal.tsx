@@ -93,6 +93,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   const seekTrackRef = useRef<HTMLDivElement | null>(null);
   const vinylWrapperRef = useRef<HTMLDivElement | null>(null);
   const ambientAuraRef = useRef<HTMLDivElement | null>(null);
+  const visualizerCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const paletteRef = useRef<ArtworkColorPalette>(artworkPalette);
 
   paletteRef.current = artworkPalette;
@@ -133,11 +134,18 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     }
   }, [isOpen]);
 
-  // Dynamic Beat Energy & Transient Flux Detection (real AnalyserNode -> natural multi-phrase fallback)
+  // Real-time Audio Visualizer (Radial Spectrum + Bass Shockwave Rings + True Kick Beat Pulse)
   useEffect(() => {
     const wrapper = vinylWrapperRef.current;
     const aura = ambientAuraRef.current;
+    const canvas = visualizerCanvasRef.current;
     const activePlayback = isOpen && isPlaying && !isBuffering;
+
+    const clearCanvas = () => {
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+    };
 
     if (!activePlayback) {
       const [pr, pg, pb] = paletteRef.current.primary;
@@ -149,100 +157,117 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
         aura.style.opacity = '0.42';
         aura.style.transform = 'scale(1)';
       }
+      clearCanvas();
       return;
     }
 
     let rafId: number | null = null;
     const analyser = getAnalyserNode();
-    let freqData: Uint8Array<ArrayBuffer> | null = analyser
+    const freqData: Uint8Array<ArrayBuffer> | null = analyser
       ? new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount))
       : null;
 
-    let useLiveAnalyser = Boolean(analyser && freqData);
-    let silentFrames = 0;
-
-    // Bass transient tracking state
-    let avgBass = 0.25;
-    let prevBass = 0;
-    let pulseIntensity = 0;
-
-    // Determine exact bin range for ~40Hz–160Hz kick & sub-bass band
-    let minBin = 0;
-    let maxBin = 2;
+    // Exact bin ranges for fftSize = 1024 (~46.8 Hz per bin)
+    let kickStartBin = 1;
+    let kickEndBin = 4;
     if (analyser) {
-      const sampleRate = analyser.context.sampleRate || 44100;
+      const sampleRate = analyser.context.sampleRate || 48000;
       const binHz = sampleRate / analyser.fftSize;
-      minBin = Math.max(0, Math.floor(40 / binHz));
-      maxBin = Math.min(analyser.frequencyBinCount - 1, Math.max(minBin + 2, Math.ceil(160 / binHz)));
+      kickStartBin = Math.max(1, Math.floor(45 / binHz));
+      kickEndBin = Math.min(analyser.frequencyBinCount - 1, Math.max(kickStartBin + 2, Math.ceil(155 / binHz)));
     }
 
-    const startTs = performance.now();
+    // Bass transient & shockwave state
+    let avgBass = 0.22;
+    let prevBass = 0;
+    let pulseIntensity = 0;
+    let lastShockwaveAt = 0;
+    const shockwaves: Array<{ radius: number; alpha: number; lineWidth: number }> = [];
+    const BAR_COUNT = 44;
+    const smoothBars = new Float32Array(BAR_COUNT);
 
     const tick = (now: number) => {
       let targetIntensity = 0;
-      let maxScaleDelta = 0.1;
+      let hasLiveAudio = false;
 
-      if (useLiveAnalyser && analyser && freqData) {
+      if (analyser && freqData) {
+        if (analyser.context.state === 'suspended') {
+          (analyser.context as AudioContext).resume?.().catch(() => {});
+        }
         analyser.getByteFrequencyData(freqData);
-        let sum = 0;
-        let count = 0;
-        for (let i = minBin; i <= maxBin; i++) {
-          sum += freqData[i];
-          count += 1;
-        }
-        const bassEnergy = count > 0 ? sum / (count * 255) : 0;
 
-        if (bassEnergy <= 0.004) {
-          silentFrames += 1;
-          if (silentFrames > 45) {
-            // Stream returned pure zeros (CORS-restricted third-party audio) -> switch to natural fallback
-            useLiveAnalyser = false;
-          }
-          avgBass = avgBass * 0.96;
-          prevBass = bassEnergy;
-          targetIntensity = 0;
-        } else {
-          silentFrames = 0;
-          // Higher sensitivity baseline (1.015) + amplified transient flux for crisp kick punches
-          const spike = Math.max(0, bassEnergy - avgBass * 1.015);
+        // Compute kick/bass band energy (45Hz - 155Hz)
+        let kickSum = 0;
+        let kickCount = 0;
+        for (let i = kickStartBin; i <= kickEndBin; i++) {
+          kickSum += freqData[i];
+          kickCount += 1;
+        }
+        const bassEnergy = kickCount > 0 ? kickSum / (kickCount * 255) : 0;
+
+        // Check overall audio energy across spectrum to detect real live signal
+        let totalSum = 0;
+        for (let i = 1; i < Math.min(96, freqData.length); i++) {
+          totalSum += freqData[i];
+        }
+        hasLiveAudio = totalSum > 15;
+
+        if (hasLiveAudio) {
+          // Real transient kick detection: triggers cleanly on actual drum/bass hits, stays calm during quiet vocals
+          const spike = Math.max(0, bassEnergy - avgBass * 1.03);
           const delta = Math.max(0, bassEnergy - prevBass);
-          avgBass = avgBass * 0.91 + bassEnergy * 0.09;
+          avgBass = avgBass * 0.9 + bassEnergy * 0.1;
           prevBass = bassEnergy;
 
-          const flux = spike * 4.6 + delta * 3.4;
-          const sustained = Math.max(0, bassEnergy - 0.34) * 0.42;
-          targetIntensity = Math.min(1, Math.pow(Math.min(1, flux + sustained), 0.78));
-          maxScaleDelta = 0.1;
+          const flux = spike * 5.2 + delta * 3.8;
+          const deepPunch = Math.max(0, bassEnergy - 0.36) * 0.48;
+          targetIntensity = Math.min(1, Math.pow(Math.min(1, flux + deepPunch), 0.78));
+
+          // Spawn an expanding bass shockwave ring on real kick transients
+          if ((spike > 0.045 || delta > 0.07) && bassEnergy > 0.34 && now - lastShockwaveAt > 210) {
+            lastShockwaveAt = now;
+            shockwaves.push({
+              radius: 0.44,
+              alpha: Math.min(0.85, 0.42 + targetIntensity * 0.45),
+              lineWidth: 2.2 + targetIntensity * 2.4,
+            });
+            if (shockwaves.length > 5) shockwaves.shift();
+          }
+
+          // Update 44 spectrum bars from real logarithmic frequency bins (bass -> mids -> highs)
+          for (let b = 0; b < BAR_COUNT; b++) {
+            const norm = b / (BAR_COUNT - 1);
+            const binIdx = Math.min(
+              freqData.length - 1,
+              Math.floor(1 + Math.pow(norm, 1.55) * 110)
+            );
+            const rawVal = freqData[binIdx] / 255;
+            const boosted = Math.min(1, Math.pow(rawVal, 1.12) * 1.18);
+            const barLerp = boosted > smoothBars[b] ? 0.55 : 0.18;
+            smoothBars[b] += (boosted - smoothBars[b]) * barLerp;
+          }
+        } else {
+          avgBass = avgBass * 0.96;
+          prevBass = 0;
+          targetIntensity = 0;
+          for (let b = 0; b < BAR_COUNT; b++) {
+            smoothBars[b] *= 0.85;
+          }
         }
       }
 
-      if (!useLiveAnalyser) {
-        // Punchy multi-phrase groove fallback (scale 1.00 -> 1.09) with strong/light hits & natural rests
-        const t = (now - startTs) / 1000;
-        const speed = Math.max(0.75, Math.min(1.5, playbackRate));
-        const phraseWave = 0.5 + 0.5 * Math.sin(t * 0.37 + Math.sin(t * 0.13) * 1.4);
-        const sectionIntensity = phraseWave < 0.2 ? 0.14 : 0.48 + 0.52 * phraseWave;
-
-        const beatPos = t * 2.12 * speed;
-        const step = Math.floor(beatPos * 2) % 8;
-        const frac = (beatPos * 2) % 1;
-        const stepWeights = [1.0, 0.0, 0.55, 0.82, 0.96, 0.24, 0.68, 0.0];
-        const hitWeight = stepWeights[step] ?? 0;
-        const hitEnvelope = hitWeight > 0 ? Math.exp(-frac * 5.4) * hitWeight : 0;
-
-        targetIntensity = Math.min(1, hitEnvelope * sectionIntensity);
-        maxScaleDelta = 0.09;
-      }
-
-      // Snappy pop on beat hit, smooth ease-out release
-      const smoothing = targetIntensity > pulseIntensity ? 0.62 : 0.14;
+      // Snappy kick pop, smooth ease-out release
+      const smoothing = targetIntensity > pulseIntensity ? 0.65 : 0.15;
       pulseIntensity += (targetIntensity - pulseIntensity) * smoothing;
       if (pulseIntensity < 0.004) pulseIntensity = 0;
 
       const [pr, pg, pb] = paletteRef.current.primary;
-      const scale = 1 + pulseIntensity * maxScaleDelta;
-      const glowBlur = (20 + pulseIntensity * 30).toFixed(1);
-      const glowAlpha = (0.2 + pulseIntensity * 0.46).toFixed(3);
+      const [sr, sg, sb] = paletteRef.current.secondary;
+
+      // Apply beat pulse to the entire Thumbnail + Vinyl wrapper (scale 1.00 -> 1.10)
+      const scale = 1 + pulseIntensity * 0.1;
+      const glowBlur = (20 + pulseIntensity * 32).toFixed(1);
+      const glowAlpha = (0.2 + pulseIntensity * 0.5).toFixed(3);
 
       if (vinylWrapperRef.current) {
         vinylWrapperRef.current.style.transform = `scale(${scale.toFixed(4)})`;
@@ -250,10 +275,74 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
       }
 
       if (ambientAuraRef.current) {
-        const auraOpacity = (0.42 + pulseIntensity * 0.3).toFixed(3);
-        const auraScale = (1 + pulseIntensity * 0.14).toFixed(4);
+        const auraOpacity = (0.42 + pulseIntensity * 0.34).toFixed(3);
+        const auraScale = (1 + pulseIntensity * 0.16).toFixed(4);
         ambientAuraRef.current.style.opacity = auraOpacity;
         ambientAuraRef.current.style.transform = `scale(${auraScale})`;
+      }
+
+      // Draw live radial frequency spectrum + expanding bass shockwave rings on Canvas
+      if (canvas) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const rect = canvas.getBoundingClientRect();
+        const targetW = Math.max(1, Math.round(rect.width * dpr));
+        const targetH = Math.max(1, Math.round(rect.height * dpr));
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          const cx = canvas.width * 0.5;
+          const cy = canvas.height * 0.5;
+          const minDim = Math.min(canvas.width, canvas.height);
+
+          // 1. Expanding Bass Shockwave Rings
+          for (let i = shockwaves.length - 1; i >= 0; i--) {
+            const sw = shockwaves[i];
+            sw.radius += 0.014;
+            sw.alpha *= 0.92;
+            if (sw.alpha < 0.02 || sw.radius > 0.98) {
+              shockwaves.splice(i, 1);
+              continue;
+            }
+            ctx.beginPath();
+            ctx.arc(cx, cy, sw.radius * minDim * 0.52, 0, Math.PI * 2);
+            ctx.strokeStyle = `rgba(${pr}, ${pg}, ${pb}, ${sw.alpha.toFixed(3)})`;
+            ctx.lineWidth = sw.lineWidth * dpr;
+            ctx.stroke();
+          }
+
+          // 2. Real-time Radial Spectrum Halo (only visible when live audio energy > 0)
+          if (hasLiveAudio) {
+            const innerR = minDim * 0.36;
+            const maxBarLen = minDim * 0.14;
+            ctx.lineCap = 'round';
+            for (let b = 0; b < BAR_COUNT; b++) {
+              const val = smoothBars[b];
+              if (val < 0.03) continue;
+              const angle = (b / BAR_COUNT) * Math.PI * 2 - Math.PI / 2;
+              const len = Math.max(3 * dpr, val * maxBarLen);
+              const x1 = cx + Math.cos(angle) * innerR;
+              const y1 = cy + Math.sin(angle) * innerR;
+              const x2 = cx + Math.cos(angle) * (innerR + len);
+              const y2 = cy + Math.sin(angle) * (innerR + len);
+
+              const mix = b / BAR_COUNT;
+              const r = Math.round(pr + (sr - pr) * mix);
+              const g = Math.round(pg + (sg - pg) * mix);
+              const bl = Math.round(pb + (sb - pb) * mix);
+
+              ctx.beginPath();
+              ctx.moveTo(x1, y1);
+              ctx.lineTo(x2, y2);
+              ctx.strokeStyle = `rgba(${r}, ${g}, ${bl}, ${(0.28 + val * 0.65).toFixed(3)})`;
+              ctx.lineWidth = 3.2 * dpr;
+              ctx.stroke();
+            }
+          }
+        }
       }
 
       rafId = window.requestAnimationFrame(tick);
@@ -265,6 +354,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
       }
+      clearCanvas();
       const [pr, pg, pb] = paletteRef.current.primary;
       if (vinylWrapperRef.current) {
         vinylWrapperRef.current.style.transform = 'scale(1)';
@@ -275,7 +365,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
         ambientAuraRef.current.style.transform = 'scale(1)';
       }
     };
-  }, [isOpen, isPlaying, isBuffering, playbackRate, getAnalyserNode]);
+  }, [isOpen, isPlaying, isBuffering, getAnalyserNode]);
 
   if (!isOpen || !currentTrack) return null;
 
@@ -462,6 +552,11 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
         <div className="fp-center-wrap">
           <div ref={pagerRef} className="fp-pager" onScroll={handlePagerScroll}>
             <div className="fp-page fp-page-art">
+              <canvas
+                ref={visualizerCanvasRef}
+                className="fp-visualizer-canvas"
+                aria-hidden="true"
+              />
               <div
                 ref={vinylWrapperRef}
                 className={`vinyl-artwork-wrapper ${isPlaying && !isBuffering ? 'is-playing' : ''}`}
