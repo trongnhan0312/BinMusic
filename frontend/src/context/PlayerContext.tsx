@@ -334,6 +334,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const stallTimerRef = useRef<number | null>(null);
   const retryTimerRef = useRef<number | null>(null);
   const lastPersistStampRef = useRef<number>(0);
+  const lastPausedAtRef = useRef<number>(0);
+  const carplayResumeWatchdogRef = useRef<number | null>(null);
   const authoritativeDurationRef = useRef<number>(duration);
   const finishHandledRef = useRef(false);
   const errorGuardRef = useRef(new AudioErrorGuard());
@@ -1007,7 +1009,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
 
     const idx = indexRef.current;
+    const pausedDurationMs = lastPausedAtRef.current > 0 ? Date.now() - lastPausedAtRef.current : 0;
+    const isStaleAfterLongPark = pausedDurationMs > 10 * 60 * 1000 && !activeBlobUrlRef.current;
     const hasValidSrc =
+      !isStaleAfterLongPark &&
       Boolean(audio.getAttribute('src')) &&
       !audio.error &&
       audio.networkState !== HTMLMediaElement.NETWORK_NO_SOURCE &&
@@ -1015,7 +1020,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     if (!hasValidSrc) {
       const resumeAt = savedTimeRef.current || audio.currentTime || 0;
-      playTrackAt(idx, queueRef.current, false, resumeAt, 0);
+      playTrackAt(idx, queueRef.current, isStaleAfterLongPark, resumeAt, 0);
       return;
     }
 
@@ -1024,12 +1029,30 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audioCtxRef.current.resume().catch(() => {});
     }
 
+    const timeBeforePlay = Number.isFinite(audio.currentTime) ? audio.currentTime : savedTimeRef.current;
+    if (carplayResumeWatchdogRef.current !== null) {
+      window.clearTimeout(carplayResumeWatchdogRef.current);
+      carplayResumeWatchdogRef.current = null;
+    }
+
     audio
       .play()
       .then(() => {
         setIsPlaying(true);
         syncMediaSessionPlaybackState(true);
         persistPlaybackSnapshot(true);
+        // CarPlay short-stop watchdog: if TCP socket died silently while parked, reload stream at saved position after 2.5s
+        if (!activeBlobUrlRef.current) {
+          carplayResumeWatchdogRef.current = window.setTimeout(() => {
+            carplayResumeWatchdogRef.current = null;
+            const curAudio = audioRef.current;
+            if (!curAudio || !shouldPlayRef.current || curAudio.paused) return;
+            const nowPos = Number.isFinite(curAudio.currentTime) ? curAudio.currentTime : 0;
+            if (Math.abs(nowPos - timeBeforePlay) < 0.05 && indexRef.current !== null) {
+              playTrackAt(indexRef.current, queueRef.current, true, timeBeforePlay, 0);
+            }
+          }, 2500);
+        }
       })
       .catch((err) => {
         if (err?.name === 'AbortError') return;
@@ -1778,8 +1801,20 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const onPause = () => {
+      lastPausedAtRef.current = Date.now();
+      if (carplayResumeWatchdogRef.current !== null) {
+        window.clearTimeout(carplayResumeWatchdogRef.current);
+        carplayResumeWatchdogRef.current = null;
+      }
       setIsPlaying(false);
       syncMediaSessionPlaybackState(false);
+      // If paused externally by CarPlay / Bluetooth disconnect while user was playing, persist exact position immediately
+      if (shouldPlayRef.current) {
+        if (Number.isFinite(audio.currentTime) && audio.currentTime > 0) {
+          savedTimeRef.current = audio.currentTime;
+        }
+        persistPlaybackSnapshot(true);
+      }
     };
 
     const onLoadStart = () => {
