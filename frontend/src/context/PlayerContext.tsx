@@ -482,22 +482,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           }
         },
       ],
-      [
-        'seekbackward',
-        (details) => {
-          const offset = typeof details.seekOffset === 'number' && details.seekOffset > 0 ? details.seekOffset : 15;
-          const baseTime = audioRef.current?.currentTime ?? savedTimeRef.current;
-          mediaActionsRef.current.seek(Math.max(0, baseTime - offset));
-        },
-      ],
-      [
-        'seekforward',
-        (details) => {
-          const offset = typeof details.seekOffset === 'number' && details.seekOffset > 0 ? details.seekOffset : 15;
-          const baseTime = audioRef.current?.currentTime ?? savedTimeRef.current;
-          mediaActionsRef.current.seek(baseTime + offset);
-        },
-      ],
+      // Explicitly clear seekbackward/seekforward so iOS Lock Screen & CarPlay show Previous (⏮) and Next (⏭) instead of ±10s
+      ['seekbackward', null],
+      ['seekforward', null],
     ];
     for (const [action, handler] of handlers) {
       try {
