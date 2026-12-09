@@ -499,25 +499,34 @@ def _yt_oauth_creds() -> Tuple[str, str]:
 
 
 async def start_youtube_device_login() -> dict:
+    import os
     cid, _ = _yt_oauth_creds()
     client = _get_yt_http_client()
-    # Request openid + email + profile + youtube.readonly; fall back to youtube.readonly if client restricts scopes
-    for scope in (
-        "openid email profile https://www.googleapis.com/auth/youtube.readonly",
-        "https://www.googleapis.com/auth/youtube.readonly",
-        "https://www.googleapis.com/auth/youtube",
-    ):
+    has_custom_client = bool(os.getenv("YOUTUBE_OAUTH_CLIENT_ID", "").strip())
+    scopes = (
+        (
+            "openid email profile https://www.googleapis.com/auth/youtube.readonly",
+            "https://www.googleapis.com/auth/youtube",
+        )
+        if has_custom_client
+        else ("https://www.googleapis.com/auth/youtube",)
+    )
+    last_resp = None
+    for scope in scopes:
         resp = await client.post(
             "https://oauth2.googleapis.com/device/code",
             data={"client_id": cid, "scope": scope},
             timeout=12.0,
         )
+        last_resp = resp
         if resp.status_code == 200:
             return resp.json()
-        if resp.status_code != 400:
-            resp.raise_for_status()
-    resp.raise_for_status()
-    return resp.json()
+        if resp.status_code in (400, 403):
+            continue
+        resp.raise_for_status()
+    if last_resp is not None:
+        last_resp.raise_for_status()
+    raise RuntimeError("Không thể khởi tạo mã đăng nhập Google.")
 
 
 async def poll_youtube_device_login(device_code: str) -> dict:
