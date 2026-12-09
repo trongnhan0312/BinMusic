@@ -224,6 +224,7 @@ async def _remux_faststart_m4a(src_path: Path, dst_path: Path) -> bool:
     """Converts YouTube fragmented DASH MP4 into progressive Apple M4A (+faststart)."""
     if not _FFMPEG_BIN:
         return False
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             _FFMPEG_BIN,
@@ -249,6 +250,12 @@ async def _remux_faststart_m4a(src_path: Path, dst_path: Path) -> bool:
             logger.warning("ffmpeg remux failed (%s): %s", proc.returncode, stderr.decode(errors="ignore").strip())
         return False
     except Exception as exc:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
         logger.warning("ffmpeg remux error: %s", exc)
         return False
 
@@ -934,9 +941,9 @@ async def resolve_audio_info_async(
         if payload is not None:
             _store_cache(video_id, payload, quality=q)
         else:
-            # Priority 2: Blocking yt-dlp run off the event loop via thread pool (capped at 3 concurrent)
+            # Priority 2: Blocking yt-dlp run off the event loop via thread pool (capped at 3 concurrent, hard 18s ceiling)
             async with _ytdlp_semaphore:
-                payload = await asyncio.to_thread(_resolve_blocking, video_id, q)
+                payload = await asyncio.wait_for(asyncio.to_thread(_resolve_blocking, video_id, q), timeout=18.0)
 
         if not future.done():
             future.set_result(payload)

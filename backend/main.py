@@ -53,6 +53,7 @@ try:
         poll_youtube_device_login,
         refresh_youtube_oauth_token,
         search_youtube,
+        set_yt_shared_http_client,
         start_youtube_device_login,
         validate_video_id,
     )
@@ -89,6 +90,7 @@ except ImportError:
         poll_youtube_device_login,
         refresh_youtube_oauth_token,
         search_youtube,
+        set_yt_shared_http_client,
         start_youtube_device_login,
         validate_video_id,
     )
@@ -161,11 +163,13 @@ async def lifespan(application: FastAPI):
     )
     application.state.http_client = http_client
     set_shared_http_client(http_client)
+    set_yt_shared_http_client(http_client)
     asyncio.create_task(warm_innertube_visitor_data(http_client))
     try:
         yield
     finally:
         set_shared_http_client(None)
+        set_yt_shared_http_client(None)
         await http_client.aclose()
 
 

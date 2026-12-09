@@ -16,6 +16,24 @@ _USER_AGENT = (
 
 STREAM_CACHE_TTL = 20 * 60  # 20 minutes
 _stream_cache: Dict[str, Tuple[dict, float]] = {}
+_yt_shared_http_client: Optional[httpx.AsyncClient] = None
+
+
+def set_yt_shared_http_client(client: Optional[httpx.AsyncClient]) -> None:
+    global _yt_shared_http_client
+    _yt_shared_http_client = client
+
+
+def _get_yt_http_client() -> httpx.AsyncClient:
+    global _yt_shared_http_client
+    if _yt_shared_http_client is None or _yt_shared_http_client.is_closed:
+        _yt_shared_http_client = httpx.AsyncClient(
+            http2=True,
+            timeout=httpx.Timeout(connect=5.0, read=15.0, write=15.0, pool=5.0),
+            follow_redirects=True,
+            limits=httpx.Limits(max_keepalive_connections=30, max_connections=60, keepalive_expiry=60.0),
+        )
+    return _yt_shared_http_client
 
 
 def validate_video_id(candidate: Optional[str]) -> Optional[str]:
@@ -145,53 +163,56 @@ def _yt_oauth_creds() -> Tuple[str, str]:
 
 async def start_youtube_device_login() -> dict:
     cid, _ = _yt_oauth_creds()
-    async with httpx.AsyncClient(timeout=12.0) as client:
-        resp = await client.post(
-            "https://oauth2.googleapis.com/device/code",
-            data={
-                "client_id": cid,
-                "scope": "https://www.googleapis.com/auth/youtube",
-            },
-        )
-        resp.raise_for_status()
-        return resp.json()
+    client = _get_yt_http_client()
+    resp = await client.post(
+        "https://oauth2.googleapis.com/device/code",
+        data={
+            "client_id": cid,
+            "scope": "https://www.googleapis.com/auth/youtube",
+        },
+        timeout=12.0,
+    )
+    resp.raise_for_status()
+    return resp.json()
 
 
 async def poll_youtube_device_login(device_code: str) -> dict:
     cid, csec = _yt_oauth_creds()
-    async with httpx.AsyncClient(timeout=12.0) as client:
-        resp = await client.post(
-            "https://oauth2.googleapis.com/token",
-            data={
-                "client_id": cid,
-                "client_secret": csec,
-                "device_code": device_code,
-                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-            },
-        )
-        data = resp.json()
-        if resp.status_code == 200 and data.get("access_token"):
-            return {"status": "authorized", **data}
-        err = data.get("error", "")
-        if err in ("authorization_pending", "slow_down"):
-            return {"status": "pending", "error": err}
-        return {"status": "error", "error": data.get("error_description") or err or f"HTTP {resp.status_code}"}
+    client = _get_yt_http_client()
+    resp = await client.post(
+        "https://oauth2.googleapis.com/token",
+        data={
+            "client_id": cid,
+            "client_secret": csec,
+            "device_code": device_code,
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+        },
+        timeout=12.0,
+    )
+    data = resp.json()
+    if resp.status_code == 200 and data.get("access_token"):
+        return {"status": "authorized", **data}
+    err = data.get("error", "")
+    if err in ("authorization_pending", "slow_down"):
+        return {"status": "pending", "error": err}
+    return {"status": "error", "error": data.get("error_description") or err or f"HTTP {resp.status_code}"}
 
 
 async def refresh_youtube_oauth_token(refresh_token: str) -> dict:
     cid, csec = _yt_oauth_creds()
-    async with httpx.AsyncClient(timeout=12.0) as client:
-        resp = await client.post(
-            "https://oauth2.googleapis.com/token",
-            data={
-                "client_id": cid,
-                "client_secret": csec,
-                "refresh_token": refresh_token,
-                "grant_type": "refresh_token",
-            },
-        )
-        resp.raise_for_status()
-        return resp.json()
+    client = _get_yt_http_client()
+    resp = await client.post(
+        "https://oauth2.googleapis.com/token",
+        data={
+            "client_id": cid,
+            "client_secret": csec,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        },
+        timeout=12.0,
+    )
+    resp.raise_for_status()
+    return resp.json()
 
 
 async def post_innertube(
@@ -230,10 +251,10 @@ async def post_innertube(
     }
     body.update(extra_body)
 
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-        resp = await client.post(url, headers=headers, json=body)
-        resp.raise_for_status()
-        return resp.json()
+    client = _get_yt_http_client()
+    resp = await client.post(url, headers=headers, json=body, timeout=15.0)
+    resp.raise_for_status()
+    return resp.json()
 
 
 # ---------------------------------------------------------------------------
@@ -1038,80 +1059,82 @@ async def fetch_oauth_user_sections(oauth_token: str) -> List[dict]:
     """Fetches the signed-in user's personal YouTube playlists and liked tracks via OAuth Bearer."""
     headers = {"Authorization": f"Bearer {oauth_token}"}
     sections: List[dict] = []
+    client = _get_yt_http_client()
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        # 1. Liked music / videos
-        try:
-            r_likes = await client.get(
-                "https://www.googleapis.com/youtube/v3/videos",
-                params={"part": "snippet,contentDetails", "myRating": "like", "maxResults": 16},
-                headers=headers,
-            )
-            if r_likes.status_code == 200:
-                like_items = []
-                for item in r_likes.json().get("items") or []:
-                    vid = validate_video_id(item.get("id"))
-                    if not vid:
-                        continue
-                    snip = item.get("snippet") or {}
-                    thumbs = snip.get("thumbnails") or {}
-                    thumb = (
-                        (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url")
-                        or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+    # 1. Liked music / videos
+    try:
+        r_likes = await client.get(
+            "https://www.googleapis.com/youtube/v3/videos",
+            params={"part": "snippet,contentDetails", "myRating": "like", "maxResults": 16},
+            headers=headers,
+            timeout=10.0,
+        )
+        if r_likes.status_code == 200:
+            like_items = []
+            for item in r_likes.json().get("items") or []:
+                vid = validate_video_id(item.get("id"))
+                if not vid:
+                    continue
+                snip = item.get("snippet") or {}
+                thumbs = snip.get("thumbnails") or {}
+                thumb = (
+                    (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url")
+                    or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                )
+                dur = _parse_iso8601_duration((item.get("contentDetails") or {}).get("duration"))
+                like_items.append(
+                    _make_track_item(
+                        {
+                            "videoID": vid,
+                            "title": snip.get("title") or "Không có tiêu đề",
+                            "channelName": snip.get("channelTitle") or "YouTube",
+                            "duration": dur,
+                            "thumbnailURL": thumb,
+                        }
                     )
-                    dur = _parse_iso8601_duration((item.get("contentDetails") or {}).get("duration"))
-                    like_items.append(
-                        _make_track_item(
-                            {
-                                "videoID": vid,
-                                "title": snip.get("title") or "Không có tiêu đề",
-                                "channelName": snip.get("channelTitle") or "YouTube",
-                                "duration": dur,
-                                "thumbnailURL": thumb,
-                            }
-                        )
-                    )
-                if like_items:
-                    sections.append(
-                        {"id": "oauth-liked", "title": "Video bạn đã thích", "items": like_items}
-                    )
-        except Exception:
-            pass
+                )
+            if like_items:
+                sections.append(
+                    {"id": "oauth-liked", "title": "Video bạn đã thích", "items": like_items}
+                )
+    except Exception:
+        pass
 
-        # 2. User's personal YouTube playlists
-        try:
-            r_pl = await client.get(
-                "https://www.googleapis.com/youtube/v3/playlists",
-                params={"part": "snippet,contentDetails", "mine": "true", "maxResults": 16},
-                headers=headers,
-            )
-            if r_pl.status_code == 200:
-                pl_items = []
-                for item in r_pl.json().get("items") or []:
-                    pid = item.get("id")
-                    if not pid:
-                        continue
-                    snip = item.get("snippet") or {}
-                    thumbs = snip.get("thumbnails") or {}
-                    thumb = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url") or ""
-                    count = (item.get("contentDetails") or {}).get("itemCount", 0)
-                    pl_items.append(
-                        _make_playlist_item(
-                            f"VL{pid}",
-                            pid,
-                            None,
-                            snip.get("title") or "Playlist của bạn",
-                            f"{count} bài hát",
-                            thumb,
-                            False,
-                        )
+    # 2. User's personal YouTube playlists
+    try:
+        r_pl = await client.get(
+            "https://www.googleapis.com/youtube/v3/playlists",
+            params={"part": "snippet,contentDetails", "mine": "true", "maxResults": 16},
+            headers=headers,
+            timeout=10.0,
+        )
+        if r_pl.status_code == 200:
+            pl_items = []
+            for item in r_pl.json().get("items") or []:
+                pid = item.get("id")
+                if not pid:
+                    continue
+                snip = item.get("snippet") or {}
+                thumbs = snip.get("thumbnails") or {}
+                thumb = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url") or ""
+                count = (item.get("contentDetails") or {}).get("itemCount", 0)
+                pl_items.append(
+                    _make_playlist_item(
+                        f"VL{pid}",
+                        pid,
+                        None,
+                        snip.get("title") or "Playlist của bạn",
+                        f"{count} bài hát",
+                        thumb,
+                        False,
                     )
-                if pl_items:
-                    sections.append(
-                        {"id": "oauth-playlists", "title": "Playlist YouTube của bạn", "items": pl_items}
-                    )
-        except Exception:
-            pass
+                )
+            if pl_items:
+                sections.append(
+                    {"id": "oauth-playlists", "title": "Playlist YouTube của bạn", "items": pl_items}
+                )
+    except Exception:
+        pass
 
     return sections
 
@@ -1457,48 +1480,49 @@ async def fetch_lyrics(title: str, artist: str = "", duration: float = 0.0) -> O
         if cleaned_artist.lower().endswith(suffix.lower()):
             cleaned_artist = cleaned_artist[: -len(suffix)].strip()
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        for q in (f"{cleaned_title} {cleaned_artist}".strip(), cleaned_title):
-            if not q:
+    client = _get_yt_http_client()
+    for q in (f"{cleaned_title} {cleaned_artist}".strip(), cleaned_title):
+        if not q:
+            continue
+        try:
+            resp = await client.get(
+                "https://lrclib.net/api/search",
+                params={"q": q},
+                headers={"User-Agent": "BinMusic/2.0 (Web)"},
+                timeout=8.0,
+            )
+            if resp.status_code != 200:
                 continue
-            try:
-                resp = await client.get(
-                    "https://lrclib.net/api/search",
-                    params={"q": q},
-                    headers={"User-Agent": "BinMusic/2.0 (Web)"},
-                )
-                if resp.status_code != 200:
-                    continue
-                hits = resp.json()
-                if not isinstance(hits, list) or not hits:
-                    continue
-
-                def pick_closest(items: List[dict]) -> Optional[dict]:
-                    if not items:
-                        return None
-                    if duration <= 0:
-                        return items[0]
-                    return min(items, key=lambda h: abs(float(h.get("duration") or duration) - duration))
-
-                synced_hits = [h for h in hits if h.get("syncedLyrics")]
-                best_synced = pick_closest(synced_hits)
-                if best_synced:
-                    lines = _parse_lrc(best_synced["syncedLyrics"])
-                    if lines:
-                        return {"lines": lines, "isSynced": True, "source": "LRCLib"}
-
-                plain_hits = [h for h in hits if h.get("plainLyrics")]
-                best_plain = pick_closest(plain_hits)
-                if best_plain:
-                    lines = [
-                        {"id": i, "time": None, "endTime": None, "text": ln.strip(), "words": []}
-                        for i, ln in enumerate(best_plain["plainLyrics"].splitlines())
-                        if ln.strip()
-                    ]
-                    if lines:
-                        return {"lines": lines, "isSynced": False, "source": "LRCLib"}
-            except Exception:
+            hits = resp.json()
+            if not isinstance(hits, list) or not hits:
                 continue
+
+            def pick_closest(items: List[dict]) -> Optional[dict]:
+                if not items:
+                    return None
+                if duration <= 0:
+                    return items[0]
+                return min(items, key=lambda h: abs(float(h.get("duration") or duration) - duration))
+
+            synced_hits = [h for h in hits if h.get("syncedLyrics")]
+            best_synced = pick_closest(synced_hits)
+            if best_synced:
+                lines = _parse_lrc(best_synced["syncedLyrics"])
+                if lines:
+                    return {"lines": lines, "isSynced": True, "source": "LRCLib"}
+
+            plain_hits = [h for h in hits if h.get("plainLyrics")]
+            best_plain = pick_closest(plain_hits)
+            if best_plain:
+                lines = [
+                    {"id": i, "time": None, "endTime": None, "text": ln.strip(), "words": []}
+                    for i, ln in enumerate(best_plain["plainLyrics"].splitlines())
+                    if ln.strip()
+                ]
+                if lines:
+                    return {"lines": lines, "isSynced": False, "source": "LRCLib"}
+        except Exception:
+            continue
     return None
 
 
@@ -1510,29 +1534,29 @@ async def fetch_sponsorblock_segments(video_id: str) -> List[dict]:
         "categories": '["music_offtopic","sponsor","selfpromo","interaction"]',
         "actionType": "skip",
     }
-    async with httpx.AsyncClient(timeout=8.0) as client:
-        try:
-            resp = await client.get(url, params=params)
-            if resp.status_code == 404:
-                return []
-            resp.raise_for_status()
-            videos = resp.json()
-            out: List[dict] = []
-            for v in videos:
-                if v.get("videoID") != video_id:
-                    continue
-                for seg in v.get("segments") or []:
-                    coords = seg.get("segment") or []
-                    if seg.get("actionType") == "skip" and len(coords) >= 2 and coords[1] > coords[0] + 0.5:
-                        out.append(
-                            {
-                                "start": float(coords[0]),
-                                "end": float(coords[1]),
-                                "videoDuration": float(seg.get("videoDuration") or 0),
-                                "category": seg.get("category") or "music_offtopic",
-                            }
-                        )
-            out.sort(key=lambda s: s["start"])
-            return out
-        except Exception:
+    client = _get_yt_http_client()
+    try:
+        resp = await client.get(url, params=params, timeout=6.0)
+        if resp.status_code == 404:
             return []
+        resp.raise_for_status()
+        videos = resp.json()
+        out: List[dict] = []
+        for v in videos:
+            if v.get("videoID") != video_id:
+                continue
+            for seg in v.get("segments") or []:
+                coords = seg.get("segment") or []
+                if seg.get("actionType") == "skip" and len(coords) >= 2 and coords[1] > coords[0] + 0.5:
+                    out.append(
+                        {
+                            "start": float(coords[0]),
+                            "end": float(coords[1]),
+                            "videoDuration": float(seg.get("videoDuration") or 0),
+                            "category": seg.get("category") or "music_offtopic",
+                        }
+                    )
+        out.sort(key=lambda s: s["start"])
+        return out
+    except Exception:
+        return []
