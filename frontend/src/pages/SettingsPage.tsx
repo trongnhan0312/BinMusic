@@ -19,22 +19,31 @@ import { usePlayer } from '../context/PlayerContext';
 import {
   clearBackendCache,
   getApiBaseUrl,
-  isYouTubeLoggedIn,
-  logoutYouTubeAll,
+  logoutYouTubeServer,
   pollYouTubeDeviceLogin,
-  saveYouTubeCookie,
+  saveAndVerifyYouTubeCookie,
   saveYouTubeOAuth,
   setApiBaseUrl,
   startYouTubeDeviceLogin,
   testBackendHealth,
 } from '../services/api';
+import { YouTubeAuthStatus } from '../types/music';
 
 interface SettingsPageProps {
-  onAuthChanged: () => void;
+  isYoutubeLoggedIn: boolean;
+  youtubeAccountName: string | null;
+  isYoutubeCookieExpired: boolean;
+  onAuthChanged: (override?: YouTubeAuthStatus) => void;
   onShowToast: (msg: string) => void;
 }
 
-export const SettingsPage: React.FC<SettingsPageProps> = ({ onAuthChanged, onShowToast }) => {
+export const SettingsPage: React.FC<SettingsPageProps> = ({
+  isYoutubeLoggedIn,
+  youtubeAccountName,
+  isYoutubeCookieExpired,
+  onAuthChanged,
+  onShowToast,
+}) => {
   const {
     isAutoplayEnabled,
     isSponsorBlockEnabled,
@@ -43,9 +52,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onAuthChanged, onSho
   } = usePlayer();
   const { records, totalStorageFormatted, removeAllDownloads } = useOffline();
 
-  const [loggedIn, setLoggedIn] = useState(() => isYouTubeLoggedIn());
   const [showLoginModal, setShowLoginModal] = useState(false);
-  const [loginTab, setLoginTab] = useState<'google' | 'cookie'>('google');
+  const [loginTab, setLoginTab] = useState<'google' | 'cookie'>('cookie');
 
   // Google Device Login state
   const [deviceLoading, setDeviceLoading] = useState(false);
@@ -60,6 +68,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onAuthChanged, onSho
   // Manual Cookie state
   const [cookieInput, setCookieInput] = useState('');
   const [cookieError, setCookieError] = useState<string | null>(null);
+  const [savingCookie, setSavingCookie] = useState(false);
 
   // Backend state
   const [apiUrl, setApiUrl] = useState(() => {
@@ -99,10 +108,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onAuthChanged, onSho
             refresh_token: res.refresh_token,
             expires_in: res.expires_in,
           });
-          setLoggedIn(true);
           setShowLoginModal(false);
           setDeviceInfo(null);
-          onAuthChanged();
+          onAuthChanged({ loggedIn: true, accountName: null, expired: false });
           onShowToast('Đăng nhập YouTube thành công!');
         } else if (res.status === 'error') {
           setDeviceError(res.error || 'Mã hết hạn hoặc bị từ chối.');
@@ -117,9 +125,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onAuthChanged, onSho
 
   const handleOpenLoginModal = () => {
     setCookieError(null);
-    setLoginTab('google');
+    setLoginTab('cookie');
     setShowLoginModal(true);
-    beginDeviceFlow();
   };
 
   const handleCopyAndOpenGoogle = async () => {
@@ -133,24 +140,45 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onAuthChanged, onSho
     window.open(deviceInfo.verification_url, '_blank', 'noopener,noreferrer');
   };
 
-  const handleSaveCookie = (e: React.FormEvent) => {
+  const handleSaveCookie = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (saveYouTubeCookie(cookieInput)) {
-      setLoggedIn(true);
-      setShowLoginModal(false);
-      setCookieInput('');
-      setCookieError(null);
-      onAuthChanged();
-      onShowToast('Đã kết nối tài khoản YouTube');
-    } else {
-      setCookieError('Không tìm thấy SAPISID hoặc __Secure-3PAPISID trong chuỗi Cookie.');
+    setSavingCookie(true);
+    setCookieError(null);
+    try {
+      const res = await saveAndVerifyYouTubeCookie(cookieInput);
+      if (res.ok && res.loggedIn) {
+        setShowLoginModal(false);
+        setCookieInput('');
+        setCookieError(null);
+        onAuthChanged({
+          loggedIn: true,
+          accountName: res.accountName ?? null,
+          expired: false,
+        });
+        onShowToast(
+          res.accountName
+            ? `Đã kết nối YouTube (${res.accountName})`
+            : 'Đã kết nối tài khoản YouTube'
+        );
+      } else {
+        setCookieError(
+          'Cookie YouTube đã hết hạn hoặc không hợp lệ. Vui lòng đăng nhập music.youtube.com và copy lại Cookie mới.'
+        );
+      }
+    } catch (err) {
+      setCookieError(
+        err instanceof Error
+          ? err.message
+          : 'Không tìm thấy SAPISID hoặc __Secure-3PAPISID trong chuỗi Cookie.'
+      );
+    } finally {
+      setSavingCookie(false);
     }
   };
 
-  const handleLogout = () => {
-    logoutYouTubeAll();
-    setLoggedIn(false);
-    onAuthChanged();
+  const handleLogout = async () => {
+    await logoutYouTubeServer();
+    onAuthChanged({ loggedIn: false, accountName: null, expired: false });
     onShowToast('Đã đăng xuất tài khoản YouTube');
   };
 
@@ -196,16 +224,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onAuthChanged, onSho
         <div className="settings-group">
           <div className="settings-group-title">TÀI KHOẢN YOUTUBE</div>
           <div className="card-block settings-card">
-            {loggedIn ? (
+            {isYoutubeLoggedIn && !isYoutubeCookieExpired ? (
               <>
                 <div className="settings-status-row">
                   <CheckCircle2 size={20} style={{ color: '#22c55e' }} />
                   <div>
                     <div className="row-main-text" style={{ color: '#22c55e' }}>
-                      Đã kết nối YouTube
+                      Đã kết nối YouTube{youtubeAccountName ? ` (${youtubeAccountName})` : ''}
                     </div>
                     <div className="row-sub-text">
-                      Trang chủ đang đồng bộ playlist, bài thích và đề xuất của bạn.
+                      Trang chủ đang đồng bộ playlist, bài thích và đề xuất riêng của bạn.
                     </div>
                   </div>
                 </div>
@@ -214,8 +242,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onAuthChanged, onSho
                   type="button"
                   className="settings-btn-row"
                   onClick={() => {
-                    onAuthChanged();
-                    onShowToast('Đã yêu cầu làm mới dữ liệu Trang chủ.');
+                    onAuthChanged({
+                      loggedIn: true,
+                      accountName: youtubeAccountName,
+                      expired: false,
+                    });
+                    onShowToast('Đang tải lại đề xuất cá nhân hóa cho Trang chủ...');
                   }}
                 >
                   <RefreshCw size={17} className="accent-text" />
@@ -229,6 +261,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onAuthChanged, onSho
               </>
             ) : (
               <>
+                {isYoutubeCookieExpired && (
+                  <p className="danger-text" style={{ fontSize: 12.5, padding: '10px 0 4px', margin: 0 }}>
+                    Cookie YouTube đã hết hạn — vui lòng cập nhật lại Cookie mới.
+                  </p>
+                )}
                 <button
                   type="button"
                   className="settings-btn-row"
@@ -237,13 +274,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onAuthChanged, onSho
                 >
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
                     <Youtube size={20} style={{ color: '#ef4444' }} />
-                    <span style={{ fontWeight: 600 }}>Login by YouTube</span>
+                    <span style={{ fontWeight: 600 }}>
+                      {isYoutubeCookieExpired ? 'Cập nhật Cookie YouTube' : 'Login by YouTube'}
+                    </span>
                   </span>
                   <ChevronRight size={16} className="muted-icon" />
                 </button>
                 <p className="settings-footnote">
-                  Tùy chọn — đăng nhập trực tiếp bằng tài khoản Google hoặc Cookie để đồng bộ
-                  playlist và nhạc đề xuất.
+                  Tùy chọn — dán Cookie từ music.youtube.com (hỗ trợ chuỗi thô, Netscape cookies.txt
+                  hoặc JSON) để đồng bộ playlist và đề xuất riêng của bạn.
                 </p>
               </>
             )}
@@ -537,8 +576,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onAuthChanged, onSho
                     >
                       Hủy
                     </button>
-                    <button type="submit" className="pill-accent" disabled={!cookieInput.trim()}>
-                      Lưu Cookie
+                    <button
+                      type="submit"
+                      className="pill-accent"
+                      disabled={!cookieInput.trim() || savingCookie}
+                    >
+                      {savingCookie ? 'Đang xác thực...' : 'Lưu Cookie'}
                     </button>
                   </div>
                 </form>

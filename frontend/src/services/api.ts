@@ -6,6 +6,7 @@ import {
   SponsorBlockSegment,
   Track,
   TrackLyrics,
+  YouTubeAuthStatus,
 } from '../types/music';
 
 const API_BASE_KEY = 'binmusic_api_base_url';
@@ -64,16 +65,96 @@ export function getStoredYouTubeCookie(): string {
   return localStorage.getItem(YOUTUBE_COOKIE_KEY)?.trim() ?? '';
 }
 
+export function normalizeRawCookieInput(rawCookie: string): string | null {
+  const text = rawCookie.trim();
+  if (!text) return null;
+
+  const map = new Map<string, string>();
+
+  // 1. JSON array or object (e.g. Cookie-Editor export)
+  if (text.startsWith('[') || text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text);
+      const list = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.cookies)
+          ? parsed.cookies
+          : null;
+      if (list) {
+        for (const entry of list) {
+          if (entry && typeof entry.name === 'string' && entry.value !== undefined) {
+            const k = entry.name.trim();
+            const v = String(entry.value).trim();
+            if (k && v) map.set(k, v);
+          }
+        }
+      } else if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'string' && k.trim() && v.trim()) {
+            map.set(k.trim(), v.trim());
+          }
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // 2. Netscape cookies.txt format (tab-separated)
+  if (map.size === 0 && text.includes('\t')) {
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const parts = line.split('\t');
+      if (parts.length >= 7) {
+        const k = parts[5].trim();
+        const v = parts[6].trim();
+        if (k && v) map.set(k, v);
+      }
+    }
+  }
+
+  // 3. Standard HTTP Cookie header format
+  if (map.size === 0) {
+    let cleaned = text.replace(/^cookie\s*:\s*/i, '').replace(/[\r\n]+/g, ' ').trim();
+    if (
+      (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'"))
+    ) {
+      cleaned = cleaned.slice(1, -1).trim();
+    }
+    for (const pair of cleaned.split(';')) {
+      const idx = pair.indexOf('=');
+      if (idx > 0) {
+        const k = pair.slice(0, idx).trim();
+        const v = pair.slice(idx + 1).trim();
+        if (k && v) map.set(k, v);
+      }
+    }
+  }
+
+  if (!map.has('SAPISID') && !map.has('__Secure-3PAPISID') && !map.has('__Secure-1PAPISID')) {
+    return null;
+  }
+
+  // Keep only safe ASCII header characters
+  const pairs: string[] = [];
+  for (const [k, v] of map.entries()) {
+    const safeK = k.replace(/[^\x21-\x7E]/g, '');
+    const safeV = v.replace(/[^\x20-\x7E]/g, '');
+    if (safeK && safeV) {
+      pairs.push(`${safeK}=${safeV}`);
+    }
+  }
+  return pairs.length ? pairs.join('; ') : null;
+}
+
 export function saveYouTubeCookie(rawCookie: string): boolean {
-  const cleaned = rawCookie.replace(/[\r\n]/g, '').trim();
-  if (!cleaned) {
+  const normalized = normalizeRawCookieInput(rawCookie);
+  if (!normalized) {
     return false;
   }
-  const hasSapisid = /(?:^|;\s*)(SAPISID|__Secure-3PAPISID)=([^;]+)/.test(cleaned);
-  if (!hasSapisid) {
-    return false;
-  }
-  localStorage.setItem(YOUTUBE_COOKIE_KEY, cleaned);
+  localStorage.setItem(YOUTUBE_COOKIE_KEY, normalized);
   return true;
 }
 
@@ -323,15 +404,77 @@ export async function searchYouTube(query: string): Promise<Track[]> {
   return data.tracks ?? [];
 }
 
+export async function fetchYouTubeAuthStatus(): Promise<YouTubeAuthStatus> {
+  return fetchJson<YouTubeAuthStatus>('/auth/youtube/status');
+}
+
+export async function saveAndVerifyYouTubeCookie(rawCookie: string): Promise<{
+  ok: boolean;
+  loggedIn: boolean;
+  accountName?: string | null;
+  expired?: boolean;
+  normalizedCookie?: string;
+}> {
+  const res = await fetchJson<{
+    ok: boolean;
+    loggedIn: boolean;
+    accountName?: string | null;
+    expired?: boolean;
+    normalizedCookie?: string;
+  }>('/auth/youtube/cookie', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cookie: rawCookie }),
+  });
+  if (res.ok && res.loggedIn && res.normalizedCookie) {
+    localStorage.setItem(YOUTUBE_COOKIE_KEY, res.normalizedCookie);
+    invalidateClientHomeCache();
+  }
+  return res;
+}
+
+export async function logoutYouTubeServer(): Promise<void> {
+  try {
+    await fetchJson('/auth/youtube/logout', { method: 'POST' });
+  } catch {
+    // ignore network failure on logout
+  } finally {
+    logoutYouTubeAll();
+    invalidateClientHomeCache();
+  }
+}
+
+const _homeFeedCache = new Map<HomeFeedMode, HomeFeedPage>();
+
+export function invalidateClientHomeCache(): void {
+  _homeFeedCache.clear();
+}
+
+export function getCachedHomeFeed(mode: HomeFeedMode): HomeFeedPage | null {
+  return _homeFeedCache.get(mode) ?? null;
+}
+
 export async function fetchHomeFeed(
   mode: HomeFeedMode,
-  continuation?: string | null
+  continuation?: string | null,
+  forceRefresh = false
 ): Promise<HomeFeedPage> {
+  if (!continuation && !forceRefresh) {
+    const cached = _homeFeedCache.get(mode);
+    if (cached) return cached;
+  }
   const params = new URLSearchParams({ mode });
   if (continuation) {
     params.set('continuation', continuation);
   }
-  return fetchJson<HomeFeedPage>(`/home?${params.toString()}`);
+  if (forceRefresh) {
+    params.set('refresh', '1');
+  }
+  const page = await fetchJson<HomeFeedPage>(`/home?${params.toString()}`);
+  if (!continuation) {
+    _homeFeedCache.set(mode, page);
+  }
+  return page;
 }
 
 export async function fetchRemotePlaylistTracks(playlist: RemotePlaylist): Promise<Track[]> {

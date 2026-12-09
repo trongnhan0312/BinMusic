@@ -1,4 +1,6 @@
+import asyncio
 import hashlib
+import json
 import re
 import time
 import unicodedata
@@ -8,6 +10,11 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import yt_dlp
 
+try:
+    from ytmusicapi import YTMusic as _YTMusic
+except ImportError:
+    _YTMusic = None
+
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -15,7 +22,9 @@ _USER_AGENT = (
 )
 
 STREAM_CACHE_TTL = 20 * 60  # 20 minutes
+HOME_CACHE_TTL = 5 * 60  # 5 minutes (strictly isolated per guest vs auth_<hash>)
 _stream_cache: Dict[str, Tuple[dict, float]] = {}
+_home_cache: Dict[str, Tuple[dict, float]] = {}
 _yt_shared_http_client: Optional[httpx.AsyncClient] = None
 
 
@@ -134,21 +143,229 @@ def extract_thumbnail_url(obj: Any) -> Optional[str]:
     return None
 
 
-def make_sapisidhash_header(cookie_header: Optional[str], origin: str) -> Optional[str]:
-    if not cookie_header:
-        return None
+def parse_cookie_map(raw_cookie: Optional[str]) -> Dict[str, str]:
+    """Parses raw Cookie header, Netscape cookies.txt, or JSON cookie array into {name: value}."""
+    if not raw_cookie:
+        return {}
+    text = raw_cookie.strip()
+    if not text:
+        return {}
+
     cookie_map: Dict[str, str] = {}
-    for pair in cookie_header.split(";"):
+
+    # 1. JSON array format (e.g. Cookie-Editor / EditThisCookie export)
+    if text.startswith("[") or text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and isinstance(parsed.get("cookies"), list):
+                parsed = parsed["cookies"]
+            if isinstance(parsed, list):
+                for entry in parsed:
+                    if isinstance(entry, dict) and entry.get("name") and entry.get("value") is not None:
+                        name = str(entry["name"]).strip()
+                        val = str(entry["value"]).strip()
+                        if name and val:
+                            cookie_map[name] = val
+                if cookie_map:
+                    return cookie_map
+            elif isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                        cookie_map[k.strip()] = v.strip()
+                if cookie_map:
+                    return cookie_map
+        except Exception:
+            pass
+
+    # 2. Netscape cookies.txt format (7 tab-separated columns)
+    if "\t" in text and ("\n" in text or text.count("\t") >= 6):
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 7:
+                name = parts[5].strip()
+                val = parts[6].strip()
+                if name and val:
+                    cookie_map[name] = val
+        if cookie_map:
+            return cookie_map
+
+    # 3. Standard HTTP Cookie header format ("Cookie: a=1; b=2" or "a=1; b=2")
+    cleaned = re.sub(r"^cookie\s*:\s*", "", text, flags=re.IGNORECASE)
+    cleaned = cleaned.replace("\r", " ").replace("\n", " ").strip()
+    if (cleaned.startswith('"') and cleaned.endswith('"')) or (cleaned.startswith("'") and cleaned.endswith("'")):
+        cleaned = cleaned[1:-1].strip()
+    for pair in cleaned.split(";"):
         if "=" in pair:
             k, v = pair.split("=", 1)
-            cookie_map[k.strip()] = v.strip()
-    sapisid = cookie_map.get("SAPISID") or cookie_map.get("__Secure-3PAPISID")
+            k = k.strip()
+            v = v.strip()
+            if k and v:
+                cookie_map[k] = v
+    return cookie_map
+
+
+def normalize_cookie_header(raw_cookie: Optional[str]) -> Optional[str]:
+    """Converts any supported cookie format into a clean single-line HTTP Cookie header."""
+    cmap = parse_cookie_map(raw_cookie)
+    if not cmap:
+        return None
+    if not (cmap.get("SAPISID") or cmap.get("__Secure-3PAPISID") or cmap.get("__Secure-1PAPISID")):
+        return None
+    return "; ".join(f"{k}={v}" for k, v in cmap.items())
+
+
+def make_sapisidhash_header(cookie_header: Optional[str], origin: str) -> Optional[str]:
+    cookie_map = parse_cookie_map(cookie_header)
+    if not cookie_map:
+        return None
+    sapisid = cookie_map.get("SAPISID") or cookie_map.get("__Secure-3PAPISID") or cookie_map.get("__Secure-1PAPISID")
+    sapisid1p = cookie_map.get("__Secure-1PAPISID")
+    sapisid3p = cookie_map.get("__Secure-3PAPISID")
     if not sapisid:
         return None
+
     ts = int(time.time())
-    raw = f"{ts} {sapisid} {origin}"
-    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()
-    return f"SAPISIDHASH {ts}_{digest}"
+    parts: List[str] = []
+    digest = hashlib.sha1(f"{ts} {sapisid} {origin}".encode("utf-8")).hexdigest()
+    parts.append(f"SAPISIDHASH {ts}_{digest}")
+    if sapisid1p:
+        d1 = hashlib.sha1(f"{ts} {sapisid1p} {origin}".encode("utf-8")).hexdigest()
+        parts.append(f"SAPISID1PHASH {ts}_{d1}")
+    if sapisid3p:
+        d3 = hashlib.sha1(f"{ts} {sapisid3p} {origin}".encode("utf-8")).hexdigest()
+        parts.append(f"SAPISID3PHASH {ts}_{d3}")
+    return " ".join(parts)
+
+
+def _home_cache_key(mode: str, cookie_header: Optional[str], oauth_token: Optional[str]) -> str:
+    norm = normalize_cookie_header(cookie_header)
+    if norm:
+        h = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+        return f"{mode}:auth_{h}"
+    if oauth_token:
+        h = hashlib.sha256(oauth_token.strip().encode("utf-8")).hexdigest()[:12]
+        return f"{mode}:oauth_{h}"
+    return f"{mode}:guest"
+
+
+def clear_home_cache(cookie_header: Optional[str] = None, oauth_token: Optional[str] = None) -> None:
+    if cookie_header is None and oauth_token is None:
+        _home_cache.clear()
+        return
+    for mode in ("music", "video"):
+        _home_cache.pop(_home_cache_key(mode, cookie_header, oauth_token), None)
+        _home_cache.pop(f"{mode}:guest", None)
+
+
+def _is_innertube_logged_out(data: Dict[str, Any]) -> Optional[bool]:
+    ctx = data.get("responseContext")
+    if not isinstance(ctx, dict):
+        return None
+    main_ctx = ctx.get("mainAppWebResponseContext")
+    if isinstance(main_ctx, dict) and isinstance(main_ctx.get("loggedOut"), bool):
+        return main_ctx["loggedOut"]
+    return None
+
+
+def _extract_account_name(node: Any) -> Optional[str]:
+    if isinstance(node, dict):
+        header = node.get("activeAccountHeaderRenderer")
+        if isinstance(header, dict):
+            name = extract_text(header.get("accountName"))
+            if name:
+                return name
+        for val in node.values():
+            found = _extract_account_name(val)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for elem in node:
+            found = _extract_account_name(elem)
+            if found:
+                return found
+    return None
+
+
+async def verify_youtube_auth_status(
+    cookie_header: Optional[str] = None,
+    oauth_token: Optional[str] = None,
+) -> dict:
+    """Verifies whether the supplied YouTube Cookie or OAuth token is currently active."""
+    norm_cookie = normalize_cookie_header(cookie_header)
+    if norm_cookie:
+        try:
+            data = await post_innertube(
+                "https://music.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false",
+                "https://music.youtube.com",
+                "WEB_REMIX",
+                "1.20250602.01.00",
+                {"deviceTheme": "DEVICE_THEME_SUPPORTED"},
+                cookie_header=norm_cookie,
+            )
+            logged_out = _is_innertube_logged_out(data)
+            account_name = _extract_account_name(data)
+            if account_name or logged_out is False:
+                return {
+                    "loggedIn": True,
+                    "accountName": account_name,
+                    "expired": False,
+                    "hasCredentials": True,
+                }
+            return {
+                "loggedIn": False,
+                "accountName": None,
+                "expired": True,
+                "hasCredentials": True,
+            }
+        except Exception:
+            return {
+                "loggedIn": False,
+                "accountName": None,
+                "expired": True,
+                "hasCredentials": True,
+            }
+
+    if oauth_token:
+        try:
+            client = _get_yt_http_client()
+            resp = await client.get(
+                "https://www.googleapis.com/youtube/v3/channels",
+                params={"part": "snippet", "mine": "true"},
+                headers={"Authorization": f"Bearer {oauth_token.strip()}"},
+                timeout=8.0,
+            )
+            if resp.status_code == 200:
+                items = resp.json().get("items") or []
+                title = (items[0].get("snippet") or {}).get("title") if items else None
+                return {
+                    "loggedIn": True,
+                    "accountName": title,
+                    "expired": False,
+                    "hasCredentials": True,
+                }
+            return {
+                "loggedIn": False,
+                "accountName": None,
+                "expired": resp.status_code in (401, 403),
+                "hasCredentials": True,
+            }
+        except Exception:
+            return {
+                "loggedIn": False,
+                "accountName": None,
+                "expired": False,
+                "hasCredentials": True,
+            }
+
+    return {
+        "loggedIn": False,
+        "accountName": None,
+        "expired": False,
+        "hasCredentials": False,
+    }
 
 
 def _yt_oauth_creds() -> Tuple[str, str]:
@@ -231,11 +448,13 @@ async def post_innertube(
         "X-Origin": origin,
         "Referer": f"{origin}/",
     }
-    auth_header = make_sapisidhash_header(cookie_header, origin)
-    if cookie_header and auth_header:
-        headers["Cookie"] = cookie_header
+    norm_cookie = normalize_cookie_header(cookie_header)
+    auth_header = make_sapisidhash_header(norm_cookie, origin) if norm_cookie else None
+    if norm_cookie and auth_header:
+        headers["Cookie"] = norm_cookie
         headers["Authorization"] = auth_header
         headers["X-Goog-AuthUser"] = "0"
+        headers["X-Youtube-Bootstrap-Logged-In"] = "true"
     elif oauth_token:
         headers["Authorization"] = f"Bearer {oauth_token}"
 
@@ -334,6 +553,7 @@ def invalidate_audio_cache(video_id: str) -> None:
 
 def clear_all_caches() -> None:
     _stream_cache.clear()
+    _home_cache.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -1151,26 +1371,119 @@ def _parse_iso8601_duration(iso: Optional[str]) -> float:
     return float(h * 3600 + mins * 60 + secs)
 
 
+def _convert_ytmusic_home_shelves(raw_shelves: List[Dict[str, Any]]) -> List[dict]:
+    """Converts ytmusicapi get_home() shelf dicts into BinMusic HomeSection format."""
+    sections: List[dict] = []
+    for idx, shelf in enumerate(raw_shelves):
+        if not isinstance(shelf, dict):
+            continue
+        title = str(shelf.get("title") or "Đề xuất âm nhạc").strip()
+        contents = shelf.get("contents") or []
+        items: List[dict] = []
+        seen: Set[str] = set()
+        for entry in contents:
+            if not isinstance(entry, dict):
+                continue
+            item_title = str(entry.get("title") or "Không có tiêu đề").strip()
+            thumbs = entry.get("thumbnails") or []
+            thumb = ""
+            if isinstance(thumbs, list) and thumbs and isinstance(thumbs[-1], dict):
+                thumb = str(thumbs[-1].get("url") or "")
+
+            vid = validate_video_id(entry.get("videoId"))
+            pid = entry.get("playlistId")
+            bid = entry.get("browseId")
+
+            if vid and not (isinstance(pid, str) and pid.startswith("RD") and not entry.get("artists")):
+                artists = entry.get("artists") or []
+                artist_names = [a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")]
+                channel = ", ".join(artist_names) or "YouTube Music"
+                dur = float(entry.get("duration_seconds") or 0) or parse_youtube_duration(entry.get("duration"))
+                parsed = _make_track_item(
+                    {
+                        "videoID": vid,
+                        "title": item_title,
+                        "channelName": channel,
+                        "duration": dur,
+                        "thumbnailURL": thumb or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                    }
+                )
+            elif pid or (isinstance(bid, str) and (bid.startswith("VL") or bid.startswith("MPRE"))):
+                pl_id = str(pid) if pid else _strip_vl(bid)
+                is_mix = (
+                    (pl_id or "").startswith("RD")
+                    or (isinstance(bid, str) and bid.startswith("VLRD"))
+                    or "mix" in item_title.lower()
+                )
+                desc = str(entry.get("description") or "").strip()
+                if not desc:
+                    authors = entry.get("author") or entry.get("artists") or []
+                    if isinstance(authors, list):
+                        desc = ", ".join(a.get("name", "") for a in authors if isinstance(a, dict) and a.get("name"))
+                parsed = _make_playlist_item(bid, pl_id, vid, item_title, desc, thumb, is_mix)
+            else:
+                continue
+
+            if parsed and parsed["id"] not in seen:
+                seen.add(parsed["id"])
+                items.append(parsed)
+        if items:
+            sections.append({"id": f"ytm-{idx}-{title}", "title": title, "items": items})
+    return sections
+
+
+def _fetch_ytmusicapi_home_sync(norm_cookie: str, limit: int = 8) -> List[dict]:
+    if _YTMusic is None:
+        return []
+    auth_header = make_sapisidhash_header(norm_cookie, "https://music.youtube.com")
+    if not auth_header:
+        return []
+    auth_dict = {
+        "User-Agent": _USER_AGENT,
+        "Accept": "*/*",
+        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Content-Type": "application/json",
+        "X-Goog-AuthUser": "0",
+        "x-origin": "https://music.youtube.com",
+        "Origin": "https://music.youtube.com",
+        "Cookie": norm_cookie,
+        "Authorization": auth_header,
+    }
+    ytm = _YTMusic(auth=json.dumps(auth_dict), language="vi")
+    raw_home = ytm.get_home(limit=limit)
+    return _convert_ytmusic_home_shelves(raw_home or [])
+
+
 async def fetch_home_page(
     mode: str = "music",
     continuation: Optional[str] = None,
     cookie_header: Optional[str] = None,
     oauth_token: Optional[str] = None,
 ) -> dict:
+    norm_cookie = normalize_cookie_header(cookie_header)
     if mode == "video":
         extra = {"continuation": continuation} if continuation else {"browseId": "FEwhat_to_watch"}
         data = await post_innertube(
             "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
             "https://www.youtube.com",
             "WEB",
-            "2.20240826.01.00",
+            "2.20250602.01.00",
             extra,
-            cookie_header=cookie_header,
+            cookie_header=norm_cookie,
         )
-        default_title = "Khám phá thêm" if continuation else ("Đề xuất cho bạn" if (cookie_header or oauth_token) else "Video thịnh hành")
+        logged_out = _is_innertube_logged_out(data)
+        cookie_expired = bool(norm_cookie and logged_out is True)
+        personalized = bool((norm_cookie and logged_out is False) or (oauth_token and not norm_cookie))
+        default_title = (
+            "Khám phá thêm"
+            if continuation
+            else ("Đề xuất cho bạn" if personalized else "Video thịnh hành")
+        )
         return {
             "sections": _parse_video_sections(data, default_title),
             "continuationToken": _extract_continuation_token(data),
+            "personalized": personalized,
+            "cookieExpired": cookie_expired,
         }
 
     extra = {"continuation": continuation} if continuation else {"browseId": "FEmusic_home"}
@@ -1178,27 +1491,60 @@ async def fetch_home_page(
         "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false",
         "https://music.youtube.com",
         "WEB_REMIX",
-        "1.20240826.01.00",
+        "1.20250602.01.00",
         extra,
-        cookie_header=cookie_header,
+        cookie_header=norm_cookie,
     )
+    logged_out = _is_innertube_logged_out(data)
+    cookie_expired = bool(norm_cookie and logged_out is True)
+    personalized = bool((norm_cookie and logged_out is False) or (oauth_token and not norm_cookie))
     sections: List[dict] = []
     _collect_music_shelves(data, sections)
-    return {"sections": sections, "continuationToken": _extract_continuation_token(data)}
+    return {
+        "sections": sections,
+        "continuationToken": _extract_continuation_token(data),
+        "personalized": personalized,
+        "cookieExpired": cookie_expired,
+    }
 
 
 async def fetch_initial_home(
     mode: str = "music",
     cookie_header: Optional[str] = None,
     oauth_token: Optional[str] = None,
+    force_refresh: bool = False,
 ) -> dict:
+    norm_cookie = normalize_cookie_header(cookie_header)
+    cache_key = _home_cache_key(mode, norm_cookie, oauth_token)
+    now = time.time()
+    if not force_refresh:
+        cached = _home_cache.get(cache_key)
+        if cached and cached[1] > now:
+            return cached[0]
+
     merged: List[dict] = []
     token: Optional[str] = None
+    personalized = False
+    cookie_expired = False
 
-    if oauth_token and not cookie_header:
+    if oauth_token and not norm_cookie:
         try:
             user_sections = await fetch_oauth_user_sections(oauth_token)
-            merged = _merge_sections(merged, user_sections)
+            if user_sections:
+                personalized = True
+                merged = _merge_sections(merged, user_sections)
+        except Exception:
+            pass
+
+    # For authenticated Music home, try ytmusicapi browser auth first for rich personalized shelves
+    if mode == "music" and norm_cookie and _YTMusic is not None:
+        try:
+            ytm_sections = await asyncio.wait_for(
+                asyncio.to_thread(_fetch_ytmusicapi_home_sync, norm_cookie, 8),
+                timeout=12.0,
+            )
+            if ytm_sections:
+                merged = _merge_sections(merged, ytm_sections)
         except Exception:
             pass
 
@@ -1207,11 +1553,14 @@ async def fetch_initial_home(
             page = await fetch_home_page(
                 mode=mode,
                 continuation=None if page_idx == 0 else token,
-                cookie_header=cookie_header,
+                cookie_header=norm_cookie,
                 oauth_token=oauth_token,
             )
         except Exception:
             break
+        if page_idx == 0:
+            personalized = personalized or bool(page.get("personalized"))
+            cookie_expired = bool(page.get("cookieExpired"))
         merged = _merge_sections(merged, page["sections"])
         token = page.get("continuationToken")
         if not token or len(merged) >= 10:
@@ -1225,9 +1574,9 @@ async def fetch_initial_home(
                     "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false",
                     "https://music.youtube.com",
                     "WEB_REMIX",
-                    "1.20240826.01.00",
+                    "1.20250602.01.00",
                     {"browseId": "FEmusic_explore"},
-                    cookie_header=cookie_header,
+                    cookie_header=norm_cookie,
                 )
                 extra_secs: List[dict] = []
                 _collect_music_shelves(explore, extra_secs)
@@ -1255,9 +1604,9 @@ async def fetch_initial_home(
                     "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
                     "https://www.youtube.com",
                     "WEB",
-                    "2.20240826.01.00",
+                    "2.20250602.01.00",
                     {"browseId": "FEtrending"},
-                    cookie_header=cookie_header,
+                    cookie_header=norm_cookie,
                 )
                 merged = _merge_sections(merged, _parse_video_sections(trending, "Thịnh hành trên YouTube"))
             except Exception:
@@ -1277,7 +1626,15 @@ async def fetch_initial_home(
                     except Exception:
                         pass
 
-    return {"sections": merged, "continuationToken": token}
+    result = {
+        "sections": merged,
+        "continuationToken": token,
+        "personalized": personalized,
+        "cookieExpired": cookie_expired,
+    }
+    if merged:
+        _home_cache[cache_key] = (result, time.time() + HOME_CACHE_TTL)
+    return result
 
 
 # ---------------------------------------------------------------------------

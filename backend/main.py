@@ -44,18 +44,21 @@ try:
         warm_innertube_visitor_data,
     )
     from backend.youtube_service import (
+        clear_home_cache,
         fetch_home_page,
         fetch_initial_home,
         fetch_lyrics,
         fetch_radio_tracks,
         fetch_remote_playlist_tracks,
         fetch_sponsorblock_segments,
+        normalize_cookie_header,
         poll_youtube_device_login,
         refresh_youtube_oauth_token,
         search_youtube,
         set_yt_shared_http_client,
         start_youtube_device_login,
         validate_video_id,
+        verify_youtube_auth_status,
     )
 except ImportError:
     from services.streamer import (
@@ -81,18 +84,21 @@ except ImportError:
         warm_innertube_visitor_data,
     )
     from youtube_service import (
+        clear_home_cache,
         fetch_home_page,
         fetch_initial_home,
         fetch_lyrics,
         fetch_radio_tracks,
         fetch_remote_playlist_tracks,
         fetch_sponsorblock_segments,
+        normalize_cookie_header,
         poll_youtube_device_login,
         refresh_youtube_oauth_token,
         search_youtube,
         set_yt_shared_http_client,
         start_youtube_device_login,
         validate_video_id,
+        verify_youtube_auth_status,
     )
 
 logger = logging.getLogger("binmusic.api")
@@ -147,6 +153,10 @@ class DevicePollPayload(BaseModel):
 
 class OAuthRefreshPayload(BaseModel):
     refresh_token: str
+
+
+class YouTubeCookiePayload(BaseModel):
+    cookie: str
 
 
 @asynccontextmanager
@@ -245,6 +255,43 @@ async def youtube_oauth_refresh(payload: OAuthRefreshPayload) -> dict:
         return await refresh_youtube_oauth_token(payload.refresh_token)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Lỗi làm mới phiên Google: {exc}") from exc
+
+
+@protected_router.get("/auth/youtube/status")
+async def youtube_auth_status(
+    x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
+    x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
+) -> dict:
+    return await verify_youtube_auth_status(
+        cookie_header=x_youtube_cookie,
+        oauth_token=x_youtube_oauth,
+    )
+
+
+@protected_router.post("/auth/youtube/cookie")
+async def youtube_save_and_verify_cookie(payload: YouTubeCookiePayload) -> dict:
+    normalized = normalize_cookie_header(payload.cookie)
+    if not normalized:
+        raise HTTPException(
+            status_code=400,
+            detail="Không tìm thấy SAPISID hoặc __Secure-3PAPISID trong chuỗi Cookie.",
+        )
+    clear_home_cache(cookie_header=normalized)
+    status = await verify_youtube_auth_status(cookie_header=normalized)
+    return {
+        "ok": status["loggedIn"],
+        "normalizedCookie": normalized,
+        **status,
+    }
+
+
+@protected_router.post("/auth/youtube/logout")
+async def youtube_logout(
+    x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
+    x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
+) -> dict:
+    clear_home_cache(cookie_header=x_youtube_cookie, oauth_token=x_youtube_oauth)
+    return {"ok": True}
 
 
 _RANGE_RE = re.compile(r"^bytes=(\d+)-(\d*)$")
@@ -778,6 +825,7 @@ async def api_search(q: str = Query(..., min_length=1)) -> dict:
 async def api_home(
     mode: str = Query("music"),
     continuation: Optional[str] = Query(None),
+    refresh: bool = Query(False),
     x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
     x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
 ) -> dict:
@@ -793,6 +841,7 @@ async def api_home(
             mode=mode,
             cookie_header=x_youtube_cookie,
             oauth_token=x_youtube_oauth,
+            force_refresh=refresh,
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Home feed failed: {exc}") from exc
@@ -866,6 +915,7 @@ async def api_sponsorblock(v: str = Query(...)) -> dict:
 @protected_router.post("/cache/clear")
 def api_clear_cache() -> dict:
     clear_all_caches()
+    clear_home_cache()
     return {"cleared": True}
 
 

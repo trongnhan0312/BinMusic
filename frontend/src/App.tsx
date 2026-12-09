@@ -15,8 +15,15 @@ import { PlaylistDetailPage } from './pages/PlaylistDetailPage';
 import { RemotePlaylistPage } from './pages/RemotePlaylistPage';
 import { SearchPage } from './pages/SearchPage';
 import { SettingsPage } from './pages/SettingsPage';
-import { fetchAuthStatus, verifyPasscode } from './services/api';
-import { RemotePlaylist, Track } from './types/music';
+import {
+  fetchAuthStatus,
+  fetchHomeFeed,
+  fetchYouTubeAuthStatus,
+  invalidateClientHomeCache,
+  isYouTubeLoggedIn,
+  verifyPasscode,
+} from './services/api';
+import { RemotePlaylist, Track, YouTubeAuthStatus } from './types/music';
 
 type TabKey = 'home' | 'search' | 'library' | 'settings';
 
@@ -46,6 +53,9 @@ const AppShell: React.FC = () => {
   const [actionTrack, setActionTrack] = useState<Track | null>(null);
   const [playlistModalTrack, setPlaylistModalTrack] = useState<Track | null>(null);
   const [authRevision, setAuthRevision] = useState(0);
+  const [isYoutubeLoggedIn, setIsYoutubeLoggedIn] = useState<boolean>(() => isYouTubeLoggedIn());
+  const [youtubeAccountName, setYoutubeAccountName] = useState<string | null>(null);
+  const [isYoutubeCookieExpired, setIsYoutubeCookieExpired] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   useEffect(() => {
@@ -58,6 +68,44 @@ const AppShell: React.FC = () => {
       .catch(() => {})
       .finally(() => setCheckingAccess(false));
   }, []);
+
+  useEffect(() => {
+    if (checkingAccess || lockedByPasscode) return;
+    if (!isYouTubeLoggedIn()) {
+      setIsYoutubeLoggedIn(false);
+      setYoutubeAccountName(null);
+      setIsYoutubeCookieExpired(false);
+      return;
+    }
+    fetchYouTubeAuthStatus()
+      .then((st) => {
+        setIsYoutubeLoggedIn(Boolean(st.loggedIn));
+        setYoutubeAccountName(st.accountName ?? null);
+        setIsYoutubeCookieExpired(Boolean(st.expired));
+      })
+      .catch(() => {
+        // Keep optimistic local state if offline
+      });
+  }, [checkingAccess, lockedByPasscode, authRevision]);
+
+  const handleAuthChanged = (override?: YouTubeAuthStatus) => {
+    invalidateClientHomeCache();
+    if (override) {
+      setIsYoutubeLoggedIn(Boolean(override.loggedIn));
+      setYoutubeAccountName(override.accountName ?? null);
+      setIsYoutubeCookieExpired(Boolean(override.expired));
+    } else {
+      setIsYoutubeLoggedIn(isYouTubeLoggedIn());
+    }
+    // Pre-refresh both Music & Video home tabs in background so switching tabs is instant
+    Promise.all([
+      fetchHomeFeed('music', null, true).catch(() => null),
+      fetchHomeFeed('video', null, true).catch(() => null),
+    ]).finally(() => {
+      setAuthRevision((r) => r + 1);
+    });
+    setAuthRevision((r) => r + 1);
+  };
 
   const handleUnlock = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -150,6 +198,14 @@ const AppShell: React.FC = () => {
       return (
         <HomePage
           authRevision={authRevision}
+          isYoutubeLoggedIn={isYoutubeLoggedIn}
+          youtubeAccountName={youtubeAccountName}
+          isYoutubeCookieExpired={isYoutubeCookieExpired}
+          onCookieExpired={() => {
+            setIsYoutubeLoggedIn(false);
+            setYoutubeAccountName(null);
+            setIsYoutubeCookieExpired(true);
+          }}
           onOpenRemotePlaylist={setSelectedRemotePlaylist}
           onOpenTrackActions={setActionTrack}
           onShowToast={showToast}
@@ -183,7 +239,10 @@ const AppShell: React.FC = () => {
 
     return (
       <SettingsPage
-        onAuthChanged={() => setAuthRevision((r) => r + 1)}
+        isYoutubeLoggedIn={isYoutubeLoggedIn}
+        youtubeAccountName={youtubeAccountName}
+        isYoutubeCookieExpired={isYoutubeCookieExpired}
+        onAuthChanged={handleAuthChanged}
         onShowToast={showToast}
       />
     );

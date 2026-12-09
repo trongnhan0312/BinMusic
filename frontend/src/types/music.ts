@@ -38,6 +38,15 @@ export interface HomeSection {
 export interface HomeFeedPage {
   sections: HomeSection[];
   continuationToken: string | null;
+  personalized?: boolean;
+  cookieExpired?: boolean;
+}
+
+export interface YouTubeAuthStatus {
+  loggedIn: boolean;
+  accountName?: string | null;
+  expired?: boolean;
+  hasCredentials?: boolean;
 }
 
 export type HomeFeedMode = 'music' | 'video';

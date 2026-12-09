@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   ListFilter,
   ListMusic,
@@ -7,6 +8,7 @@ import {
   MoreHorizontal,
   Play,
   RefreshCw,
+  Sparkles,
   UserPlus,
   WifiOff,
   X,
@@ -15,7 +17,7 @@ import { usePlayer } from '../context/PlayerContext';
 import {
   fetchHomeFeed,
   fetchRemotePlaylistTracks,
-  isYouTubeLoggedIn,
+  getCachedHomeFeed,
   prefetchTrackStreams,
 } from '../services/api';
 import {
@@ -29,6 +31,10 @@ import { getThumbnailFallback } from '../utils/time';
 
 interface HomePageProps {
   authRevision: number;
+  isYoutubeLoggedIn: boolean;
+  youtubeAccountName: string | null;
+  isYoutubeCookieExpired: boolean;
+  onCookieExpired: () => void;
   onOpenRemotePlaylist: (playlist: RemotePlaylist) => void;
   onOpenTrackActions: (track: Track) => void;
   onShowToast: (msg: string) => void;
@@ -36,6 +42,10 @@ interface HomePageProps {
 
 export const HomePage: React.FC<HomePageProps> = ({
   authRevision,
+  isYoutubeLoggedIn,
+  youtubeAccountName,
+  isYoutubeCookieExpired,
+  onCookieExpired,
   onOpenRemotePlaylist,
   onOpenTrackActions,
   onShowToast,
@@ -44,26 +54,32 @@ export const HomePage: React.FC<HomePageProps> = ({
 
   const [feedMode, setFeedMode] = useState<HomeFeedMode>('music');
   const [filterMode, setFilterMode] = useState<HomeFilterMode>('all');
-  const [sections, setSections] = useState<HomeSection[]>([]);
-  const [continuationToken, setContinuationToken] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const [sections, setSections] = useState<HomeSection[]>(
+    () => getCachedHomeFeed('music')?.sections ?? []
+  );
+  const [continuationToken, setContinuationToken] = useState<string | null>(
+    () => getCachedHomeFeed('music')?.continuationToken ?? null
+  );
+  const [isLoading, setIsLoading] = useState(() => !getCachedHomeFeed('music'));
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [quickPlayingId, setQuickPlayingId] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [bannerDismissed, setBannerDismissed] = useState(false);
 
-  const isLoggedIn = isYouTubeLoggedIn();
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
   const loadInitial = useCallback(
-    async (showLoader = true) => {
+    async (showLoader = true, forceRefresh = false) => {
       if (showLoader) setIsLoading(true);
       setErrorMessage(null);
       setContinuationToken(null);
       try {
-        const page = await fetchHomeFeed(feedMode);
+        const page = await fetchHomeFeed(feedMode, null, forceRefresh);
         setSections(page.sections ?? []);
         setContinuationToken(page.continuationToken ?? null);
+        if (page.cookieExpired) {
+          onCookieExpired();
+        }
         const topTrackIDs = (page.sections ?? [])
           .flatMap((s) => s.items)
           .filter((i): i is { kind: 'track'; id: string; track: Track } => i.kind === 'track')
@@ -78,12 +94,19 @@ export const HomePage: React.FC<HomePageProps> = ({
         setIsLoading(false);
       }
     },
-    [feedMode]
+    [feedMode, onCookieExpired]
   );
 
   useEffect(() => {
-    loadInitial(true);
-  }, [loadInitial, authRevision]);
+    const cached = getCachedHomeFeed(feedMode);
+    if (cached) {
+      setSections(cached.sections ?? []);
+      setContinuationToken(cached.continuationToken ?? null);
+      setIsLoading(false);
+      return;
+    }
+    loadInitial(true, false);
+  }, [feedMode, loadInitial, authRevision]);
 
   const loadMore = useCallback(async () => {
     if (isLoading || isLoadingMore || !continuationToken) return;
@@ -184,14 +207,18 @@ export const HomePage: React.FC<HomePageProps> = ({
           <button
             type="button"
             className="icon-hit-btn"
-            onClick={() => loadInitial(true)}
+            onClick={() => loadInitial(true, true)}
             aria-label="Làm mới Trang chủ"
           >
             <RefreshCw size={18} className={isLoading ? 'spin' : ''} />
           </button>
 
-          {isLoggedIn && (
-            <span title="Đã kết nối YouTube" className="accent-text" style={{ display: 'flex' }}>
+          {isYoutubeLoggedIn && (
+            <span
+              title={youtubeAccountName ? `Đề xuất riêng: ${youtubeAccountName}` : 'Đã kết nối YouTube'}
+              className="accent-text"
+              style={{ display: 'flex' }}
+            >
               <CheckCircle2 size={18} />
             </span>
           )}
@@ -215,7 +242,46 @@ export const HomePage: React.FC<HomePageProps> = ({
         </button>
       </div>
 
-      {!isLoggedIn && !bannerDismissed && (
+      {isYoutubeLoggedIn && !isYoutubeCookieExpired && (
+        <div
+          className="guest-banner"
+          style={{
+            borderColor: 'rgba(0, 229, 163, 0.28)',
+            background: 'rgba(0, 229, 163, 0.08)',
+            padding: '8px 12px',
+          }}
+        >
+          <Sparkles size={15} className="accent-text shrink-0" />
+          <span style={{ flex: 1, color: 'rgba(255,255,255,0.9)', fontWeight: 500 }}>
+            Đề xuất cá nhân hóa{youtubeAccountName ? ` • ${youtubeAccountName}` : ''}
+          </span>
+          <button
+            type="button"
+            className="text-btn accent-text"
+            style={{ fontSize: 12, padding: '2px 6px' }}
+            onClick={() => loadInitial(true, true)}
+          >
+            Làm mới
+          </button>
+        </div>
+      )}
+
+      {isYoutubeCookieExpired && (
+        <div
+          className="guest-banner"
+          style={{
+            borderColor: 'rgba(248, 113, 113, 0.38)',
+            background: 'rgba(248, 113, 113, 0.12)',
+          }}
+        >
+          <AlertTriangle size={17} className="danger-text shrink-0" />
+          <span style={{ color: '#fecaca' }}>
+            Cookie YouTube đã hết hạn, vui lòng cập nhật lại trong Cài đặt
+          </span>
+        </div>
+      )}
+
+      {!isYoutubeLoggedIn && !isYoutubeCookieExpired && !bannerDismissed && (
         <div className="guest-banner">
           <UserPlus size={18} className="accent-text shrink-0" />
           <span>Đăng nhập Cookie YouTube trong Cài đặt để xem đề xuất riêng của bạn</span>
@@ -240,7 +306,7 @@ export const HomePage: React.FC<HomePageProps> = ({
           <WifiOff size={36} className="muted-icon" />
           <h3>Không thể tải Trang chủ</h3>
           <p>{errorMessage}</p>
-          <button type="button" className="pill-accent" onClick={() => loadInitial(true)}>
+          <button type="button" className="pill-accent" onClick={() => loadInitial(true, true)}>
             Thử lại
           </button>
         </div>
