@@ -227,7 +227,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
           if ((spike > 0.045 || delta > 0.07) && bassEnergy > 0.34 && now - lastShockwaveAt > 210) {
             lastShockwaveAt = now;
             shockwaves.push({
-              radius: 0.44,
+              radius: 0,
               alpha: Math.min(0.85, 0.42 + targetIntensity * 0.45),
               lineWidth: 2.2 + targetIntensity * 2.4,
             });
@@ -298,26 +298,34 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
           const cy = canvas.height * 0.5;
           const minDim = Math.min(canvas.width, canvas.height);
 
+          // Compute unified radial geometry relative to the actual unscaled artwork width so mobile & desktop match identically
+          const artHalfW =
+            (vinylWrapperRef.current ? vinylWrapperRef.current.offsetWidth * 0.5 : (minDim * 0.31) / dpr) *
+            dpr;
+          const innerR = Math.min(minDim * 0.355, Math.max(minDim * 0.315, artHalfW + 8 * dpr));
+          const maxOuterR = minDim * 0.48;
+          const maxBarLen = Math.max(16 * dpr, Math.min(minDim * 0.145, maxOuterR - innerR));
+          const barWidth = Math.max(2.2, Math.min(3.4, (minDim / dpr) * 0.0088)) * dpr;
+
           // 1. Expanding Bass Shockwave Rings (kept strictly within canvas bounds so never clipped)
           for (let i = shockwaves.length - 1; i >= 0; i--) {
             const sw = shockwaves[i];
-            sw.radius += 0.012;
+            sw.radius += 0.024;
             sw.alpha *= 0.91;
-            if (sw.alpha < 0.02 || sw.radius > 0.92) {
+            if (sw.alpha < 0.02 || sw.radius > 1) {
               shockwaves.splice(i, 1);
               continue;
             }
+            const ringR = innerR * 0.94 + sw.radius * Math.max(14 * dpr, maxOuterR - innerR * 0.94);
             ctx.beginPath();
-            ctx.arc(cx, cy, sw.radius * minDim * 0.48, 0, Math.PI * 2);
+            ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
             ctx.strokeStyle = `rgba(${pr}, ${pg}, ${pb}, ${sw.alpha.toFixed(3)})`;
             ctx.lineWidth = sw.lineWidth * dpr;
             ctx.stroke();
           }
 
-          // 2. Real-time Radial Spectrum Halo (innerR + maxBarLen <= 0.46 * minDim so never clipped on left/right)
+          // 2. Real-time Radial Spectrum Halo (uniform circular ring around Cover + Vinyl on every screen size)
           if (hasLiveAudio) {
-            const innerR = minDim * 0.31;
-            const maxBarLen = minDim * 0.14;
             ctx.lineCap = 'round';
             for (let b = 0; b < BAR_COUNT; b++) {
               const val = smoothBars[b];
@@ -338,7 +346,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               ctx.moveTo(x1, y1);
               ctx.lineTo(x2, y2);
               ctx.strokeStyle = `rgba(${r}, ${g}, ${bl}, ${(0.28 + val * 0.65).toFixed(3)})`;
-              ctx.lineWidth = 3.2 * dpr;
+              ctx.lineWidth = barWidth;
               ctx.stroke();
             }
           }
