@@ -74,6 +74,7 @@ interface PlayerContextValue {
   cancelSleepTimer: () => void;
   showAirPlayPicker: () => Promise<boolean>;
   getAudioElement: () => HTMLAudioElement | null;
+  getAnalyserNode: () => AnalyserNode | null;
   clearError: () => void;
 }
 
@@ -118,13 +119,58 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Persistent single HTMLAudioElement for reliable iOS Safari background playback
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const corsDisabledRef = useRef(false);
+
   if (!audioRef.current && typeof Audio !== 'undefined') {
     const audio = new Audio();
     audio.preload = 'auto';
+    audio.crossOrigin = 'anonymous';
     audio.setAttribute('playsinline', 'true');
     audio.setAttribute('webkit-playsinline', 'true');
     audioRef.current = audio;
   }
+
+  const getAnalyserNode = useCallback((): AnalyserNode | null => {
+    const audio = audioRef.current;
+    if (!audio || corsDisabledRef.current) return null;
+
+    if (analyserRef.current && audioCtxRef.current) {
+      if (audioCtxRef.current.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
+      return analyserRef.current;
+    }
+
+    try {
+      const AudioCtxCtor =
+        window.AudioContext ||
+        (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtxCtor) return null;
+
+      const ctx = new AudioCtxCtor();
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.72;
+
+      const source = ctx.createMediaElementSource(audio);
+      source.connect(analyser);
+      analyser.connect(ctx.destination);
+
+      audioCtxRef.current = ctx;
+      analyserRef.current = analyser;
+      mediaSourceRef.current = source;
+
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      return analyser;
+    } catch {
+      return null;
+    }
+  }, []);
 
   // Mutable refs for event handlers so audio callbacks never read stale closures
   const queueRef = useRef<Track[]>(queue);
@@ -469,10 +515,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           activeBlobUrlRef.current = src;
         }
         pendingSeekRef.current = resumeSeconds > 0 ? resumeSeconds : null;
+        if (!isOfflineLocal && !corsDisabledRef.current) {
+          audio.crossOrigin = 'anonymous';
+        } else {
+          audio.removeAttribute('crossorigin');
+        }
         audio.muted = false;
         audio.volume = 1.0;
         audio.src = src;
         audio.playbackRate = rateRef.current;
+        if (audioCtxRef.current?.state === 'suspended') {
+          audioCtxRef.current.resume().catch(() => {});
+        }
         if (resumeSeconds > 0) {
           try {
             audio.currentTime = resumeSeconds;
@@ -835,6 +889,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return;
     }
 
+    if (audioCtxRef.current?.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+
     audio
       .play()
       .then(() => {
@@ -1048,6 +1106,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const changedEffective = nextEffective !== audioQualityRef.current;
       applyEffectiveQuality(nextEffective);
 
+      if (audioCtxRef.current?.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
       const idx = indexRef.current;
       const list = queueRef.current;
       if (idx !== null && list[idx]) {
@@ -1174,6 +1235,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const scheduleNetworkRetry = () => {
+      if (audioCtxRef.current?.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
       const idx = indexRef.current;
       if (idx === null || !shouldPlayRef.current || activeBlobUrlRef.current) return;
       const track = queueRef.current[idx];
@@ -1208,6 +1272,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       retryTimerRef.current = window.setTimeout(() => {
         retryTimerRef.current = null;
         if (!shouldPlayRef.current || indexRef.current !== idx) return;
+        // If CORS caused a media load error on attempt 1, drop crossOrigin automatically so audio never goes silent
+        if (attempt === 1 && audio.error && audio.crossOrigin === 'anonymous' && !mediaSourceRef.current) {
+          corsDisabledRef.current = true;
+          audio.removeAttribute('crossorigin');
+        }
         playTrackAt(idx, undefined, attempt >= 2, resumeAt, 0);
       }, delayMs);
     };
@@ -1235,7 +1304,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       ) {
         autoDowngradeTimerRef.current = window.setTimeout(() => {
           autoDowngradeTimerRef.current = null;
-          const idx = indexRef.current;
+          if (audioCtxRef.current?.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
+      const idx = indexRef.current;
           if (
             idx !== null &&
             isBufferingRef.current &&
@@ -1296,6 +1368,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const onLoadedMetadata = () => {
+      if (audioCtxRef.current?.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
       const idx = indexRef.current;
       if (idx !== null && queueRef.current[idx]) {
         syncMediaSessionMetadata(queueRef.current[idx]);
@@ -1329,6 +1404,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setIsBuffering(false);
       setIsPlaying(true);
       setIsLoading(false);
+      if (audioCtxRef.current?.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
       const idx = indexRef.current;
       if (idx !== null && queueRef.current[idx]) {
         syncMediaSessionMetadata(queueRef.current[idx]);
@@ -1390,6 +1468,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     // Auto-recover & adapt quality when network changes or 4G/Wi-Fi returns
     const handleNetworkRecovered = () => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (audioCtxRef.current?.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
       const idx = indexRef.current;
 
       // Adaptive quality update on connection change
@@ -1434,6 +1515,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const handlePageWake = () => {
       bindMediaSessionHandlers();
+      if (audioCtxRef.current?.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
       const idx = indexRef.current;
       if (idx !== null && queueRef.current[idx]) {
         syncMediaSessionMetadata(queueRef.current[idx]);
@@ -1560,6 +1644,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         cancelSleepTimer,
         showAirPlayPicker,
         getAudioElement,
+        getAnalyserNode,
         clearError: () => setErrorMessage(null),
       }}
     >

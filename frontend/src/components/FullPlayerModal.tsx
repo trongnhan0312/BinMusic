@@ -73,7 +73,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     setSleepTimerEndOfTrack,
     cancelSleepTimer,
     showAirPlayPicker,
-    getAudioElement,
+    getAnalyserNode,
   } = usePlayer();
 
   const { isDownloaded, isDownloading, downloadTrack, removeDownload } = useOffline();
@@ -133,7 +133,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     }
   }, [isOpen]);
 
-  // Safe beat-reactive pulse for vinyl + thumbnail wrapper AND full-screen Ambient Aura
+  // Dynamic Beat Energy & Transient Flux Detection (real AnalyserNode -> natural multi-phrase fallback)
   useEffect(() => {
     const wrapper = vinylWrapperRef.current;
     const aura = ambientAuraRef.current;
@@ -143,109 +143,106 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
       const [pr, pg, pb] = paletteRef.current.primary;
       if (wrapper) {
         wrapper.style.transform = 'scale(1)';
-        wrapper.style.filter = `drop-shadow(0 16px 26px rgba(${pr}, ${pg}, ${pb}, 0.24))`;
+        wrapper.style.filter = `drop-shadow(0 16px 26px rgba(${pr}, ${pg}, ${pb}, 0.22))`;
       }
       if (aura) {
-        aura.style.opacity = '0.45';
+        aura.style.opacity = '0.42';
         aura.style.transform = 'scale(1)';
       }
       return;
     }
 
     let rafId: number | null = null;
-    let audioCtx: AudioContext | null = null;
-    let analyser: AnalyserNode | null = null;
-    let freqData: Uint8Array | null = null;
-    let capturedStream: MediaStream | null = null;
-    let useLiveAnalyser = false;
+    const analyser = getAnalyserNode();
+    let freqData: Uint8Array<ArrayBuffer> | null = analyser
+      ? new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount))
+      : null;
+
+    let useLiveAnalyser = Boolean(analyser && freqData);
     let silentFrames = 0;
 
-    // Attempt safe non-intrusive captureStream() (NEVER createMediaElementSource on primary <audio>)
-    try {
-      const audio = getAudioElement() as
-        | (HTMLAudioElement & {
-            captureStream?: () => MediaStream;
-            mozCaptureStream?: () => MediaStream;
-          })
-        | null;
-      const AudioCtxCtor =
-        window.AudioContext ||
-        (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    // Bass transient tracking state
+    let avgBass = 0.25;
+    let prevBass = 0;
+    let pulseIntensity = 0;
 
-      if (audio && AudioCtxCtor) {
-        const streamFn = audio.captureStream || audio.mozCaptureStream;
-        if (typeof streamFn === 'function') {
-          const stream = streamFn.call(audio);
-          if (stream && stream.getAudioTracks().length > 0) {
-            capturedStream = stream;
-            audioCtx = new AudioCtxCtor();
-            const source = audioCtx.createMediaStreamSource(stream);
-            analyser = audioCtx.createAnalyser();
-            analyser.fftSize = 128;
-            analyser.smoothingTimeConstant = 0.68;
-            source.connect(analyser);
-            freqData = new Uint8Array(analyser.frequencyBinCount);
-            useLiveAnalyser = true;
-            if (audioCtx.state === 'suspended') {
-              audioCtx.resume().catch(() => {});
-            }
-          }
-        }
-      }
-    } catch {
-      useLiveAnalyser = false;
+    // Determine exact bin range for ~40Hz–160Hz kick & sub-bass band
+    let minBin = 0;
+    let maxBin = 2;
+    if (analyser) {
+      const sampleRate = analyser.context.sampleRate || 44100;
+      const binHz = sampleRate / analyser.fftSize;
+      minBin = Math.max(0, Math.floor(40 / binHz));
+      maxBin = Math.min(analyser.frequencyBinCount - 1, Math.max(minBin + 2, Math.ceil(160 / binHz)));
     }
 
-    let smoothedEnergy = 0;
     const startTs = performance.now();
 
     const tick = (now: number) => {
-      let targetEnergy = 0;
-      let maxScaleDelta = 0.065;
+      let targetIntensity = 0;
 
       if (useLiveAnalyser && analyser && freqData) {
-        analyser.getByteFrequencyData(freqData as Uint8Array<ArrayBuffer>);
-        // Focus on low-end bass bins (20Hz - 150Hz)
-        let bassSum = 0;
-        const binCount = Math.min(5, freqData.length);
-        for (let i = 0; i < binCount; i++) {
-          bassSum += freqData[i];
+        analyser.getByteFrequencyData(freqData);
+        let sum = 0;
+        let count = 0;
+        for (let i = minBin; i <= maxBin; i++) {
+          sum += freqData[i];
+          count += 1;
         }
-        const avgBass = binCount > 0 ? bassSum / (binCount * 255) : 0;
-        if (avgBass < 0.015) {
+        const bassEnergy = count > 0 ? sum / (count * 255) : 0;
+
+        if (bassEnergy <= 0.004) {
           silentFrames += 1;
-          if (silentFrames > 16) {
-            // Cross-origin stream returned zeros -> switch to punchy organic beat oscillator
+          if (silentFrames > 45) {
+            // Stream returned pure zeros (CORS-restricted third-party audio) -> switch to natural fallback
             useLiveAnalyser = false;
           }
+          avgBass = avgBass * 0.96;
+          prevBass = bassEnergy;
+          targetIntensity = 0;
         } else {
           silentFrames = 0;
-          maxScaleDelta = 0.075;
-          targetEnergy = Math.min(1, Math.pow(avgBass, 1.25) * 1.55);
+          // Rolling baseline + transient flux detection (spike above moving average + frame-to-frame attack)
+          const spike = Math.max(0, bassEnergy - avgBass * 1.08);
+          const delta = Math.max(0, bassEnergy - prevBass);
+          avgBass = avgBass * 0.92 + bassEnergy * 0.08;
+          prevBass = bassEnergy;
+
+          // Combine transient punch with subtle deep-bass presence; stays near 0 during quiet vocal breaks
+          const flux = spike * 3.1 + delta * 2.4;
+          const sustained = Math.max(0, bassEnergy - 0.42) * 0.28;
+          targetIntensity = Math.min(1, Math.pow(Math.min(1, flux + sustained), 0.9));
         }
       }
 
       if (!useLiveAnalyser) {
-        // Punchy 128 BPM kick envelope + sub groove so the whole unit visibly pulses on every beat
+        // Natural multi-phrase groove fallback (NOT a uniform sine wave):
+        // combines phrase dynamics (quiet verses / energetic drops) + syncopated kick hits + rests
         const t = (now - startTs) / 1000;
-        const bpm = 128 * Math.max(0.75, Math.min(1.5, playbackRate));
-        const beatPhase = (t * bpm) / 60;
-        const beatFrac = beatPhase - Math.floor(beatPhase);
-        const kick = Math.exp(-beatFrac * 5.2);
-        const barAccent = Math.floor(beatPhase) % 4 === 0 ? 1.0 : 0.84;
-        const subWave = 0.5 + 0.5 * Math.sin(beatPhase * Math.PI * 0.5);
-        targetEnergy = Math.min(1, kick * barAccent * (0.78 + 0.22 * subWave));
-        maxScaleDelta = 0.065;
+        const speed = Math.max(0.75, Math.min(1.5, playbackRate));
+        const phraseWave = 0.5 + 0.5 * Math.sin(t * 0.37 + Math.sin(t * 0.13) * 1.4);
+        const sectionIntensity = phraseWave < 0.24 ? 0.08 : 0.35 + 0.65 * phraseWave;
+
+        const beatPos = t * 2.08 * speed;
+        const step = Math.floor(beatPos * 2) % 8;
+        const frac = (beatPos * 2) % 1;
+        // Accent pattern: strong beat 1, light syncopation on "and" of 2, medium beat 3, rest on quiet steps
+        const stepWeights = [1.0, 0.0, 0.45, 0.72, 0.88, 0.18, 0.55, 0.0];
+        const hitWeight = stepWeights[step] ?? 0;
+        const hitEnvelope = hitWeight > 0 ? Math.exp(-frac * 6.5) * hitWeight : 0;
+
+        targetIntensity = Math.min(1, hitEnvelope * sectionIntensity);
       }
 
-      // Fast punchy attack, smooth musical release
-      const lerp = targetEnergy > smoothedEnergy ? 0.48 : 0.16;
-      smoothedEnergy += (targetEnergy - smoothedEnergy) * lerp;
+      // Fast punchy attack on kick hits, smooth natural decay back to rest
+      const smoothing = targetIntensity > pulseIntensity ? 0.5 : 0.13;
+      pulseIntensity += (targetIntensity - pulseIntensity) * smoothing;
+      if (pulseIntensity < 0.004) pulseIntensity = 0;
 
       const [pr, pg, pb] = paletteRef.current.primary;
-      const scale = 1 + smoothedEnergy * maxScaleDelta;
-      const glowBlur = (20 + smoothedEnergy * 20).toFixed(1);
-      const glowAlpha = (0.24 + smoothedEnergy * 0.34).toFixed(3);
+      const scale = 1 + pulseIntensity * 0.06;
+      const glowBlur = (18 + pulseIntensity * 24).toFixed(1);
+      const glowAlpha = (0.18 + pulseIntensity * 0.38).toFixed(3);
 
       if (vinylWrapperRef.current) {
         vinylWrapperRef.current.style.transform = `scale(${scale.toFixed(4)})`;
@@ -253,8 +250,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
       }
 
       if (ambientAuraRef.current) {
-        const auraOpacity = (0.46 + smoothedEnergy * 0.19).toFixed(3);
-        const auraScale = (1 + smoothedEnergy * 0.07).toFixed(4);
+        const auraOpacity = (0.42 + pulseIntensity * 0.24).toFixed(3);
+        const auraScale = (1 + pulseIntensity * 0.075).toFixed(4);
         ambientAuraRef.current.style.opacity = auraOpacity;
         ambientAuraRef.current.style.transform = `scale(${auraScale})`;
       }
@@ -271,24 +268,14 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
       const [pr, pg, pb] = paletteRef.current.primary;
       if (vinylWrapperRef.current) {
         vinylWrapperRef.current.style.transform = 'scale(1)';
-        vinylWrapperRef.current.style.filter = `drop-shadow(0 16px 26px rgba(${pr}, ${pg}, ${pb}, 0.24))`;
+        vinylWrapperRef.current.style.filter = `drop-shadow(0 16px 26px rgba(${pr}, ${pg}, ${pb}, 0.22))`;
       }
       if (ambientAuraRef.current) {
-        ambientAuraRef.current.style.opacity = '0.45';
+        ambientAuraRef.current.style.opacity = '0.42';
         ambientAuraRef.current.style.transform = 'scale(1)';
       }
-      if (capturedStream) {
-        try {
-          capturedStream.getTracks().forEach((tr) => tr.stop());
-        } catch {
-          // ignore
-        }
-      }
-      if (audioCtx) {
-        audioCtx.close().catch(() => {});
-      }
     };
-  }, [isOpen, isPlaying, isBuffering, playbackRate, getAudioElement]);
+  }, [isOpen, isPlaying, isBuffering, playbackRate, getAnalyserNode]);
 
   if (!isOpen || !currentTrack) return null;
 
