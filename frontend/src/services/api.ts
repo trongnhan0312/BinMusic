@@ -13,9 +13,13 @@ const YOUTUBE_COOKIE_KEY = 'binmusic_youtube_cookie';
 const YOUTUBE_OAUTH_KEY = 'binmusic_youtube_oauth';
 const ACCESS_PASSCODE_KEY = 'binmusic_access_passcode';
 const AUDIO_QUALITY_KEY = 'binmusic_audio_quality';
+const AUDIO_QUALITY_MODE_KEY = 'binmusic_audio_quality_mode';
 
 function readActiveAudioQuality(): AudioQuality {
   try {
+    const mode = localStorage.getItem(AUDIO_QUALITY_MODE_KEY)?.trim().toLowerCase();
+    if (mode === 'high') return 'high';
+    if (mode === 'saver') return 'saver';
     return localStorage.getItem(AUDIO_QUALITY_KEY)?.trim().toLowerCase() === 'saver'
       ? 'saver'
       : 'high';

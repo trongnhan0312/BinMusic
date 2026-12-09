@@ -1,13 +1,67 @@
 import { prefetchTrackStreams } from '../services/api';
-import { AudioQuality, Track } from '../types/music';
+import { AudioQuality, AudioQualityMode, Track } from '../types/music';
 
 export const AUDIO_QUALITY_KEY = 'binmusic_audio_quality';
+export const AUDIO_QUALITY_MODE_KEY = 'binmusic_audio_quality_mode';
 export const PLAYBACK_STATE_KEY = 'binmusic_last_playback_state';
 
 export const SKIP_DEBOUNCE_MS = 350;
+export const AUTO_DOWNGRADE_STALL_MS = 3500;
 export const STALL_RECOVERY_DELAY_MS = 5000;
 export const PERSIST_INTERVAL_MS = 3000;
 export const RETRY_BACKOFF_DELAYS_MS = [1000, 2000, 4000, 8000, 8000] as const;
+
+export interface NetworkConnectionLike {
+  effectiveType?: string;
+  downlink?: number;
+  saveData?: boolean;
+  addEventListener?: EventTarget['addEventListener'];
+  removeEventListener?: EventTarget['removeEventListener'];
+}
+
+export function getNetworkConnection(): NetworkConnectionLike | null {
+  if (typeof navigator === 'undefined') return null;
+  const nav = navigator as Navigator & {
+    connection?: NetworkConnectionLike;
+    mozConnection?: NetworkConnectionLike;
+    webkitConnection?: NetworkConnectionLike;
+  };
+  return nav.connection || nav.mozConnection || nav.webkitConnection || null;
+}
+
+export function detectNetworkQuality(): AudioQuality {
+  const conn = getNetworkConnection();
+  if (!conn) return 'high';
+  if (conn.saveData) return 'saver';
+  const eff = (conn.effectiveType || '').toLowerCase();
+  if (eff === 'slow-2g' || eff === '2g' || eff === '3g') {
+    return 'saver';
+  }
+  if (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.5) {
+    return 'saver';
+  }
+  return 'high';
+}
+
+export function getStoredAudioQualityMode(): AudioQualityMode {
+  try {
+    const saved = localStorage.getItem(AUDIO_QUALITY_MODE_KEY)?.trim().toLowerCase();
+    if (saved === 'high' || saved === 'saver' || saved === 'auto') {
+      return saved;
+    }
+    return 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+export function setStoredAudioQualityMode(mode: AudioQualityMode): void {
+  try {
+    localStorage.setItem(AUDIO_QUALITY_MODE_KEY, mode);
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export interface PersistedPlaybackState {
   lastQueue: Track[];
@@ -18,12 +72,10 @@ export interface PersistedPlaybackState {
 }
 
 export function getStoredAudioQuality(): AudioQuality {
-  try {
-    const saved = localStorage.getItem(AUDIO_QUALITY_KEY)?.trim().toLowerCase();
-    return saved === 'saver' ? 'saver' : 'high';
-  } catch {
-    return 'high';
-  }
+  const mode = getStoredAudioQualityMode();
+  if (mode === 'high') return 'high';
+  if (mode === 'saver') return 'saver';
+  return detectNetworkQuality();
 }
 
 export function setStoredAudioQuality(quality: AudioQuality): void {

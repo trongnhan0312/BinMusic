@@ -52,6 +52,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     isShuffle,
     repeatMode,
     playbackRate,
+    qualityMode,
     audioQuality,
     sleepTimerRemaining,
     stopAfterCurrentTrack,
@@ -62,7 +63,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     toggleShuffle,
     cycleRepeatMode,
     setPlaybackRate,
-    toggleAudioQuality,
+    cycleQualityMode,
     setSleepTimer,
     setSleepTimerEndOfTrack,
     cancelSleepTimer,
@@ -577,18 +578,29 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
             type="button"
             className={`fp-pill-btn ${audioQuality === 'saver' ? 'is-active' : ''}`}
             onClick={() => {
-              const nextQuality = audioQuality === 'high' ? 'saver' : 'high';
-              toggleAudioQuality();
-              onShowToast(
-                nextQuality === 'saver'
-                  ? 'Chế độ 4G (48k) — Tải siêu nhanh'
-                  : 'Chế độ HQ (128k) — Âm thanh chuẩn'
-              );
+              const nextMode =
+                qualityMode === 'auto' ? 'high' : qualityMode === 'high' ? 'saver' : 'auto';
+              cycleQualityMode();
+              if (nextMode === 'auto') {
+                onShowToast('Chất lượng Tự động (Auto) — Tối ưu theo tốc độ mạng');
+              } else if (nextMode === 'high') {
+                onShowToast('Khóa chất lượng HQ (128k)');
+              } else {
+                onShowToast('Khóa chất lượng 4G (48k — Tải siêu nhanh)');
+              }
             }}
-            aria-label="Chuyển chất lượng âm thanh HQ 128k / 4G 48k"
+            aria-label="Chuyển chế độ chất lượng âm thanh Auto / HQ 128k / 4G 48k"
           >
             <Gauge size={14} />
-            <span>{audioQuality === 'high' ? 'HQ 128k' : '4G 48k'}</span>
+            <span>
+              {qualityMode === 'auto'
+                ? audioQuality === 'high'
+                  ? 'Auto · 128k'
+                  : 'Auto · 48k'
+                : qualityMode === 'high'
+                  ? 'HQ 128k'
+                  : '4G 48k'}
+            </span>
           </button>
         </div>
 

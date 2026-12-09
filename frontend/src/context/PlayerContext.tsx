@@ -8,20 +8,25 @@ import {
 import { detachTrack } from '../services/libraryStore';
 import { getOfflineBlobUrl, hasOfflineTrackSync } from '../services/offlineStore';
 import {
+  AUTO_DOWNGRADE_STALL_MS,
   AudioErrorGuard,
   PERSIST_INTERVAL_MS,
   SKIP_DEBOUNCE_MS,
   STALL_RECOVERY_DELAY_MS,
   clearPersistedPlaybackState,
+  detectNetworkQuality,
   formatAudioErrorMessage,
+  getNetworkConnection,
   getStoredAudioQuality,
+  getStoredAudioQualityMode,
   loadPersistedPlaybackState,
   prefetchUpcomingQueueTracks,
   resetAudioElement,
   savePersistedPlaybackState,
   setStoredAudioQuality,
+  setStoredAudioQualityMode,
 } from '../store/playerStore';
-import { AudioQuality, RepeatMode, Track } from '../types/music';
+import { AudioQuality, AudioQualityMode, RepeatMode, Track } from '../types/music';
 import { getThumbnailFallback } from '../utils/time';
 
 const AUTOPLAY_KEY = 'binmusic_autoplay_enabled';
@@ -38,6 +43,7 @@ interface PlayerContextValue {
   isShuffle: boolean;
   repeatMode: RepeatMode;
   playbackRate: number;
+  qualityMode: AudioQualityMode;
   audioQuality: AudioQuality;
   isAutoplayEnabled: boolean;
   isRadioMode: boolean;
@@ -62,6 +68,8 @@ interface PlayerContextValue {
   toggleShuffle: () => void;
   cycleRepeatMode: () => void;
   setPlaybackRate: (rate: number) => void;
+  setQualityMode: (mode: AudioQualityMode) => void;
+  cycleQualityMode: () => void;
   setAudioQuality: (quality: AudioQuality) => void;
   toggleAudioQuality: () => void;
   setAutoplayEnabled: (enabled: boolean) => void;
@@ -108,9 +116,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return saved === null ? true : saved === 'true';
   });
 
-  const [audioQuality, setAudioQualityState] = useState<AudioQuality>(() =>
-    getStoredAudioQuality()
+  const [qualityMode, setQualityModeState] = useState<AudioQualityMode>(() =>
+    getStoredAudioQualityMode()
   );
+  const [audioQuality, setAudioQualityState] = useState<AudioQuality>(() => {
+    const q = getStoredAudioQuality();
+    setStoredAudioQuality(q);
+    return q;
+  });
 
   // Persistent single HTMLAudioElement for reliable iOS Safari background playback
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -128,7 +141,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const shuffleRef = useRef(false);
   const repeatRef = useRef<RepeatMode>('off');
   const rateRef = useRef(1.0);
+  const qualityModeRef = useRef<AudioQualityMode>(qualityMode);
   const audioQualityRef = useRef<AudioQuality>(audioQuality);
+  const autoDowngradedRef = useRef(false);
+  const smoothTracksSinceDowngradeRef = useRef(0);
+  const autoDowngradeTimerRef = useRef<number | null>(null);
   const autoplayRef = useRef(isAutoplayEnabled);
   const stopAfterRef = useRef(false);
   const radioModeRef = useRef(false);
@@ -170,6 +187,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   const clearStallAndRetryTimers = useCallback(() => {
+    if (autoDowngradeTimerRef.current !== null) {
+      window.clearTimeout(autoDowngradeTimerRef.current);
+      autoDowngradeTimerRef.current = null;
+    }
     if (stallTimerRef.current !== null) {
       window.clearTimeout(stallTimerRef.current);
       stallTimerRef.current = null;
@@ -205,8 +226,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   shuffleRef.current = isShuffle;
   repeatRef.current = repeatMode;
   rateRef.current = playbackRate;
+  qualityModeRef.current = qualityMode;
   audioQualityRef.current = audioQuality;
   autoplayRef.current = isAutoplayEnabled;
+
+  const applyEffectiveQuality = useCallback((nextQuality: AudioQuality) => {
+    audioQualityRef.current = nextQuality;
+    setStoredAudioQuality(nextQuality);
+    setAudioQualityState(nextQuality);
+  }, []);
   stopAfterRef.current = stopAfterCurrentTrack;
   radioModeRef.current = isRadioMode;
   fetchingRadioRef.current = isFetchingRadio;
@@ -374,6 +402,22 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setCurrentTime(0);
         setDuration(track.duration > 0 ? track.duration : 0);
         authoritativeDurationRef.current = track.duration > 0 ? track.duration : 0;
+
+        // Auto mode: upgrade back to 128k on next track once network is strong & stable
+        if (qualityModeRef.current === 'auto') {
+          const netRecommended = detectNetworkQuality();
+          if (netRecommended === 'saver' && audioQualityRef.current !== 'saver') {
+            applyEffectiveQuality('saver');
+          } else if (
+            netRecommended === 'high' &&
+            audioQualityRef.current === 'saver' &&
+            (!autoDowngradedRef.current || smoothTracksSinceDowngradeRef.current >= 1)
+          ) {
+            autoDowngradedRef.current = false;
+            smoothTracksSinceDowngradeRef.current = 0;
+            applyEffectiveQuality('high');
+          }
+        }
       } else if (resumeSeconds > 0) {
         savedTimeRef.current = resumeSeconds;
         setCurrentTime(resumeSeconds);
@@ -955,31 +999,47 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setIsAutoplayEnabledState(enabled);
   }, []);
 
-  const setAudioQuality = useCallback(
-    (quality: AudioQuality) => {
-      if (audioQualityRef.current === quality) return;
-      setStoredAudioQuality(quality);
-      audioQualityRef.current = quality;
-      setAudioQualityState(quality);
+  const setQualityMode = useCallback(
+    (mode: AudioQualityMode) => {
+      setStoredAudioQualityMode(mode);
+      qualityModeRef.current = mode;
+      setQualityModeState(mode);
+      autoDowngradedRef.current = false;
+      smoothTracksSinceDowngradeRef.current = 0;
+
+      const nextEffective: AudioQuality = mode === 'auto' ? detectNetworkQuality() : mode;
+      const changedEffective = nextEffective !== audioQualityRef.current;
+      applyEffectiveQuality(nextEffective);
 
       const idx = indexRef.current;
       const list = queueRef.current;
       if (idx !== null && list[idx]) {
-        // Re-prefetch upcoming 2 tracks at the newly selected quality
-        prefetchUpcomingQueueTracks(list, idx, quality);
-        // Reload active online stream at current playback position
-        if (!activeBlobUrlRef.current) {
-          const resumeAt = audioRef.current?.currentTime ?? 0;
-          playTrackAt(idx, list, false, resumeAt);
+        prefetchUpcomingQueueTracks(list, idx, nextEffective);
+        if (changedEffective && !activeBlobUrlRef.current) {
+          const resumeAt = audioRef.current?.currentTime ?? savedTimeRef.current;
+          playTrackAt(idx, list, false, resumeAt, 0);
         }
       }
     },
-    [playTrackAt]
+    [applyEffectiveQuality, playTrackAt]
+  );
+
+  const cycleQualityMode = useCallback(() => {
+    const cur = qualityModeRef.current;
+    const next: AudioQualityMode = cur === 'auto' ? 'high' : cur === 'high' ? 'saver' : 'auto';
+    setQualityMode(next);
+  }, [setQualityMode]);
+
+  const setAudioQuality = useCallback(
+    (quality: AudioQuality) => {
+      setQualityMode(quality);
+    },
+    [setQualityMode]
   );
 
   const toggleAudioQuality = useCallback(() => {
-    setAudioQuality(audioQualityRef.current === 'high' ? 'saver' : 'high');
-  }, [setAudioQuality]);
+    cycleQualityMode();
+  }, [cycleQualityMode]);
 
   // -------------------------------------------------------------------------
   // Sleep Timer
@@ -1063,6 +1123,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const handleTrackFinish = () => {
       if (finishHandledRef.current) return;
       finishHandledRef.current = true;
+      if (qualityModeRef.current === 'auto' && autoDowngradedRef.current) {
+        smoothTracksSinceDowngradeRef.current += 1;
+      }
       if (stopAfterRef.current) {
         stopAfterRef.current = false;
         setStopAfterCurrentTrack(false);
@@ -1124,6 +1187,37 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             ? audio.duration
             : 0;
       syncMediaSessionPosition(savedTimeRef.current, effDur, 0);
+
+      // Auto mode: if stalling > 3.5s on 128k, downgrade to 48k immediately at savedTime
+      if (
+        qualityModeRef.current === 'auto' &&
+        audioQualityRef.current === 'high' &&
+        shouldPlayRef.current &&
+        !activeBlobUrlRef.current &&
+        autoDowngradeTimerRef.current === null
+      ) {
+        autoDowngradeTimerRef.current = window.setTimeout(() => {
+          autoDowngradeTimerRef.current = null;
+          const idx = indexRef.current;
+          if (
+            idx !== null &&
+            isBufferingRef.current &&
+            shouldPlayRef.current &&
+            qualityModeRef.current === 'auto' &&
+            audioQualityRef.current === 'high' &&
+            !activeBlobUrlRef.current
+          ) {
+            clearStallAndRetryTimers();
+            autoDowngradedRef.current = true;
+            smoothTracksSinceDowngradeRef.current = 0;
+            applyEffectiveQuality('saver');
+            const resumeAt =
+              savedTimeRef.current || (Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
+            prefetchUpcomingQueueTracks(queueRef.current, idx, 'saver');
+            playTrackAt(idx, undefined, false, resumeAt, 0);
+          }
+        }, AUTO_DOWNGRADE_STALL_MS);
+      }
 
       if (shouldPlayRef.current && stallTimerRef.current === null && retryTimerRef.current === null) {
         stallTimerRef.current = window.setTimeout(() => {
@@ -1256,10 +1350,36 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       scheduleNetworkRetry();
     };
 
-    // Auto-recover when 4G/Wi-Fi returns after dead zone
+    // Auto-recover & adapt quality when network changes or 4G/Wi-Fi returns
     const handleNetworkRecovered = () => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       const idx = indexRef.current;
+
+      // Adaptive quality update on connection change
+      if (qualityModeRef.current === 'auto') {
+        const recommended = detectNetworkQuality();
+        if (recommended === 'saver' && audioQualityRef.current === 'high') {
+          applyEffectiveQuality('saver');
+          if (idx !== null) {
+            prefetchUpcomingQueueTracks(queueRef.current, idx, 'saver');
+            if (shouldPlayRef.current && isBufferingRef.current && !activeBlobUrlRef.current) {
+              clearStallAndRetryTimers();
+              const resumeAt =
+                savedTimeRef.current || (Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
+              playTrackAt(idx, undefined, false, resumeAt, 0);
+              return;
+            }
+          }
+        } else if (recommended === 'high' && audioQualityRef.current === 'saver') {
+          // Network is strong again: allow next track to smoothly upgrade back to 128k
+          autoDowngradedRef.current = false;
+          smoothTracksSinceDowngradeRef.current = 1;
+          if (idx !== null) {
+            prefetchUpcomingQueueTracks(queueRef.current, idx, 'high');
+          }
+        }
+      }
+
       if (idx === null || !shouldPlayRef.current || activeBlobUrlRef.current) return;
       if (isBufferingRef.current || audio.paused || audio.error || audio.readyState < 3) {
         clearStallAndRetryTimers();
@@ -1312,11 +1432,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     window.addEventListener('pageshow', handlePageWake);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    const netConn = (
-      navigator as Navigator & {
-        connection?: EventTarget & { addEventListener?: EventTarget['addEventListener']; removeEventListener?: EventTarget['removeEventListener'] };
-      }
-    ).connection;
+    const netConn = getNetworkConnection();
     netConn?.addEventListener?.('change', handleNetworkRecovered);
 
     bindMediaSessionHandlers();
@@ -1374,6 +1490,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         isShuffle,
         repeatMode,
         playbackRate,
+        qualityMode,
         audioQuality,
         isAutoplayEnabled,
         isRadioMode,
@@ -1398,6 +1515,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         toggleShuffle,
         cycleRepeatMode,
         setPlaybackRate,
+        setQualityMode,
+        cycleQualityMode,
         setAudioQuality,
         toggleAudioQuality,
         setAutoplayEnabled,
