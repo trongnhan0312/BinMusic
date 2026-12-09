@@ -2043,6 +2043,56 @@ button:disabled {
   gap: 2px;
 }
 
+.queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.queue-drag-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 12px;
+  transition: transform 0.16s ease, background 0.16s ease, opacity 0.16s ease;
+}
+
+.queue-drag-item.is-dragging {
+  opacity: 0.55;
+  transform: scale(1.015);
+  background: rgba(0, 229, 163, 0.12);
+}
+
+.queue-drag-item.is-drop-before {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.queue-drag-item.is-drop-after {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.queue-grip-handle {
+  width: 28px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  cursor: grab;
+  touch-action: none;
+  flex-shrink: 0;
+}
+
+.queue-grip-handle:active {
+  cursor: grabbing;
+  color: var(--accent);
+}
+
+.queue-drag-row-wrap {
+  flex: 1;
+  min-width: 0;
+}
+
 .action-sheet-track {
   display: flex;
   align-items: center;

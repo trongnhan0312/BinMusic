@@ -29,8 +29,6 @@ import {
 import { AudioQuality, AudioQualityMode, RepeatMode, Track } from '../types/music';
 import { getThumbnailFallback } from '../utils/time';
 
-const AUTOPLAY_KEY = 'binmusic_autoplay_enabled';
-
 interface PlayerContextValue {
   queue: Track[];
   currentIndex: number | null;
@@ -45,7 +43,6 @@ interface PlayerContextValue {
   playbackRate: number;
   qualityMode: AudioQualityMode;
   audioQuality: AudioQuality;
-  isAutoplayEnabled: boolean;
   isRadioMode: boolean;
   isFetchingRadio: boolean;
   sleepTimerRemaining: number | null;
@@ -72,7 +69,6 @@ interface PlayerContextValue {
   cycleQualityMode: () => void;
   setAudioQuality: (quality: AudioQuality) => void;
   toggleAudioQuality: () => void;
-  setAutoplayEnabled: (enabled: boolean) => void;
   setSleepTimer: (minutes: number) => void;
   setSleepTimerEndOfTrack: () => void;
   cancelSleepTimer: () => void;
@@ -111,11 +107,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [stopAfterCurrentTrack, setStopAfterCurrentTrack] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const [isAutoplayEnabled, setIsAutoplayEnabledState] = useState<boolean>(() => {
-    const saved = localStorage.getItem(AUTOPLAY_KEY);
-    return saved === null ? true : saved === 'true';
-  });
-
   const [qualityMode, setQualityModeState] = useState<AudioQualityMode>(() =>
     getStoredAudioQualityMode()
   );
@@ -146,7 +137,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const autoDowngradedRef = useRef(false);
   const smoothTracksSinceDowngradeRef = useRef(0);
   const autoDowngradeTimerRef = useRef<number | null>(null);
-  const autoplayRef = useRef(isAutoplayEnabled);
+  const recentPlayedIdsRef = useRef<string[]>([]);
   const stopAfterRef = useRef(false);
   const radioModeRef = useRef(false);
   const fetchingRadioRef = useRef(false);
@@ -228,7 +219,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   rateRef.current = playbackRate;
   qualityModeRef.current = qualityMode;
   audioQualityRef.current = audioQuality;
-  autoplayRef.current = isAutoplayEnabled;
 
   const applyEffectiveQuality = useCallback((nextQuality: AudioQuality) => {
     audioQualityRef.current = nextQuality;
@@ -345,36 +335,49 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Core Playback Engine
   // -------------------------------------------------------------------------
 
-  const extendAutoplayIfNeeded = useCallback((list: Track[], idx: number) => {
-    if (!autoplayRef.current || repeatRef.current !== 'off' || fetchingRadioRef.current) {
-      return;
-    }
-    const remaining = list.length - 1 - idx;
-    if (remaining > 2 || list.length === 0) return;
-    if (list.length === 1 && radioModeRef.current) return;
+  const extendAutoplayIfNeeded = useCallback(
+    (list: Track[], idx: number) => {
+      // Always auto-append similar tracks when <= 2 tracks remain (unless Repeat One/All is active)
+      if (repeatRef.current !== 'off' || fetchingRadioRef.current) {
+        return;
+      }
+      const remaining = list.length - 1 - idx;
+      if (remaining > 2 || list.length === 0) return;
+      if (list.length === 1 && radioModeRef.current) return;
 
-    const seed = list[list.length - 1];
-    fetchingRadioRef.current = true;
-    setIsFetchingRadio(true);
+      const seed = list[list.length - 1];
+      fetchingRadioRef.current = true;
+      setIsFetchingRadio(true);
 
-    fetchRadioTracks(seed, list.map((t) => t.videoID), 15)
-      .then((related) => {
-        if (!related.length) return;
-        setQueue((prev) => {
-          const existing = new Set(prev.map((t) => t.videoID));
-          const fresh = related.filter((t) => !existing.has(t.videoID)).map(detachTrack);
-          if (!fresh.length) return prev;
-          const updated = [...prev, ...fresh];
-          queueRef.current = updated;
-          return updated;
+      const excludeSet = new Set<string>([
+        ...list.map((t) => t.videoID),
+        ...recentPlayedIdsRef.current,
+      ]);
+
+      fetchRadioTracks(seed, Array.from(excludeSet), 15)
+        .then((related) => {
+          if (!related.length) return;
+          setQueue((prev) => {
+            const existing = new Set([
+              ...prev.map((t) => t.videoID),
+              ...recentPlayedIdsRef.current,
+            ]);
+            const fresh = related.filter((t) => !existing.has(t.videoID)).map(detachTrack);
+            if (!fresh.length) return prev;
+            const updated = [...prev, ...fresh];
+            queueRef.current = updated;
+            persistPlaybackSnapshot();
+            return updated;
+          });
+        })
+        .catch(() => {})
+        .finally(() => {
+          fetchingRadioRef.current = false;
+          setIsFetchingRadio(false);
         });
-      })
-      .catch(() => {})
-      .finally(() => {
-        fetchingRadioRef.current = false;
-        setIsFetchingRadio(false);
-      });
-  }, []);
+    },
+    [persistPlaybackSnapshot]
+  );
 
   const playTrackAt = useCallback(
     (
@@ -388,6 +391,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (idx < 0 || idx >= activeQueue.length) return;
 
       const track = activeQueue[idx];
+      if (track?.videoID) {
+        recentPlayedIdsRef.current = [
+          track.videoID,
+          ...recentPlayedIdsRef.current.filter((id) => id !== track.videoID),
+        ].slice(0, 60);
+      }
       const reqId = ++playRequestIdRef.current;
       clearSkipDebounceTimer();
       clearStallAndRetryTimers();
@@ -695,17 +704,42 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       ) {
         return prev;
       }
-      const playingUid = indexRef.current !== null ? prev[indexRef.current]?.uid : undefined;
+      const curIdx = indexRef.current;
+      const playingUid = curIdx !== null ? prev[curIdx]?.uid : undefined;
       const next = [...prev];
       const [moved] = next.splice(fromIndex, 1);
       next.splice(toIndex, 0, moved);
       queueRef.current = next;
+
+      let resolvedIdx = curIdx;
       if (playingUid) {
-        const newIdx = next.findIndex((t) => t.uid === playingUid);
-        if (newIdx !== -1) {
-          indexRef.current = newIdx;
-          setCurrentIndex(newIdx);
+        const found = next.findIndex((t) => t.uid === playingUid);
+        if (found !== -1) resolvedIdx = found;
+      } else if (curIdx !== null) {
+        if (fromIndex === curIdx) {
+          resolvedIdx = toIndex;
+        } else if (fromIndex < curIdx && toIndex >= curIdx) {
+          resolvedIdx = curIdx - 1;
+        } else if (fromIndex > curIdx && toIndex <= curIdx) {
+          resolvedIdx = curIdx + 1;
         }
+      }
+
+      if (resolvedIdx !== null && resolvedIdx !== curIdx) {
+        indexRef.current = resolvedIdx;
+        setCurrentIndex(resolvedIdx);
+      }
+
+      // Persist reordered queue immediately and prefetch updated upcoming tracks
+      if (resolvedIdx !== null) {
+        savePersistedPlaybackState({
+          lastQueue: next,
+          lastIndex: resolvedIdx,
+          lastPosition: audioRef.current?.currentTime ?? savedTimeRef.current,
+          wasPlayingBeforeSuspend: shouldPlayRef.current,
+          updatedAt: Date.now(),
+        });
+        prefetchUpcomingQueueTracks(next, resolvedIdx, audioQualityRef.current);
       }
       return next;
     });
@@ -901,13 +935,21 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         playTrackAt(nextIdx, undefined, false, 0, skipDebounce);
       } else if (repeatRef.current === 'all') {
         playTrackAt(0, undefined, false, 0, skipDebounce);
-      } else if (autoplayRef.current) {
+      } else {
+        // Always auto-append similar tracks when reaching end of queue
         const seed = list[list.length - 1];
         setIsLoading(true);
         setIsFetchingRadio(true);
-        fetchRadioTracks(seed, list.map((t) => t.videoID), 15)
+        const excludeSet = new Set<string>([
+          ...list.map((t) => t.videoID),
+          ...recentPlayedIdsRef.current,
+        ]);
+        fetchRadioTracks(seed, Array.from(excludeSet), 15)
           .then((related) => {
-            const existing = new Set(queueRef.current.map((t) => t.videoID));
+            const existing = new Set([
+              ...queueRef.current.map((t) => t.videoID),
+              ...recentPlayedIdsRef.current,
+            ]);
             const fresh = related.filter((t) => !existing.has(t.videoID)).map(detachTrack);
             if (fresh.length) {
               const startAt = queueRef.current.length;
@@ -915,6 +957,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               queueRef.current = updated;
               setQueue(updated);
               playTrackAt(startAt, updated);
+            } else if (userInitiated) {
+              playTrackAt(0, undefined, false, 0, skipDebounce);
             } else {
               setIsLoading(false);
               pause();
@@ -922,18 +966,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             }
           })
           .catch(() => {
-            setIsLoading(false);
-            pause();
-            seek(0);
+            if (userInitiated) {
+              playTrackAt(0, undefined, false, 0, skipDebounce);
+            } else {
+              setIsLoading(false);
+              pause();
+              seek(0);
+            }
           })
           .finally(() => {
             setIsFetchingRadio(false);
           });
-      } else if (userInitiated) {
-        playTrackAt(0, undefined, false, 0, skipDebounce);
-      } else {
-        pause();
-        seek(0);
       }
     },
     [pause, playTrackAt, resume, seek]
@@ -992,12 +1035,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     },
     [syncMediaSessionPosition]
   );
-
-  const setAutoplayEnabled = useCallback((enabled: boolean) => {
-    localStorage.setItem(AUTOPLAY_KEY, String(enabled));
-    autoplayRef.current = enabled;
-    setIsAutoplayEnabledState(enabled);
-  }, []);
 
   const setQualityMode = useCallback(
     (mode: AudioQualityMode) => {
@@ -1492,7 +1529,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         playbackRate,
         qualityMode,
         audioQuality,
-        isAutoplayEnabled,
         isRadioMode,
         isFetchingRadio,
         sleepTimerRemaining,
@@ -1519,7 +1555,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         cycleQualityMode,
         setAudioQuality,
         toggleAudioQuality,
-        setAutoplayEnabled,
         setSleepTimer,
         setSleepTimerEndOfTrack,
         cancelSleepTimer,

@@ -4,7 +4,6 @@ import {
   ChevronRight,
   Copy,
   ExternalLink,
-  Infinity as InfinityIcon,
   Loader2,
   LogOut,
   RefreshCw,
@@ -14,7 +13,6 @@ import {
   Youtube,
 } from 'lucide-react';
 import { useOffline } from '../context/OfflineContext';
-import { usePlayer } from '../context/PlayerContext';
 import {
   clearBackendCache,
   getApiBaseUrl,
@@ -43,7 +41,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onAuthChanged,
   onShowToast,
 }) => {
-  const { isAutoplayEnabled, setAutoplayEnabled } = usePlayer();
   const { records, totalStorageFormatted, removeAllDownloads } = useOffline();
 
   const [showLoginModal, setShowLoginModal] = useState(false);
@@ -289,27 +286,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           <div>
             <div className="row-main-text">BinMusic</div>
             <div className="row-sub-text">Phiên bản 2.2 • Cảm hứng từ ytm-rs</div>
-          </div>
-        </div>
-
-        {/* Smart Playback */}
-        <div className="settings-group">
-          <div className="settings-group-title">PHÁT NHẠC THÔNG MINH</div>
-          <div className="card-block settings-card">
-            <div className="settings-toggle-row">
-              <div className="settings-toggle-left">
-                <InfinityIcon size={18} className="accent-text" />
-                <span>Tự động phát tiếp (Autoplay)</span>
-              </div>
-              <label className="switch">
-                <input
-                  type="checkbox"
-                  checked={isAutoplayEnabled}
-                  onChange={(e) => setAutoplayEnabled(e.target.checked)}
-                />
-                <span className="switch-slider" />
-              </label>
-            </div>
           </div>
         </div>
 
