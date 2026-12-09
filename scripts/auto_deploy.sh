@@ -8,7 +8,7 @@ export npm_config_update_notifier=false
 export npm_config_audit=false
 export npm_config_fund=false
 
-REPO_DIR="/Users/trongnhan/Downloads/BinMusic"
+REPO_DIR="/Users/trongnhan/BinMusic"
 LOCKFILE="/tmp/binmusic_deploy.lock"
 BUILD_STAGE="/tmp/binmusic_fe_build"
 PYTHON_BIN="${REPO_DIR}/backend/.venv/bin/python"
