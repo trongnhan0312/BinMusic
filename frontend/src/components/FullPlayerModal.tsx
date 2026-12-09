@@ -111,8 +111,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 
     if (!activePlayback) {
       if (wrapper) {
-        wrapper.style.setProperty('--beat-scale', '1');
-        wrapper.style.setProperty('--beat-glow', '0');
+        wrapper.style.transform = 'scale(1)';
+        wrapper.style.filter = 'drop-shadow(0 16px 24px rgba(0, 0, 0, 0.45))';
       }
       return;
     }
@@ -147,7 +147,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
             const source = audioCtx.createMediaStreamSource(stream);
             analyser = audioCtx.createAnalyser();
             analyser.fftSize = 128;
-            analyser.smoothingTimeConstant = 0.72;
+            analyser.smoothingTimeConstant = 0.68;
             source.connect(analyser);
             freqData = new Uint8Array(analyser.frequencyBinCount);
             useLiveAnalyser = true;
@@ -166,6 +166,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 
     const tick = (now: number) => {
       let targetEnergy = 0;
+      let maxScaleDelta = 0.065;
 
       if (useLiveAnalyser && analyser && freqData) {
         analyser.getByteFrequencyData(freqData as Uint8Array<ArrayBuffer>);
@@ -178,36 +179,41 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
         const avgBass = binCount > 0 ? bassSum / (binCount * 255) : 0;
         if (avgBass < 0.015) {
           silentFrames += 1;
-          if (silentFrames > 28) {
-            // Cross-origin stream returned zeros -> switch to organic multi-layer beat oscillator
+          if (silentFrames > 16) {
+            // Cross-origin stream returned zeros -> switch to punchy organic beat oscillator
             useLiveAnalyser = false;
           }
         } else {
           silentFrames = 0;
-          targetEnergy = Math.min(1, Math.pow(avgBass, 1.35) * 1.45);
+          maxScaleDelta = 0.075;
+          targetEnergy = Math.min(1, Math.pow(avgBass, 1.25) * 1.55);
         }
       }
 
       if (!useLiveAnalyser) {
-        // Multi-layer organic beat oscillator (~126 BPM kick + sub groove + subtle drift)
+        // Punchy 128 BPM kick envelope + sub groove so the whole unit visibly pulses on every beat
         const t = (now - startTs) / 1000;
-        const bpm = 126 * Math.max(0.75, Math.min(1.5, playbackRate));
+        const bpm = 128 * Math.max(0.75, Math.min(1.5, playbackRate));
         const beatPhase = (t * bpm) / 60;
         const beatFrac = beatPhase - Math.floor(beatPhase);
-        const kick = Math.exp(-beatFrac * 7.2);
-        const halfBar = 0.5 + 0.5 * Math.sin(beatPhase * Math.PI * 0.5);
-        const microGroove = 0.5 + 0.5 * Math.sin(t * 5.7 + Math.cos(t * 2.3));
-        targetEnergy = Math.min(1, kick * (0.62 + 0.28 * halfBar) + microGroove * 0.12);
+        const kick = Math.exp(-beatFrac * 5.2);
+        const barAccent = Math.floor(beatPhase) % 4 === 0 ? 1.0 : 0.84;
+        const subWave = 0.5 + 0.5 * Math.sin(beatPhase * Math.PI * 0.5);
+        targetEnergy = Math.min(1, kick * barAccent * (0.78 + 0.22 * subWave));
+        maxScaleDelta = 0.065;
       }
 
-      // Fast attack, smooth decay
-      const lerp = targetEnergy > smoothedEnergy ? 0.36 : 0.14;
+      // Fast punchy attack, smooth musical release
+      const lerp = targetEnergy > smoothedEnergy ? 0.48 : 0.16;
       smoothedEnergy += (targetEnergy - smoothedEnergy) * lerp;
 
-      const scale = 1 + smoothedEnergy * 0.045;
+      const scale = 1 + smoothedEnergy * maxScaleDelta;
+      const glowBlur = (22 + smoothedEnergy * 24).toFixed(1);
+      const glowAlpha = (0.14 + smoothedEnergy * 0.36).toFixed(3);
+
       if (vinylWrapperRef.current) {
-        vinylWrapperRef.current.style.setProperty('--beat-scale', scale.toFixed(4));
-        vinylWrapperRef.current.style.setProperty('--beat-glow', smoothedEnergy.toFixed(3));
+        vinylWrapperRef.current.style.transform = `scale(${scale.toFixed(4)})`;
+        vinylWrapperRef.current.style.filter = `drop-shadow(0 16px ${glowBlur}px rgba(0, 229, 163, ${glowAlpha}))`;
       }
 
       rafId = window.requestAnimationFrame(tick);
@@ -220,8 +226,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
         window.cancelAnimationFrame(rafId);
       }
       if (vinylWrapperRef.current) {
-        vinylWrapperRef.current.style.setProperty('--beat-scale', '1');
-        vinylWrapperRef.current.style.setProperty('--beat-glow', '0');
+        vinylWrapperRef.current.style.transform = 'scale(1)';
+        vinylWrapperRef.current.style.filter = 'drop-shadow(0 16px 24px rgba(0, 0, 0, 0.45))';
       }
       if (capturedStream) {
         try {
@@ -418,21 +424,23 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
                 ref={vinylWrapperRef}
                 className={`vinyl-artwork-wrapper ${isPlaying && !isBuffering ? 'is-playing' : ''}`}
               >
-                <div className="vinyl-disc-slot" aria-hidden="true">
-                  <div
-                    className="vinyl-disc"
-                    style={{
-                      animationPlayState: isPlaying && !isBuffering ? 'running' : 'paused',
-                    }}
-                  >
-                    <div className="vinyl-sheen" />
-                    <div className="vinyl-label">
-                      <img src={thumbUrl} alt="" className="vinyl-label-img" />
-                      <div className="vinyl-spindle" />
+                <div className="vinyl-cover-box">
+                  <div className="vinyl-disc-slot" aria-hidden="true">
+                    <div
+                      className="vinyl-disc"
+                      style={{
+                        animationPlayState: isPlaying && !isBuffering ? 'running' : 'paused',
+                      }}
+                    >
+                      <div className="vinyl-sheen" />
+                      <div className="vinyl-label">
+                        <img src={thumbUrl} alt="" className="vinyl-label-img" />
+                        <div className="vinyl-spindle" />
+                      </div>
                     </div>
                   </div>
+                  <img src={thumbUrl} alt={currentTrack.title} className="fp-artwork" />
                 </div>
-                <img src={thumbUrl} alt={currentTrack.title} className="fp-artwork" />
               </div>
             </div>
 

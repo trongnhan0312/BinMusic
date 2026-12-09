@@ -1453,39 +1453,40 @@ button:disabled {
 }
 
 .vinyl-artwork-wrapper {
-  position: relative;
-  width: min(64vw, 248px);
-  height: min(64vw, 248px);
-  max-width: 100%;
-  aspect-ratio: 1;
-  margin-bottom: calc(min(64vw, 248px) * 0.28);
-  transform: scale(var(--beat-scale, 1));
-  filter: drop-shadow(
-    0 16px calc(22px + var(--beat-glow, 0) * 18px)
-      rgba(0, 229, 163, calc(0.1 + var(--beat-glow, 0) * 0.28))
-  );
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding-right: calc(min(58vw, 232px) * 0.34);
+  transform-origin: center center;
   transition: transform 0.25s ease-out, filter 0.25s ease-out;
   will-change: transform;
 }
 
 .vinyl-artwork-wrapper.is-playing {
-  transition: transform 0.06s linear;
+  transition: transform 0.04s linear;
+}
+
+.vinyl-cover-box {
+  position: relative;
+  width: min(58vw, 232px);
+  height: min(58vw, 232px);
+  aspect-ratio: 1;
 }
 
 .vinyl-disc-slot {
   position: absolute;
-  left: 50%;
-  bottom: 0;
-  width: 84%;
-  aspect-ratio: 1;
+  top: 5%;
+  right: 0;
+  width: 90%;
+  height: 90%;
   z-index: 1;
-  transform: translateX(-50%) translateY(24%);
+  transform: translateX(6%);
   transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1);
   pointer-events: none;
 }
 
 .vinyl-artwork-wrapper.is-playing .vinyl-disc-slot {
-  transform: translateX(-50%) translateY(38%);
+  transform: translateX(38%);
 }
 
 .vinyl-disc {
@@ -1496,13 +1497,13 @@ button:disabled {
   background:
     repeating-radial-gradient(
       circle at center,
-      rgba(255, 255, 255, 0.045) 0px,
-      rgba(255, 255, 255, 0.045) 1px,
+      rgba(255, 255, 255, 0.06) 0px,
+      rgba(255, 255, 255, 0.06) 1px,
       rgba(10, 11, 14, 0.96) 2px,
-      rgba(18, 20, 25, 0.98) 4px
+      rgba(18, 20, 26, 0.98) 4px
     ),
-    radial-gradient(circle at center, #1b1d24 0%, #090a0d 62%, #171920 100%);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+    radial-gradient(circle at center, #1c1f27 0%, #090a0d 62%, #181b22 100%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   box-shadow:
     0 16px 34px rgba(0, 0, 0, 0.72),
     inset 0 0 18px rgba(0, 0, 0, 0.85);
@@ -1510,7 +1511,7 @@ button:disabled {
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  animation: vinylSpin 9s linear infinite;
+  animation: vinylSpin 8s linear infinite;
   will-change: transform;
 }
 
