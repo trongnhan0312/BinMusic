@@ -4,6 +4,7 @@ import {
   ArrowDownCircle,
   CheckCircle2,
   ChevronDown,
+  Gauge,
   ListMusic,
   Loader2,
   Moon,
@@ -50,6 +51,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     isShuffle,
     repeatMode,
     playbackRate,
+    audioQuality,
     sleepTimerRemaining,
     stopAfterCurrentTrack,
     sponsorBlockNotice,
@@ -60,6 +62,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     toggleShuffle,
     cycleRepeatMode,
     setPlaybackRate,
+    toggleAudioQuality,
     setSleepTimer,
     setSleepTimerEndOfTrack,
     cancelSleepTimer,
@@ -401,7 +404,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
           </button>
         </div>
 
-        {/* Secondary Single-Line Pills: Shuffle & Repeat */}
+        {/* Secondary Single-Line Pills: Shuffle, Repeat & Quality */}
         <div className="fp-secondary-row">
           <button
             type="button"
@@ -419,6 +422,24 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
           >
             {repeatMode === 'one' ? <Repeat1 size={14} /> : <Repeat size={14} />}
             <span>{repeatLabel}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`fp-pill-btn ${audioQuality === 'saver' ? 'is-active' : ''}`}
+            onClick={() => {
+              const nextQuality = audioQuality === 'high' ? 'saver' : 'high';
+              toggleAudioQuality();
+              onShowToast(
+                nextQuality === 'saver'
+                  ? 'Chế độ 4G (48k) — Tải siêu nhanh'
+                  : 'Chế độ HQ (128k) — Âm thanh chuẩn'
+              );
+            }}
+            aria-label="Chuyển chất lượng âm thanh HQ 128k / 4G 48k"
+          >
+            <Gauge size={14} />
+            <span>{audioQuality === 'high' ? 'HQ 128k' : '4G 48k'}</span>
           </button>
         </div>
 

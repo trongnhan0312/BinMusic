@@ -1,5 +1,24 @@
 import { prefetchTrackStreams } from '../services/api';
-import { Track } from '../types/music';
+import { AudioQuality, Track } from '../types/music';
+
+export const AUDIO_QUALITY_KEY = 'binmusic_audio_quality';
+
+export function getStoredAudioQuality(): AudioQuality {
+  try {
+    const saved = localStorage.getItem(AUDIO_QUALITY_KEY)?.trim().toLowerCase();
+    return saved === 'saver' ? 'saver' : 'high';
+  } catch {
+    return 'high';
+  }
+}
+
+export function setStoredAudioQuality(quality: AudioQuality): void {
+  try {
+    localStorage.setItem(AUDIO_QUALITY_KEY, quality);
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export interface PlaybackErrorState {
   consecutiveErrors: number;
@@ -45,7 +64,11 @@ export class AudioErrorGuard {
   }
 }
 
-export function prefetchUpcomingQueueTracks(queue: Track[], activeIndex: number): void {
+export function prefetchUpcomingQueueTracks(
+  queue: Track[],
+  activeIndex: number,
+  quality: AudioQuality = getStoredAudioQuality()
+): void {
   const upcomingIds: string[] = [];
   for (let offset = 1; offset <= 2; offset++) {
     const idx = activeIndex + offset;
@@ -54,6 +77,6 @@ export function prefetchUpcomingQueueTracks(queue: Track[], activeIndex: number)
     }
   }
   if (upcomingIds.length > 0) {
-    prefetchTrackStreams(upcomingIds, true).catch(() => {});
+    prefetchTrackStreams(upcomingIds, true, quality).catch(() => {});
   }
 }

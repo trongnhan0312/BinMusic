@@ -23,17 +23,19 @@ load_dotenv(_ROOT_DIR / ".env")
 try:
     from backend.services.streamer import (
         HEAD_CACHE_BYTES,
+        LONG_STREAM_CHUNK_BYTES,
         MAX_CONCURRENT_STREAMS,
-        REMUX_WAIT_MAX_BYTES,
         acquire_stream_slot,
         clear_all_caches,
-        ensure_disk_cached_audio,
         get_active_stream_count,
         get_cached_audio_path,
         get_cached_stream_count,
         get_head_cache,
         get_yt_dlp_version,
         invalidate_audio_cache,
+        is_long_track,
+        make_cache_key,
+        normalize_quality,
         resolve_audio_info_async,
         schedule_disk_cache_download,
         set_shared_http_client,
@@ -57,17 +59,19 @@ try:
 except ImportError:
     from services.streamer import (
         HEAD_CACHE_BYTES,
+        LONG_STREAM_CHUNK_BYTES,
         MAX_CONCURRENT_STREAMS,
-        REMUX_WAIT_MAX_BYTES,
         acquire_stream_slot,
         clear_all_caches,
-        ensure_disk_cached_audio,
         get_active_stream_count,
         get_cached_audio_path,
         get_cached_stream_count,
         get_head_cache,
         get_yt_dlp_version,
         invalidate_audio_cache,
+        is_long_track,
+        make_cache_key,
+        normalize_quality,
         resolve_audio_info_async,
         schedule_disk_cache_download,
         set_shared_http_client,
@@ -132,6 +136,7 @@ class PasscodePayload(BaseModel):
 
 class PrefetchPayload(BaseModel):
     videoIDs: List[str]
+    quality: str = "high"
 
 
 class DevicePollPayload(BaseModel):
@@ -290,15 +295,18 @@ async def get_audio_stream(
     request: Request,
     v: str = Query(..., description="11-character YouTube video ID"),
     refresh: bool = Query(False),
+    quality: str = Query("high"),
 ) -> dict:
     video_id = validate_video_id(v)
     if not video_id:
         raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    q = normalize_quality(quality)
     try:
         return await resolve_audio_info_async(
             video_id,
             force_refresh=refresh,
             http_client=request.app.state.http_client,
+            quality=q,
         )
     except ValueError as exc:
         logger.error("Audio resolve 404 for video_id=%s: %s", video_id, exc)
@@ -310,146 +318,110 @@ async def get_audio_stream(
 
 @protected_router.post("/prefetch")
 async def prefetch_streams(request: Request, payload: PrefetchPayload) -> dict:
-    """Warms stream URL, 512KB head RAM cache, and full M4A disk cache in background."""
+    """Warms stream URL, 512KB head RAM cache (and full M4A disk cache for short tracks <=15MB) in background."""
     valid_ids = []
     for raw in payload.videoIDs[:3]:
         vid = validate_video_id(raw)
         if vid and vid not in valid_ids:
             valid_ids.append(vid)
 
+    q = normalize_quality(payload.quality)
     http_client: httpx.AsyncClient = request.app.state.http_client
     for vid in valid_ids:
-        schedule_disk_cache_download(vid, http_client=http_client)
-    return {"queued": valid_ids}
+        schedule_disk_cache_download(vid, http_client=http_client, quality=q)
+    return {"queued": valid_ids, "quality": q}
+
+
+def _compute_resolved_end(
+    start: int,
+    req_end: Optional[int],
+    total: Optional[int],
+    long_track: bool,
+) -> Optional[int]:
+    if req_end is not None:
+        return min(req_end, total - 1) if total is not None else req_end
+    if long_track:
+        chunk_end = start + LONG_STREAM_CHUNK_BYTES - 1
+        return min(total - 1, chunk_end) if total is not None else chunk_end
+    return (total - 1) if total is not None else None
 
 
 def _serve_disk_cache_response(
     request: Request,
     video_id: str,
+    quality: str,
     disk_path: Path,
     raw_range: Optional[str],
     duration: float = 0.0,
 ):
+    cache_key = make_cache_key(video_id, quality)
     total = disk_path.stat().st_size
-    update_cached_filesize(video_id, total)
-    has_range, start, req_end = _parse_range_header(raw_range)
-
-    if has_range:
-        if start >= total:
-            return Response(
-                status_code=416,
-                headers={
-                    "Content-Range": f"bytes */{total}",
-                    "Accept-Ranges": "bytes",
-                    "ETag": f'"{video_id}"',
-                },
-            )
-        end = min(req_end, total - 1) if req_end is not None else total - 1
-        if end < start:
-            return Response(
-                status_code=416,
-                headers={
-                    "Content-Range": f"bytes */{total}",
-                    "Accept-Ranges": "bytes",
-                    "ETag": f'"{video_id}"',
-                },
-            )
-        status_code = 206
-        content_range = f"bytes {start}-{end}/{total}"
-    else:
-        start = 0
-        end = total - 1
-        status_code = 200
-        content_range = None
-
-    length = end - start + 1
-    headers = _build_stream_headers(
-        video_id,
-        "audio/mp4",
-        length,
-        content_range,
-        duration=duration,
-    )
+    update_cached_filesize(video_id, total, quality=quality)
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=3600",
+        "ETag": f'"{cache_key}"',
+    }
+    if duration:
+        headers["X-Audio-Duration"] = str(duration)
     _log_stream(
         request.method,
-        video_id,
+        cache_key,
         raw_range,
-        content_range or f"bytes 0-{total - 1}/{total}",
+        f"file:{total}",
         "disk",
     )
-
-    if request.method == "HEAD":
-        return Response(status_code=status_code, headers=headers, media_type="audio/mp4")
-
-    async def disk_iterator():
-        fp = await asyncio.to_thread(open, disk_path, "rb")
-        try:
-            await asyncio.to_thread(fp.seek, start)
-            remaining = length
-            while remaining > 0:
-                chunk_len = min(65536, remaining)
-                chunk = await asyncio.to_thread(fp.read, chunk_len)
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                yield chunk
-        finally:
-            await asyncio.to_thread(fp.close)
-
-    return StreamingResponse(
-        disk_iterator(),
-        status_code=status_code,
-        headers=headers,
+    return FileResponse(
+        path=disk_path,
         media_type="audio/mp4",
+        headers=headers,
     )
 
 
-async def _proxy_stream_response(request: Request, raw_video_id: str, force_retry: bool):
-    """Proxies YouTube MP4/M4A audio cleanly as 1 continuous Range stream for Safari CoreMedia."""
+async def _proxy_stream_response(
+    request: Request,
+    raw_video_id: str,
+    force_retry: bool,
+    quality: str = "high",
+):
+    """Proxies YouTube MP4/M4A audio immediately with RAM HEAD_CACHE stitching and 2MB chunked Range for long videos."""
     video_id = validate_video_id(raw_video_id)
     if not video_id:
         raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
 
+    q = normalize_quality(quality)
+    cache_key = make_cache_key(video_id, q)
     raw_range = request.headers.get("range")
     http_client: httpx.AsyncClient = request.app.state.http_client
 
     if force_retry:
-        invalidate_audio_cache(video_id)
+        invalidate_audio_cache(video_id, quality=q)
     else:
-        cached_disk_path = get_cached_audio_path(video_id)
+        cached_disk_path = get_cached_audio_path(video_id, quality=q)
         if cached_disk_path is not None:
-            return _serve_disk_cache_response(request, video_id, cached_disk_path, raw_range)
+            return _serve_disk_cache_response(request, video_id, q, cached_disk_path, raw_range)
 
     try:
         info = await resolve_audio_info_async(
             video_id,
             force_refresh=force_retry,
             http_client=http_client,
+            quality=q,
         )
     except Exception as exc:
-        logger.error("Stream extract failed for video_id=%s: %s", video_id, exc)
+        logger.error("Stream extract failed for video_id=%s (%s): %s", video_id, q, exc)
         raise HTTPException(status_code=502, detail=f"Cannot resolve stream: {exc}") from exc
-
-    # Ensure standard tracks <= 25MB are remuxed to progressive +faststart M4A for Safari CoreMedia
-    filesize = info.get("filesize")
-    if not force_retry and (filesize is None or int(filesize) <= REMUX_WAIT_MAX_BYTES):
-        disk_path = await ensure_disk_cached_audio(video_id, http_client=http_client)
-        if disk_path is not None:
-            return _serve_disk_cache_response(
-                request,
-                video_id,
-                disk_path,
-                raw_range,
-                duration=float(info.get("duration") or 0),
-            )
-    elif not force_retry:
-        schedule_disk_cache_download(video_id, http_client=http_client)
 
     has_range, start, req_end = _parse_range_header(raw_range)
     total: Optional[int] = info.get("filesize")
     duration = float(info.get("duration") or 0)
+    long_track = is_long_track(total, duration)
     cached_ct = info.get("content_type") or "audio/mp4"
     final_ct = cached_ct if cached_ct in ("audio/mp4", "video/mp4") else "audio/mp4"
+
+    # Never block playback waiting for full file download; only warm disk cache in background for short tracks (<=15MB & <=15min)
+    if not force_retry and not long_track:
+        schedule_disk_cache_download(video_id, http_client=http_client, quality=q)
 
     if has_range and total is not None and start >= total:
         return Response(
@@ -457,38 +429,45 @@ async def _proxy_stream_response(request: Request, raw_video_id: str, force_retr
             headers={
                 "Content-Range": f"bytes */{total}",
                 "Accept-Ranges": "bytes",
-                "ETag": f'"{video_id}"',
+                "ETag": f'"{cache_key}"',
             },
         )
 
     # Check if 512KB RAM HEAD_CACHE can satisfy the probe/head completely or stitch with 1 upstream tail
-    head_bytes = None if force_retry else get_head_cache(video_id)
+    head_bytes = None if force_retry else get_head_cache(video_id, quality=q)
     if head_bytes and total is not None and total > 0:
-        resolved_end = min(req_end, total - 1) if (has_range and req_end is not None) else total - 1
         req_start = start if has_range else 0
-        if req_start < len(head_bytes) and resolved_end >= req_start:
-            # Case A: Entire requested range fits inside RAM HEAD_CACHE (e.g. bytes=0-1 probe or small track)
-            if resolved_end < len(head_bytes):
-                ram_slice = head_bytes[req_start : resolved_end + 1]
-                content_range = f"bytes {req_start}-{resolved_end}/{total}" if has_range else None
-                headers = _build_stream_headers(
-                    video_id,
-                    final_ct,
-                    len(ram_slice),
-                    content_range,
-                    duration=duration,
-                )
-                status_code = 206 if has_range else 200
-                _log_stream(
-                    request.method,
-                    video_id,
-                    raw_range,
-                    content_range or f"bytes 0-{total - 1}/{total}",
-                    "head",
-                )
-                if request.method == "HEAD":
-                    return Response(status_code=status_code, headers=headers, media_type=final_ct)
-                return Response(content=ram_slice, status_code=status_code, headers=headers, media_type=final_ct)
+        resolved_end_check = (
+            _compute_resolved_end(req_start, req_end, total, long_track)
+            if has_range
+            else total - 1
+        )
+        if (
+            resolved_end_check is not None
+            and req_start < len(head_bytes)
+            and resolved_end_check >= req_start
+            and resolved_end_check < len(head_bytes)
+        ):
+            ram_slice = head_bytes[req_start : resolved_end_check + 1]
+            content_range = f"bytes {req_start}-{resolved_end_check}/{total}" if has_range else None
+            headers = _build_stream_headers(
+                cache_key,
+                final_ct,
+                len(ram_slice),
+                content_range,
+                duration=duration,
+            )
+            status_code = 206 if has_range else 200
+            _log_stream(
+                request.method,
+                cache_key,
+                raw_range,
+                content_range or f"bytes 0-{total - 1}/{total}",
+                "head",
+            )
+            if request.method == "HEAD":
+                return Response(status_code=status_code, headers=headers, media_type=final_ct)
+            return Response(content=ram_slice, status_code=status_code, headers=headers, media_type=final_ct)
 
     # Decide whether we stitch head_bytes + single upstream tail request, or stream pure upstream
     ram_prefix = b""
@@ -498,11 +477,7 @@ async def _proxy_stream_response(request: Request, raw_video_id: str, force_retr
     source_label = "upstream"
 
     if has_range:
-        resolved_end = (
-            min(req_end, total - 1)
-            if (req_end is not None and total is not None)
-            else (total - 1 if (req_end is None and total is not None) else req_end)
-        )
+        resolved_end = _compute_resolved_end(start, req_end, total, long_track)
         if (
             head_bytes
             and total is not None
@@ -538,6 +513,70 @@ async def _proxy_stream_response(request: Request, raw_video_id: str, force_retr
     if upstream_range_hdr:
         req_headers["Range"] = upstream_range_hdr
 
+    # Fast-path for head+upstream: flush 512KB RAM immediately (~2ms TTFB) before opening upstream tail
+    if source_label == "head+upstream" and ram_prefix:
+        final_status = 206 if has_range else 200
+        response_headers = _build_stream_headers(
+            cache_key,
+            final_ct,
+            expected_content_len,
+            expected_resp_range,
+            duration=duration,
+        )
+        _log_stream(
+            request.method,
+            cache_key,
+            raw_range,
+            expected_resp_range or (f"bytes 0-{expected_content_len - 1}/{expected_content_len}" if expected_content_len else None),
+            source_label,
+        )
+        if request.method == "HEAD":
+            return Response(status_code=final_status, headers=response_headers, media_type=final_ct)
+
+        async def stitched_iterator():
+            yield ram_prefix
+            slot_cm_inner = acquire_stream_slot(timeout_seconds=5.0)
+            try:
+                await slot_cm_inner.__aenter__()
+            except asyncio.TimeoutError:
+                return
+            up_resp = None
+            try:
+                cur_info = info
+                cur_headers = dict(cur_info.get("http_headers") or {})
+                if upstream_range_hdr:
+                    cur_headers["Range"] = upstream_range_hdr
+                up_req = http_client.build_request("GET", cur_info["stream_url"], headers=cur_headers)
+                up_resp = await http_client.send(up_req, stream=True)
+                if up_resp.status_code in (403, 410):
+                    await up_resp.aclose()
+                    invalidate_audio_cache(video_id, quality=q)
+                    cur_info = await resolve_audio_info_async(
+                        video_id,
+                        force_refresh=True,
+                        http_client=http_client,
+                        quality=q,
+                    )
+                    cur_headers = dict(cur_info.get("http_headers") or {})
+                    if upstream_range_hdr:
+                        cur_headers["Range"] = upstream_range_hdr
+                    up_req = http_client.build_request("GET", cur_info["stream_url"], headers=cur_headers)
+                    up_resp = await http_client.send(up_req, stream=True)
+                if up_resp.status_code < 400:
+                    async for chunk in up_resp.aiter_bytes(chunk_size=65536):
+                        yield chunk
+            finally:
+                if up_resp is not None:
+                    await up_resp.aclose()
+                await slot_cm_inner.__aexit__(None, None, None)
+
+        return StreamingResponse(
+            stitched_iterator(),
+            status_code=final_status,
+            headers=response_headers,
+            media_type=final_ct,
+        )
+
     slot_cm = acquire_stream_slot(timeout_seconds=5.0)
     try:
         await slot_cm.__aenter__()
@@ -556,26 +595,26 @@ async def _proxy_stream_response(request: Request, raw_video_id: str, force_retr
 
         if upstream_resp.status_code in (403, 410):
             logger.warning(
-                "Upstream HTTP %s for video_id=%s; invalidating cache & refreshing URL",
+                "Upstream HTTP %s for video_id=%s (%s); invalidating cache & refreshing URL",
                 upstream_resp.status_code,
                 video_id,
+                q,
             )
             await upstream_resp.aclose()
-            invalidate_audio_cache(video_id)
+            invalidate_audio_cache(video_id, quality=q)
             info = await resolve_audio_info_async(
                 video_id,
                 force_refresh=True,
                 http_client=http_client,
+                quality=q,
             )
             ram_prefix = b""
             source_label = "upstream"
             total = info.get("filesize")
+            duration = float(info.get("duration") or duration)
+            long_track = is_long_track(total, duration)
             if has_range:
-                resolved_end = (
-                    min(req_end, total - 1)
-                    if (req_end is not None and total is not None)
-                    else (total - 1 if (req_end is None and total is not None) else req_end)
-                )
+                resolved_end = _compute_resolved_end(start, req_end, total, long_track)
                 upstream_range_hdr = (
                     f"bytes={start}-{resolved_end}" if resolved_end is not None else raw_range
                 )
@@ -598,14 +637,14 @@ async def _proxy_stream_response(request: Request, raw_video_id: str, force_retr
 
         if upstream_resp.status_code >= 400:
             code = upstream_resp.status_code
-            logger.error("Upstream returned HTTP %s for video_id=%s", code, video_id)
+            logger.error("Upstream returned HTTP %s for video_id=%s (%s)", code, video_id, q)
             await upstream_resp.aclose()
             await slot_cm.__aexit__(None, None, None)
             raise HTTPException(status_code=502, detail=f"Upstream audio HTTP {code}")
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("Upstream stream request failed for video_id=%s: %s", video_id, exc)
+        logger.error("Upstream stream request failed for video_id=%s (%s): %s", video_id, q, exc)
         if upstream_resp is not None:
             await upstream_resp.aclose()
         await slot_cm.__aexit__(None, None, None)
@@ -634,10 +673,10 @@ async def _proxy_stream_response(request: Request, raw_video_id: str, force_retr
         if final_content_range and "/" in final_content_range:
             total_part = final_content_range.rsplit("/", 1)[-1].strip()
             if total_part.isdigit():
-                update_cached_filesize(video_id, int(total_part))
+                update_cached_filesize(video_id, int(total_part), quality=q)
 
     response_headers = _build_stream_headers(
-        video_id,
+        cache_key,
         final_ct,
         final_content_length,
         final_content_range,
@@ -646,7 +685,7 @@ async def _proxy_stream_response(request: Request, raw_video_id: str, force_retr
 
     _log_stream(
         request.method,
-        video_id,
+        cache_key,
         raw_range,
         final_content_range or (f"bytes 0-{final_content_length - 1}/{final_content_length}" if final_content_length else None),
         source_label,
@@ -661,7 +700,7 @@ async def _proxy_stream_response(request: Request, raw_video_id: str, force_retr
             media_type=final_ct,
         )
 
-    should_capture_head = (not has_range or start == 0) and not ram_prefix and get_head_cache(video_id) is None
+    should_capture_head = (not has_range or start == 0) and not ram_prefix and get_head_cache(video_id, quality=q) is None
 
     async def byte_iterator():
         head_capture = bytearray() if should_capture_head else None
@@ -675,11 +714,11 @@ async def _proxy_stream_response(request: Request, raw_video_id: str, force_retr
                     if rem > 0:
                         head_capture.extend(chunk[:rem])
                     if len(head_capture) >= HEAD_CACHE_BYTES:
-                        store_head_cache(video_id, bytes(head_capture))
+                        store_head_cache(video_id, bytes(head_capture), quality=q)
                         head_flushed = True
                 yield chunk
             if head_capture is not None and not head_flushed and len(head_capture) > 0:
-                store_head_cache(video_id, bytes(head_capture))
+                store_head_cache(video_id, bytes(head_capture), quality=q)
         finally:
             await upstream_resp.aclose()
             await slot_cm.__aexit__(None, None, None)
@@ -697,8 +736,9 @@ async def proxy_audio_stream_query(
     request: Request,
     v: str = Query(..., description="11-character YouTube video ID"),
     retry: int = Query(0),
+    quality: str = Query("high"),
 ):
-    return await _proxy_stream_response(request, v, force_retry=(retry == 1))
+    return await _proxy_stream_response(request, v, force_retry=(retry == 1), quality=quality)
 
 
 @protected_router.api_route("/stream/{video_id}", methods=["GET", "HEAD"])
@@ -706,8 +746,9 @@ async def proxy_audio_stream_path(
     request: Request,
     video_id: str,
     retry: int = Query(0),
+    quality: str = Query("high"),
 ):
-    return await _proxy_stream_response(request, video_id, force_retry=(retry == 1))
+    return await _proxy_stream_response(request, video_id, force_retry=(retry == 1), quality=quality)
 
 
 @protected_router.get("/search")

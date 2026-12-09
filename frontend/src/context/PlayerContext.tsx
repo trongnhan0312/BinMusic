@@ -6,8 +6,14 @@ import {
 } from '../services/api';
 import { detachTrack } from '../services/libraryStore';
 import { getOfflineBlobUrl, hasOfflineTrackSync } from '../services/offlineStore';
-import { AudioErrorGuard, formatAudioErrorMessage, prefetchUpcomingQueueTracks } from '../store/playerStore';
-import { RepeatMode, SponsorBlockSegment, Track } from '../types/music';
+import {
+  AudioErrorGuard,
+  formatAudioErrorMessage,
+  getStoredAudioQuality,
+  prefetchUpcomingQueueTracks,
+  setStoredAudioQuality,
+} from '../store/playerStore';
+import { AudioQuality, RepeatMode, SponsorBlockSegment, Track } from '../types/music';
 import { getThumbnailFallback } from '../utils/time';
 
 const AUTOPLAY_KEY = 'binmusic_autoplay_enabled';
@@ -24,6 +30,7 @@ interface PlayerContextValue {
   isShuffle: boolean;
   repeatMode: RepeatMode;
   playbackRate: number;
+  audioQuality: AudioQuality;
   isAutoplayEnabled: boolean;
   isSponsorBlockEnabled: boolean;
   isRadioMode: boolean;
@@ -49,6 +56,8 @@ interface PlayerContextValue {
   toggleShuffle: () => void;
   cycleRepeatMode: () => void;
   setPlaybackRate: (rate: number) => void;
+  setAudioQuality: (quality: AudioQuality) => void;
+  toggleAudioQuality: () => void;
   setAutoplayEnabled: (enabled: boolean) => void;
   setSponsorBlockEnabled: (enabled: boolean) => void;
   setSleepTimer: (minutes: number) => void;
@@ -87,6 +96,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return saved === null ? true : saved === 'true';
   });
 
+  const [audioQuality, setAudioQualityState] = useState<AudioQuality>(() =>
+    getStoredAudioQuality()
+  );
+
   // Persistent single HTMLAudioElement for reliable iOS Safari background playback
   const audioRef = useRef<HTMLAudioElement | null>(null);
   if (!audioRef.current && typeof Audio !== 'undefined') {
@@ -103,6 +116,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const shuffleRef = useRef(false);
   const repeatRef = useRef<RepeatMode>('off');
   const rateRef = useRef(1.0);
+  const audioQualityRef = useRef<AudioQuality>(audioQuality);
   const autoplayRef = useRef(isAutoplayEnabled);
   const sponsorEnabledRef = useRef(isSponsorBlockEnabled);
   const stopAfterRef = useRef(false);
@@ -136,6 +150,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   shuffleRef.current = isShuffle;
   repeatRef.current = repeatMode;
   rateRef.current = playbackRate;
+  audioQualityRef.current = audioQuality;
   autoplayRef.current = isAutoplayEnabled;
   sponsorEnabledRef.current = isSponsorBlockEnabled;
   stopAfterRef.current = stopAfterCurrentTrack;
@@ -228,7 +243,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // -------------------------------------------------------------------------
 
   const prefetchUpcoming = useCallback((list: Track[], activeIdx: number) => {
-    prefetchUpcomingQueueTracks(list, activeIdx);
+    prefetchUpcomingQueueTracks(list, activeIdx, audioQualityRef.current);
   }, []);
 
   // -------------------------------------------------------------------------
@@ -341,22 +356,28 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             }
             const streamUrl = getAudioStreamProxyUrl(track.videoID, {
               retry: false,
+              quality: audioQualityRef.current,
             });
             startAudioSrc(streamUrl, false);
           })
           .catch(() => {
-            const streamUrl = getAudioStreamProxyUrl(track.videoID, { retry: false });
+            const streamUrl = getAudioStreamProxyUrl(track.videoID, {
+              retry: false,
+              quality: audioQualityRef.current,
+            });
             startAudioSrc(streamUrl, false);
           });
       } else if (!forceCacheBust) {
         const streamUrl = getAudioStreamProxyUrl(track.videoID, {
           retry: false,
+          quality: audioQualityRef.current,
         });
         startAudioSrc(streamUrl, false);
       } else {
         const streamUrl = getAudioStreamProxyUrl(track.videoID, {
           retry: true,
           cacheBust: Date.now(),
+          quality: audioQualityRef.current,
         });
         startAudioSrc(streamUrl, false);
       }
@@ -763,6 +784,32 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setIsAutoplayEnabledState(enabled);
   }, []);
 
+  const setAudioQuality = useCallback(
+    (quality: AudioQuality) => {
+      if (audioQualityRef.current === quality) return;
+      setStoredAudioQuality(quality);
+      audioQualityRef.current = quality;
+      setAudioQualityState(quality);
+
+      const idx = indexRef.current;
+      const list = queueRef.current;
+      if (idx !== null && list[idx]) {
+        // Re-prefetch upcoming 2 tracks at the newly selected quality
+        prefetchUpcomingQueueTracks(list, idx, quality);
+        // Reload active online stream at current playback position
+        if (!activeBlobUrlRef.current) {
+          const resumeAt = audioRef.current?.currentTime ?? 0;
+          playTrackAt(idx, list, false, resumeAt);
+        }
+      }
+    },
+    [playTrackAt]
+  );
+
+  const toggleAudioQuality = useCallback(() => {
+    setAudioQuality(audioQualityRef.current === 'high' ? 'saver' : 'high');
+  }, [setAudioQuality]);
+
   const setSponsorBlockEnabled = useCallback((enabled: boolean) => {
     localStorage.setItem(SPONSORBLOCK_KEY, String(enabled));
     sponsorEnabledRef.current = enabled;
@@ -1003,6 +1050,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         isShuffle,
         repeatMode,
         playbackRate,
+        audioQuality,
         isAutoplayEnabled,
         isSponsorBlockEnabled,
         isRadioMode,
@@ -1028,6 +1076,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         toggleShuffle,
         cycleRepeatMode,
         setPlaybackRate,
+        setAudioQuality,
+        toggleAudioQuality,
         setAutoplayEnabled,
         setSponsorBlockEnabled,
         setSleepTimer,

@@ -43,6 +43,7 @@ export interface HomeFeedPage {
 export type HomeFeedMode = 'music' | 'video';
 export type HomeFilterMode = 'all' | 'playlistsOnly';
 export type RepeatMode = 'off' | 'all' | 'one';
+export type AudioQuality = 'high' | 'saver';
 
 export interface LyricWord {
   id: number;

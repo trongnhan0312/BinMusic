@@ -1,4 +1,5 @@
 import {
+  AudioQuality,
   HomeFeedMode,
   HomeFeedPage,
   RemotePlaylist,
@@ -11,6 +12,17 @@ const API_BASE_KEY = 'binmusic_api_base_url';
 const YOUTUBE_COOKIE_KEY = 'binmusic_youtube_cookie';
 const YOUTUBE_OAUTH_KEY = 'binmusic_youtube_oauth';
 const ACCESS_PASSCODE_KEY = 'binmusic_access_passcode';
+const AUDIO_QUALITY_KEY = 'binmusic_audio_quality';
+
+function readActiveAudioQuality(): AudioQuality {
+  try {
+    return localStorage.getItem(AUDIO_QUALITY_KEY)?.trim().toLowerCase() === 'saver'
+      ? 'saver'
+      : 'high';
+  } catch {
+    return 'high';
+  }
+}
 
 export interface YouTubeOAuthTokens {
   access_token: string;
@@ -179,10 +191,12 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export function getAudioStreamProxyUrl(
   videoID: string,
-  options?: { retry?: boolean; cacheBust?: number }
+  options?: { retry?: boolean; cacheBust?: number; quality?: AudioQuality }
 ): string {
   const base = getApiBaseUrl();
   const params = new URLSearchParams();
+  const quality = options?.quality ?? readActiveAudioQuality();
+  params.set('quality', quality);
   const passcode = getStoredPasscode();
   if (passcode) params.set('passcode', passcode);
   if (options?.retry) params.set('retry', '1');
@@ -191,50 +205,58 @@ export function getAudioStreamProxyUrl(
   return `${base}/stream/${encodeURIComponent(videoID)}${query ? `?${query}` : ''}`;
 }
 
-export async function prefetchAudioInfo(videoID: string): Promise<{
+export async function prefetchAudioInfo(
+  videoID: string,
+  quality: AudioQuality = readActiveAudioQuality()
+): Promise<{
   stream_url: string;
   duration: number;
   title: string;
   channelName: string;
   thumbnailURL: string;
 }> {
-  return fetchJson(`/audio?v=${encodeURIComponent(videoID)}`);
+  return fetchJson(`/audio?v=${encodeURIComponent(videoID)}&quality=${encodeURIComponent(quality)}`);
 }
 
 const _prefetchedAt = new Map<string, number>();
 const PREFETCH_COOLDOWN_MS = 5 * 60 * 1000;
 let _prefetchBatchTimer: number | null = null;
 const _pendingBatchIds = new Set<string>();
+let _pendingBatchQuality: AudioQuality = 'high';
 
-function _dispatchPrefetch(videoIDs: string[]): Promise<void> {
+function _dispatchPrefetch(videoIDs: string[], quality: AudioQuality): Promise<void> {
   return fetchJson('/prefetch', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ videoIDs }),
+    body: JSON.stringify({ videoIDs, quality }),
   }).then(() => undefined);
 }
 
 export async function prefetchTrackStreams(
   videoIDs: string[],
-  immediate = false
+  immediate = false,
+  quality?: AudioQuality
 ): Promise<void> {
+  const activeQuality = quality ?? readActiveAudioQuality();
   const now = Date.now();
   const fresh: string[] = [];
   for (const id of videoIDs) {
     if (!id) continue;
-    const prev = _prefetchedAt.get(id);
+    const cacheKey = `${id}_${activeQuality}`;
+    const prev = _prefetchedAt.get(cacheKey);
     if (prev && now - prev < PREFETCH_COOLDOWN_MS) continue;
-    _prefetchedAt.set(id, now);
+    _prefetchedAt.set(cacheKey, now);
     fresh.push(id);
     if (fresh.length >= 3) break;
   }
   if (!fresh.length) return;
 
   if (immediate) {
-    await _dispatchPrefetch(fresh);
+    await _dispatchPrefetch(fresh, activeQuality);
     return;
   }
 
+  _pendingBatchQuality = activeQuality;
   for (const id of fresh) {
     _pendingBatchIds.add(id);
   }
@@ -244,9 +266,10 @@ export async function prefetchTrackStreams(
   _prefetchBatchTimer = window.setTimeout(() => {
     _prefetchBatchTimer = null;
     const batch = Array.from(_pendingBatchIds).slice(0, 3);
+    const batchQuality = _pendingBatchQuality;
     _pendingBatchIds.clear();
     if (batch.length) {
-      _dispatchPrefetch(batch).catch(() => {});
+      _dispatchPrefetch(batch, batchQuality).catch(() => {});
     }
   }, 120);
 }
