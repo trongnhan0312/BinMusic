@@ -298,25 +298,25 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
           const cy = canvas.height * 0.5;
           const minDim = Math.min(canvas.width, canvas.height);
 
-          // 1. Expanding Bass Shockwave Rings
+          // 1. Expanding Bass Shockwave Rings (kept strictly within canvas bounds so never clipped)
           for (let i = shockwaves.length - 1; i >= 0; i--) {
             const sw = shockwaves[i];
-            sw.radius += 0.014;
-            sw.alpha *= 0.92;
-            if (sw.alpha < 0.02 || sw.radius > 0.98) {
+            sw.radius += 0.012;
+            sw.alpha *= 0.91;
+            if (sw.alpha < 0.02 || sw.radius > 0.92) {
               shockwaves.splice(i, 1);
               continue;
             }
             ctx.beginPath();
-            ctx.arc(cx, cy, sw.radius * minDim * 0.52, 0, Math.PI * 2);
+            ctx.arc(cx, cy, sw.radius * minDim * 0.48, 0, Math.PI * 2);
             ctx.strokeStyle = `rgba(${pr}, ${pg}, ${pb}, ${sw.alpha.toFixed(3)})`;
             ctx.lineWidth = sw.lineWidth * dpr;
             ctx.stroke();
           }
 
-          // 2. Real-time Radial Spectrum Halo (only visible when live audio energy > 0)
+          // 2. Real-time Radial Spectrum Halo (innerR + maxBarLen <= 0.46 * minDim so never clipped on left/right)
           if (hasLiveAudio) {
-            const innerR = minDim * 0.36;
+            const innerR = minDim * 0.31;
             const maxBarLen = minDim * 0.14;
             ctx.lineCap = 'round';
             for (let b = 0; b < BAR_COUNT; b++) {
