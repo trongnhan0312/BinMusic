@@ -40,6 +40,41 @@ interface HomePageProps {
   onShowToast: (msg: string) => void;
 }
 
+function shuffleArray<T>(list: T[]): T[] {
+  const arr = [...list];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function shuffleSectionsForRefresh(
+  incoming: HomeSection[],
+  previous: HomeSection[]
+): HomeSection[] {
+  const prevTopByTitle = new Map<string, Set<string>>();
+  for (const sec of previous) {
+    prevTopByTitle.set(
+      sec.title.toLowerCase(),
+      new Set(sec.items.slice(0, 3).map((it) => it.id))
+    );
+  }
+
+  return incoming.map((sec) => {
+    if (sec.items.length <= 3) {
+      return { ...sec, items: shuffleArray(sec.items) };
+    }
+    const prevTop = prevTopByTitle.get(sec.title.toLowerCase()) ?? new Set(sec.items.slice(0, 3).map((it) => it.id));
+    const fresh = shuffleArray(sec.items.filter((it) => !prevTop.has(it.id)));
+    const older = shuffleArray(sec.items.filter((it) => prevTop.has(it.id)));
+    return {
+      ...sec,
+      items: [...fresh, ...older],
+    };
+  });
+}
+
 export const HomePage: React.FC<HomePageProps> = ({
   authRevision,
   isYoutubeLoggedIn,
@@ -85,13 +120,22 @@ export const HomePage: React.FC<HomePageProps> = ({
       setContinuationToken(null);
       try {
         const page = await fetchHomeFeed(feedMode, null, forceRefresh);
-        setSections(page.sections ?? []);
+        const incomingSections = page.sections ?? [];
+        let finalSections = incomingSections;
+        if (forceRefresh) {
+          setSections((prev) => {
+            finalSections = shuffleSectionsForRefresh(incomingSections, prev);
+            return finalSections;
+          });
+        } else {
+          setSections(incomingSections);
+        }
         setContinuationToken(page.continuationToken ?? null);
         setIsPersonalized(Boolean(page.personalized));
         if (page.cookieExpired) {
           onSessionExpired();
         }
-        const topTrackIDs = (page.sections ?? [])
+        const topTrackIDs = finalSections
           .flatMap((s) => s.items)
           .filter((i): i is { kind: 'track'; id: string; track: Track } => i.kind === 'track')
           .slice(0, 3)
