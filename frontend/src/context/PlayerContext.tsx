@@ -2,7 +2,6 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import {
   abortPendingPrefetches,
   fetchRadioTracks,
-  fetchSponsorBlockSegments,
   getAudioStreamProxyUrl,
 } from '../services/api';
 import { detachTrack } from '../services/libraryStore';
@@ -21,11 +20,10 @@ import {
   savePersistedPlaybackState,
   setStoredAudioQuality,
 } from '../store/playerStore';
-import { AudioQuality, RepeatMode, SponsorBlockSegment, Track } from '../types/music';
+import { AudioQuality, RepeatMode, Track } from '../types/music';
 import { getThumbnailFallback } from '../utils/time';
 
 const AUTOPLAY_KEY = 'binmusic_autoplay_enabled';
-const SPONSORBLOCK_KEY = 'binmusic_sponsorblock_enabled';
 
 interface PlayerContextValue {
   queue: Track[];
@@ -41,12 +39,10 @@ interface PlayerContextValue {
   playbackRate: number;
   audioQuality: AudioQuality;
   isAutoplayEnabled: boolean;
-  isSponsorBlockEnabled: boolean;
   isRadioMode: boolean;
   isFetchingRadio: boolean;
   sleepTimerRemaining: number | null;
   stopAfterCurrentTrack: boolean;
-  sponsorBlockNotice: string | null;
   errorMessage: string | null;
   playSingleTrackWithRadio: (track: Track) => void;
   playPlaylist: (tracks: Track[], startIndex?: number, shuffled?: boolean) => void;
@@ -68,7 +64,6 @@ interface PlayerContextValue {
   setAudioQuality: (quality: AudioQuality) => void;
   toggleAudioQuality: () => void;
   setAutoplayEnabled: (enabled: boolean) => void;
-  setSponsorBlockEnabled: (enabled: boolean) => void;
   setSleepTimer: (minutes: number) => void;
   setSleepTimerEndOfTrack: () => void;
   cancelSleepTimer: () => void;
@@ -104,16 +99,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [isFetchingRadio, setIsFetchingRadio] = useState(false);
   const [sleepTimerRemaining, setSleepTimerRemaining] = useState<number | null>(null);
   const [stopAfterCurrentTrack, setStopAfterCurrentTrack] = useState(false);
-  const [sponsorBlockNotice, setSponsorBlockNotice] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [isAutoplayEnabled, setIsAutoplayEnabledState] = useState<boolean>(() => {
     const saved = localStorage.getItem(AUTOPLAY_KEY);
-    return saved === null ? true : saved === 'true';
-  });
-
-  const [isSponsorBlockEnabled, setIsSponsorBlockEnabledState] = useState<boolean>(() => {
-    const saved = localStorage.getItem(SPONSORBLOCK_KEY);
     return saved === null ? true : saved === 'true';
   });
 
@@ -139,7 +128,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const rateRef = useRef(1.0);
   const audioQualityRef = useRef<AudioQuality>(audioQuality);
   const autoplayRef = useRef(isAutoplayEnabled);
-  const sponsorEnabledRef = useRef(isSponsorBlockEnabled);
   const stopAfterRef = useRef(false);
   const radioModeRef = useRef(false);
   const fetchingRadioRef = useRef(false);
@@ -155,8 +143,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const finishHandledRef = useRef(false);
   const errorGuardRef = useRef(new AudioErrorGuard());
   const historyRef = useRef<number[]>([]);
-  const sponsorSegmentsRef = useRef<SponsorBlockSegment[]>([]);
-  const skippedStartsRef = useRef<Set<number>>(new Set());
   const radioAbortRef = useRef<AbortController | null>(null);
   const playRequestIdRef = useRef(0);
   const activeBlobUrlRef = useRef<string | null>(null);
@@ -219,7 +205,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   rateRef.current = playbackRate;
   audioQualityRef.current = audioQuality;
   autoplayRef.current = isAutoplayEnabled;
-  sponsorEnabledRef.current = isSponsorBlockEnabled;
   stopAfterRef.current = stopAfterCurrentTrack;
   radioModeRef.current = isRadioMode;
   fetchingRadioRef.current = isFetchingRadio;
@@ -387,8 +372,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setCurrentTime(0);
         setDuration(track.duration > 0 ? track.duration : 0);
         authoritativeDurationRef.current = track.duration > 0 ? track.duration : 0;
-        sponsorSegmentsRef.current = [];
-        skippedStartsRef.current = new Set();
       } else if (resumeSeconds > 0) {
         savedTimeRef.current = resumeSeconds;
         setCurrentTime(resumeSeconds);
@@ -507,16 +490,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             quality: audioQualityRef.current,
           });
           startAudioSrc(streamUrl, false);
-        }
-
-        // Fetch SponsorBlock segments in background (does not compete with stream extraction)
-        if (sponsorEnabledRef.current) {
-          fetchSponsorBlockSegments(track.videoID)
-            .then((segs) => {
-              if (playRequestIdRef.current !== reqId) return;
-              sponsorSegmentsRef.current = segs;
-            })
-            .catch(() => {});
         }
 
         extendAutoplayIfNeeded(activeQueue, idx);
@@ -1005,12 +978,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setAudioQuality(audioQualityRef.current === 'high' ? 'saver' : 'high');
   }, [setAudioQuality]);
 
-  const setSponsorBlockEnabled = useCallback((enabled: boolean) => {
-    localStorage.setItem(SPONSORBLOCK_KEY, String(enabled));
-    sponsorEnabledRef.current = enabled;
-    setIsSponsorBlockEnabledState(enabled);
-  }, []);
-
   // -------------------------------------------------------------------------
   // Sleep Timer
   // -------------------------------------------------------------------------
@@ -1176,28 +1143,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
         if (Date.now() - lastPersistStampRef.current >= PERSIST_INTERVAL_MS) {
           persistPlaybackSnapshot(true);
-        }
-
-        // SponsorBlock auto-skip check
-        if (sponsorEnabledRef.current && !audio.paused && sponsorSegmentsRef.current.length > 0) {
-          const effDur =
-            authoritativeDurationRef.current > 0
-              ? authoritativeDurationRef.current
-              : Number.isFinite(audio.duration)
-                ? audio.duration
-                : 0;
-          for (const seg of sponsorSegmentsRef.current) {
-            const fits = seg.videoDuration <= 0 || effDur <= 0 || Math.abs(seg.videoDuration - effDur) < 3.0;
-            if (fits && t >= seg.start && t < seg.end - 0.4) {
-              if (!skippedStartsRef.current.has(seg.start)) {
-                skippedStartsRef.current.add(seg.start);
-                seek(seg.end);
-                setSponsorBlockNotice('Đã bỏ qua đoạn không phải nhạc');
-                window.setTimeout(() => setSponsorBlockNotice(null), 2500);
-              }
-              break;
-            }
-          }
         }
 
         // Guard against overshooting authoritative duration
@@ -1426,12 +1371,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         playbackRate,
         audioQuality,
         isAutoplayEnabled,
-        isSponsorBlockEnabled,
         isRadioMode,
         isFetchingRadio,
         sleepTimerRemaining,
         stopAfterCurrentTrack,
-        sponsorBlockNotice,
         errorMessage,
         playSingleTrackWithRadio,
         playPlaylist,
@@ -1453,7 +1396,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setAudioQuality,
         toggleAudioQuality,
         setAutoplayEnabled,
-        setSponsorBlockEnabled,
         setSleepTimer,
         setSleepTimerEndOfTrack,
         cancelSleepTimer,

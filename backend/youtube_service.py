@@ -1731,7 +1731,7 @@ async def fetch_remote_playlist_tracks(
 
 
 # ---------------------------------------------------------------------------
-# Lyrics (LRCLib with Word-by-Word Timing) & SponsorBlock
+# Lyrics (LRCLib with Word-by-Word Timing)
 # ---------------------------------------------------------------------------
 
 _LINE_TS_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]")
@@ -1881,39 +1881,3 @@ async def fetch_lyrics(title: str, artist: str = "", duration: float = 0.0) -> O
         except Exception:
             continue
     return None
-
-
-async def fetch_sponsorblock_segments(video_id: str) -> List[dict]:
-    digest = hashlib.sha256(video_id.encode("utf-8")).hexdigest()
-    prefix = digest[:4]
-    url = f"https://sponsor.ajay.app/api/skipSegments/{prefix}"
-    params = {
-        "categories": '["music_offtopic","sponsor","selfpromo","interaction"]',
-        "actionType": "skip",
-    }
-    client = _get_yt_http_client()
-    try:
-        resp = await client.get(url, params=params, timeout=6.0)
-        if resp.status_code == 404:
-            return []
-        resp.raise_for_status()
-        videos = resp.json()
-        out: List[dict] = []
-        for v in videos:
-            if v.get("videoID") != video_id:
-                continue
-            for seg in v.get("segments") or []:
-                coords = seg.get("segment") or []
-                if seg.get("actionType") == "skip" and len(coords) >= 2 and coords[1] > coords[0] + 0.5:
-                    out.append(
-                        {
-                            "start": float(coords[0]),
-                            "end": float(coords[1]),
-                            "videoDuration": float(seg.get("videoDuration") or 0),
-                            "category": seg.get("category") or "music_offtopic",
-                        }
-                    )
-        out.sort(key=lambda s: s["start"])
-        return out
-    except Exception:
-        return []

@@ -3,7 +3,6 @@ import {
   HomeFeedMode,
   HomeFeedPage,
   RemotePlaylist,
-  SponsorBlockSegment,
   Track,
   TrackLyrics,
   YouTubeAuthStatus,
@@ -510,13 +509,6 @@ export async function fetchTrackLyrics(track: Track): Promise<TrackLyrics | null
   });
   const data = await fetchJson<{ lyrics: TrackLyrics | null }>(`/lyrics?${params.toString()}`);
   return data.lyrics ?? null;
-}
-
-export async function fetchSponsorBlockSegments(videoID: string): Promise<SponsorBlockSegment[]> {
-  const data = await fetchJson<{ segments: SponsorBlockSegment[] }>(
-    `/sponsorblock?v=${encodeURIComponent(videoID)}`
-  );
-  return data.segments ?? [];
 }
 
 export async function testBackendHealth(customUrl?: string): Promise<string> {

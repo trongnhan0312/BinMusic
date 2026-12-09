@@ -74,10 +74,3 @@ export interface TrackLyrics {
   isSynced: boolean;
   source: string;
 }
-
-export interface SponsorBlockSegment {
-  start: number;
-  end: number;
-  videoDuration: number;
-  category: string;
-}

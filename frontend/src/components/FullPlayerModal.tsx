@@ -55,7 +55,6 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     audioQuality,
     sleepTimerRemaining,
     stopAfterCurrentTrack,
-    sponsorBlockNotice,
     togglePlayPause,
     seek,
     nextTrack,
@@ -241,13 +240,10 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               {centerPage === 1 ? 'LỜI BÀI HÁT' : 'ĐANG PHÁT'}
             </span>
             {isBuffering && <span className="fp-status-pill">Đang đệm mạng...</span>}
-            {!isBuffering && sponsorBlockNotice && (
-              <span className="fp-status-pill">{sponsorBlockNotice}</span>
-            )}
-            {!isBuffering && !sponsorBlockNotice && sleepTimerRemaining !== null && (
+            {!isBuffering && sleepTimerRemaining !== null && (
               <span className="fp-status-pill">Tắt sau {formatTime(sleepTimerRemaining)}</span>
             )}
-            {!isBuffering && !sponsorBlockNotice && sleepTimerRemaining === null && stopAfterCurrentTrack && (
+            {!isBuffering && sleepTimerRemaining === null && stopAfterCurrentTrack && (
               <span className="fp-status-pill">Dừng khi hết bài</span>
             )}
           </div>

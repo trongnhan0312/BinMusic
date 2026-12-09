@@ -102,8 +102,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onOpenTrackActions }) =>
               <img src="/icons/icon-192.png" alt="BinMusic" className="brand-hero-logo" />
               <h3>BinMusic</h3>
               <p>
-                Nghe nhạc YouTube không quảng cáo, lời bài hát đồng bộ, bỏ qua intro MV và nghe
-                offline.
+                Nghe nhạc YouTube không quảng cáo, lời bài hát đồng bộ và nghe offline mọi lúc.
               </p>
             </>
           )}

@@ -4,7 +4,6 @@ import {
   ChevronRight,
   Copy,
   ExternalLink,
-  FastForward,
   Infinity as InfinityIcon,
   Loader2,
   LogOut,
@@ -44,12 +43,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onAuthChanged,
   onShowToast,
 }) => {
-  const {
-    isAutoplayEnabled,
-    isSponsorBlockEnabled,
-    setAutoplayEnabled,
-    setSponsorBlockEnabled,
-  } = usePlayer();
+  const { isAutoplayEnabled, setAutoplayEnabled } = usePlayer();
   const { records, totalStorageFormatted, removeAllDownloads } = useOffline();
 
   const [showLoginModal, setShowLoginModal] = useState(false);
@@ -312,21 +306,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   type="checkbox"
                   checked={isAutoplayEnabled}
                   onChange={(e) => setAutoplayEnabled(e.target.checked)}
-                />
-                <span className="switch-slider" />
-              </label>
-            </div>
-            <div className="settings-divider" />
-            <div className="settings-toggle-row">
-              <div className="settings-toggle-left">
-                <FastForward size={18} className="accent-text" />
-                <span>SponsorBlock (Bỏ qua đoạn không phải nhạc)</span>
-              </div>
-              <label className="switch">
-                <input
-                  type="checkbox"
-                  checked={isSponsorBlockEnabled}
-                  onChange={(e) => setSponsorBlockEnabled(e.target.checked)}
                 />
                 <span className="switch-slider" />
               </label>
