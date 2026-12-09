@@ -259,6 +259,34 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
             smoothBars[b] *= 0.85;
           }
         }
+      } else {
+        // iOS / Lock-Screen-Safe mode (no AudioContext hijack): organic multi-harmonic visual beat while playing
+        hasLiveAudio = true;
+        const tSec = now / 1000;
+        const phraseEnv = 0.45 + 0.55 * Math.pow(0.5 + 0.5 * Math.sin(tSec * 0.42), 1.4);
+        const beatPhase = (tSec * 2.08) % 1;
+        const kickHit = Math.pow(Math.max(0, 1 - beatPhase * 3.8), 2.4);
+        const subHit = Math.pow(Math.max(0, 1 - (((tSec * 2.08 + 0.5) % 1) * 4.2)), 2.6) * 0.45;
+        targetIntensity = Math.min(0.88, (kickHit + subHit) * phraseEnv);
+
+        if (kickHit > 0.72 && phraseEnv > 0.65 && now - lastShockwaveAt > 440) {
+          lastShockwaveAt = now;
+          shockwaves.push({
+            radius: 0,
+            alpha: 0.55,
+            lineWidth: 2.4,
+          });
+          if (shockwaves.length > 4) shockwaves.shift();
+        }
+
+        for (let b = 0; b < BAR_COUNT; b++) {
+          const wave =
+            0.22 +
+            0.42 * Math.abs(Math.sin(tSec * 3.1 + b * 0.34)) +
+            0.36 * kickHit * (0.5 + 0.5 * Math.cos(b * 0.52 - tSec * 2.4));
+          const boosted = Math.min(0.95, wave * (0.55 + 0.45 * phraseEnv));
+          smoothBars[b] += (boosted - smoothBars[b]) * 0.28;
+        }
       }
 
       // Snappy kick pop, smooth ease-out release

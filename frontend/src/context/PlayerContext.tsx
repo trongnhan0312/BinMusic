@@ -159,23 +159,22 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const transitionModeRef = useRef<TransitionMode>(transitionMode);
   const crossfadeSecondsRef = useRef<number>(crossfadeSeconds);
   const crossfadeIncomingRef = useRef(false);
+  const nextDeckFadeRafRef = useRef<number | null>(null);
   const tempoEaseUntilRef = useRef(0);
   const iosVolumeLockedRef = useRef<boolean>(isIOSHardwareVolumeLocked());
 
   transitionModeRef.current = transitionMode;
   crossfadeSecondsRef.current = crossfadeSeconds;
 
+  const cancelFadeRaf = useCallback(() => {
+    if (nextDeckFadeRafRef.current !== null) {
+      window.cancelAnimationFrame(nextDeckFadeRafRef.current);
+      nextDeckFadeRafRef.current = null;
+    }
+  }, []);
+
   const applyDeckGain = useCallback((which: 'active' | 'next', level: number) => {
     const clamped = Math.max(0.0, Math.min(1, level));
-    const gain = which === 'active' ? gainNodeRef.current : nextGainNodeRef.current;
-    const ctx = audioCtxRef.current;
-    if (gain && ctx) {
-      try {
-        gain.gain.setTargetAtTime(Math.max(0.001, clamped), ctx.currentTime, 0.035);
-      } catch {
-        gain.gain.value = Math.max(0.001, clamped);
-      }
-    }
     const el = which === 'active' ? audioRef.current : nextDeckRef.current;
     if (el && !iosVolumeLockedRef.current) {
       try {
@@ -194,6 +193,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   );
 
   const stopAndResetNextDeck = useCallback(() => {
+    cancelFadeRaf();
     nextDeckStartedRef.current = false;
     nextDeckVideoIdRef.current = null;
     nextDeckFadeDurationRef.current = 0;
@@ -205,7 +205,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       resetAudioElement(nextDeckRef.current);
       applyDeckGain('next', 0);
     }
-  }, [applyDeckGain]);
+  }, [applyDeckGain, cancelFadeRaf]);
 
   const setTransitionMode = useCallback(
     (mode: TransitionMode) => {
@@ -236,7 +236,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const createDeck = () => {
       const el = new Audio();
       el.preload = 'auto';
-      el.crossOrigin = 'anonymous';
+      // On iOS Safari/PWA, avoid crossOrigin + WebAudio hijack so native background & lock-screen audio NEVER stops
+      if (!iosVolumeLockedRef.current) {
+        el.crossOrigin = 'anonymous';
+      }
       el.setAttribute('playsinline', 'true');
       el.setAttribute('webkit-playsinline', 'true');
       return el;
@@ -248,6 +251,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }
 
   const getAnalyserNode = useCallback((): AnalyserNode | null => {
+    // CRITICAL FOR iOS / iPhone PWA & CarPlay:
+    // Never attach AudioContext.createMediaElementSource on iOS because iOS suspends AudioContext
+    // the moment the user leaves the app or locks the screen, killing music playback.
+    if (iosVolumeLockedRef.current) return null;
+
     const deckA = deckARef.current;
     const deckB = deckBRef.current;
     if (!deckA || corsDisabledRef.current) return null;
@@ -1522,8 +1530,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         ) {
           const remaining = effectiveDur - t;
 
-          // Step A: Preload nextDeck (or prefetch stream on iOS) when ~20s remaining
-          if (remaining <= 20 && remaining > 1.5 && nextDeckVideoIdRef.current !== upcomingTrack.videoID) {
+          // Step A: Preload nextDeck (or prefetch stream on iOS) when ~25s remaining
+          if (remaining <= 25 && remaining > 1.5 && nextDeckVideoIdRef.current !== upcomingTrack.videoID) {
             nextDeckVideoIdRef.current = upcomingTrack.videoID;
             prefetchUpcomingQueueTracks(curQueue, curIdx!, audioQualityRef.current);
             if (!iosVolumeLockedRef.current && nextDeckRef.current) {
@@ -1541,20 +1549,19 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             }
           }
 
-          // Step B: iOS Safari / CarPlay safety (hardware volume locked at 1.0 -> clean Gapless at 0.3s, never clip)
+          // Step B: iOS Safari / CarPlay safety (native AVPlayer background & lock-screen audio)
           if (iosVolumeLockedRef.current) {
-            if (remaining <= 0.35 && !audio.paused) {
+            if (remaining <= 0.25 && !audio.paused) {
               stopAndResetNextDeck();
               handleTrackFinish();
               return;
             }
           } else {
-            // Desktop / Android: Full Dual-Deck AutoMix (DJ smart outro + tempo nudge) or 1-12s Crossfade
+            // Desktop / Android: Full 60fps Dual-Deck AutoMix (DJ smart outro + tempo nudge) or 1-12s Crossfade
             let shouldStartBlend = false;
             let blendDuration = cfSec;
 
             if (mode === 'automix') {
-              // Sample outro energy in the final 12 seconds to find natural low-energy DJ mix point
               if (remaining <= 12 && analyserRef.current) {
                 const bins = new Uint8Array(analyserRef.current.frequencyBinCount);
                 analyserRef.current.getByteFrequencyData(bins);
@@ -1578,7 +1585,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   blendDuration = Math.max(3, Math.min(7, remaining));
                 }
               }
-              // Optimal default DJ blend window (3-7s based on track length)
               const defaultAutoMixSec = effectiveDur > 210 ? 6 : effectiveDur > 120 ? 4.5 : 3;
               if (!shouldStartBlend && remaining <= defaultAutoMixSec) {
                 shouldStartBlend = true;
@@ -1592,100 +1598,114 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               }
             }
 
-            if (shouldStartBlend && !nextDeckStartedRef.current && nextDeckRef.current) {
+            // Wait until nextDeck is buffered (readyState >= 3) so starting it never stutters
+            if (
+              shouldStartBlend &&
+              !nextDeckStartedRef.current &&
+              nextDeckRef.current &&
+              nextDeckRef.current.readyState >= 3
+            ) {
               nextDeckStartedRef.current = true;
-              nextDeckFadeDurationRef.current = Math.max(1, blendDuration);
-              nextDeckFadeStartAtRef.current = t;
+              const fadeMs = Math.max(800, Math.min(blendDuration, Math.max(0.8, remaining - 0.15)) * 1000);
+              nextDeckFadeDurationRef.current = fadeMs / 1000;
+              nextDeckFadeStartAtRef.current = performance.now();
               const deck = nextDeckRef.current;
               const djNudge = mode === 'automix' ? 1.02 : 1.0;
               nextDeckTempoNudgeRef.current = djNudge;
+              const capturedIdx = curIdx;
+              const capturedQueue = curQueue;
+              const capturedAutoMix = mode === 'automix';
+
               try {
                 deck.currentTime = 0;
-                applyDeckGain('next', 0.02);
+                deck.volume = 0;
                 deck.playbackRate = rateRef.current * djNudge;
                 void deck.play().catch(() => {});
               } catch {
                 // fallback if deck play blocked
               }
-            }
 
-            if (nextDeckStartedRef.current && nextDeckRef.current) {
-              const fadeDur = Math.max(1, nextDeckFadeDurationRef.current);
-              const progress = Math.max(0, Math.min(1, (t - nextDeckFadeStartAtRef.current) / fadeDur));
-              // Equal-power crossfade curve (smooth DJ energy without volume dip)
-              const outVol = Math.cos(progress * Math.PI * 0.5);
-              const inVol = Math.sin(progress * Math.PI * 0.5);
-              applyDeckGain('active', outVol);
-              applyDeckGain('next', inVol);
+              // Smooth 60fps equal-power volume ramp via requestAnimationFrame (zero choppy 250ms steps!)
+              cancelFadeRaf();
+              const runFadeFrame = (now: number) => {
+                if (!nextDeckStartedRef.current || !nextDeckRef.current || !audioRef.current) return;
+                const elapsed = now - nextDeckFadeStartAtRef.current;
+                const progress = Math.max(0, Math.min(1, elapsed / fadeMs));
+                const outVol = Math.cos(progress * Math.PI * 0.5);
+                const inVol = Math.sin(progress * Math.PI * 0.5);
+                applyDeckGain('active', outVol);
+                applyDeckGain('next', inVol);
 
-              if (progress >= 0.96 || remaining <= 0.35) {
-                // TRUE DUAL-DECK SWAP: promote already-playing nextDeck to activeDeck with 0ms stutter!
-                const oldDeck = audioRef.current!;
-                const newDeck = nextDeckRef.current;
-                const usedAutoMix = mode === 'automix';
-                const nextIdx = curIdx !== null && curIdx + 1 < curQueue.length ? curIdx + 1 : null;
+                if (progress >= 1) {
+                  nextDeckFadeRafRef.current = null;
+                  const oldDeck = audioRef.current;
+                  const newDeck = nextDeckRef.current;
+                  const nextIdx =
+                    capturedIdx !== null && capturedIdx + 1 < capturedQueue.length
+                      ? capturedIdx + 1
+                      : null;
 
-                if (nextIdx !== null && !newDeck.paused && newDeck.readyState >= 2) {
-                  // 1. Silence & clear the finished deck
-                  resetAudioElement(oldDeck);
-                  // 2. Swap deck & GainNode references in-place (newDeck NEVER pauses or reloads!)
-                  audioRef.current = newDeck;
-                  nextDeckRef.current = oldDeck;
-                  const oldGain = gainNodeRef.current;
-                  gainNodeRef.current = nextGainNodeRef.current;
-                  nextGainNodeRef.current = oldGain;
+                  if (nextIdx !== null && !newDeck.paused && newDeck.readyState >= 2) {
+                    resetAudioElement(oldDeck);
+                    audioRef.current = newDeck;
+                    nextDeckRef.current = oldDeck;
+                    const oldGain = gainNodeRef.current;
+                    gainNodeRef.current = nextGainNodeRef.current;
+                    nextGainNodeRef.current = oldGain;
 
-                  // 3. Reset transition flags & lock active deck at full volume 1.0
-                  nextDeckStartedRef.current = false;
-                  nextDeckVideoIdRef.current = null;
-                  nextDeckFadeDurationRef.current = 0;
-                  nextDeckFadeStartAtRef.current = 0;
-                  outroEnergyAvgRef.current = 0;
-                  outroEnergySamplesRef.current = 0;
-                  finishHandledRef.current = false;
-                  applyDeckGain('active', 1);
-                  applyDeckGain('next', 0);
-                  if (usedAutoMix) {
-                    tempoEaseUntilRef.current = Date.now() + 3000;
-                  } else {
-                    newDeck.playbackRate = rateRef.current;
+                    nextDeckStartedRef.current = false;
+                    nextDeckVideoIdRef.current = null;
+                    nextDeckFadeDurationRef.current = 0;
+                    nextDeckFadeStartAtRef.current = 0;
+                    outroEnergyAvgRef.current = 0;
+                    outroEnergySamplesRef.current = 0;
+                    finishHandledRef.current = false;
+                    applyDeckGain('active', 1);
+                    applyDeckGain('next', 0);
+                    if (capturedAutoMix) {
+                      tempoEaseUntilRef.current = Date.now() + 3000;
+                    } else {
+                      newDeck.playbackRate = rateRef.current;
+                    }
+
+                    const promotedTrack = capturedQueue[nextIdx];
+                    indexRef.current = nextIdx;
+                    setCurrentIndex(nextIdx);
+                    savedTimeRef.current = newDeck.currentTime || 0;
+                    setCurrentTime(savedTimeRef.current);
+                    const newDur =
+                      promotedTrack.duration > 0
+                        ? promotedTrack.duration
+                        : Number.isFinite(newDeck.duration) && newDeck.duration > 0
+                          ? newDeck.duration
+                          : 0;
+                    authoritativeDurationRef.current =
+                      promotedTrack.duration > 0 ? promotedTrack.duration : 0;
+                    setDuration(newDur);
+                    setIsPlaying(true);
+                    setIsLoading(false);
+                    setIsBuffering(false);
+                    isBufferingRef.current = false;
+                    syncMediaSessionMetadata(promotedTrack);
+                    syncMediaSessionPlaybackState(true);
+                    syncMediaSessionPosition(savedTimeRef.current, newDur, newDeck.playbackRate);
+                    recordPickedTrack(promotedTrack);
+                    prefetchUpcoming(capturedQueue, nextIdx);
+                    persistPlaybackSnapshot(true);
+                    setDeckEpoch((ep) => ep + 1);
+                    return;
                   }
 
-                  // 4. Sync React state, MediaSession & prefetch upcoming queue seamlessly
-                  const promotedTrack = curQueue[nextIdx];
-                  indexRef.current = nextIdx;
-                  setCurrentIndex(nextIdx);
-                  savedTimeRef.current = newDeck.currentTime || 0;
-                  setCurrentTime(savedTimeRef.current);
-                  const newDur =
-                    promotedTrack.duration > 0
-                      ? promotedTrack.duration
-                      : Number.isFinite(newDeck.duration) && newDeck.duration > 0
-                        ? newDeck.duration
-                        : 0;
-                  authoritativeDurationRef.current = promotedTrack.duration > 0 ? promotedTrack.duration : 0;
-                  setDuration(newDur);
-                  setIsPlaying(true);
-                  setIsLoading(false);
-                  setIsBuffering(false);
-                  isBufferingRef.current = false;
-                  syncMediaSessionMetadata(promotedTrack);
-                  syncMediaSessionPlaybackState(true);
-                  syncMediaSessionPosition(savedTimeRef.current, newDur, newDeck.playbackRate);
-                  recordPickedTrack(promotedTrack);
-                  prefetchUpcoming(curQueue, nextIdx);
-                  persistPlaybackSnapshot(true);
-                  setDeckEpoch((ep) => ep + 1);
+                  stopAndResetNextDeck();
+                  applyDeckGain('active', 1);
+                  handleTrackFinish();
                   return;
                 }
 
-                // Fallback if standby deck wasn't ready
-                stopAndResetNextDeck();
-                applyDeckGain('active', 1);
-                handleTrackFinish();
-                return;
-              }
-            } else {
+                nextDeckFadeRafRef.current = window.requestAnimationFrame(runFadeFrame);
+              };
+              nextDeckFadeRafRef.current = window.requestAnimationFrame(runFadeFrame);
+            } else if (!nextDeckStartedRef.current) {
               applyDeckGain('active', 1);
             }
           }
