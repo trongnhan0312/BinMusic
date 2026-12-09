@@ -14,7 +14,11 @@ import {
 } from 'lucide-react';
 import { useOffline } from '../context/OfflineContext';
 import { usePlayer } from '../context/PlayerContext';
-import { CROSSFADE_OPTIONS } from '../store/playerStore';
+import {
+  MAX_CROSSFADE_SECONDS,
+  MIN_CROSSFADE_SECONDS,
+  TransitionMode,
+} from '../store/playerStore';
 import {
   clearBackendCache,
   getApiBaseUrl,
@@ -47,7 +51,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onShowToast,
 }) => {
   const { records, totalStorageFormatted, removeAllDownloads } = useOffline();
-  const { crossfadeSeconds, setCrossfadeSeconds } = usePlayer();
+  const { transitionMode, crossfadeSeconds, setTransitionMode, setCrossfadeSeconds } = usePlayer();
 
   const [showLoginModal, setShowLoginModal] = useState(false);
 
@@ -416,30 +420,70 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           </div>
         </div>
 
-        {/* Supported Devices & Playback */}
+        {/* Song Transitions (Apple Music Style: Off / AutoMix / Crossfade 1-12s) */}
         <div className="settings-group">
-          <div className="settings-group-title">PHÁT NHẠC & HỖ TRỢ THIẾT BỊ</div>
+          <div className="settings-group-title">CHUYỂN TIẾP BÀI HÁT</div>
           <div className="card-block settings-card">
-            <div className="settings-toggle-row" style={{ flexWrap: 'wrap', gap: 10 }}>
-              <span style={{ fontSize: 14 }}>Hòa trộn chuyển bài (Crossfade)</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                {CROSSFADE_OPTIONS.map((sec) => (
+            <div style={{ padding: '12px 0 8px' }}>
+              <div className="segmented-control" style={{ gridTemplateColumns: 'repeat(3, 1fr)', marginBottom: 10 }}>
+                {(
+                  [
+                    { key: 'off', label: 'Tắt' },
+                    { key: 'automix', label: 'AutoMix' },
+                    { key: 'crossfade', label: 'Đan xen' },
+                  ] as Array<{ key: TransitionMode; label: string }>
+                ).map((opt) => (
                   <button
-                    key={sec}
+                    key={opt.key}
                     type="button"
-                    className={`filter-chip ${crossfadeSeconds === sec ? 'is-active' : ''}`}
-                    style={{ padding: '4px 10px', fontSize: 11.5 }}
+                    className={`segmented-btn ${transitionMode === opt.key ? 'is-active' : ''}`}
                     onClick={() => {
-                      setCrossfadeSeconds(sec);
-                      onShowToast(
-                        sec > 0 ? `Hòa trộn chuyển bài: ${sec} giây` : 'Đã tắt hòa trộn chuyển bài'
-                      );
+                      setTransitionMode(opt.key);
+                      if (opt.key === 'automix') {
+                        onShowToast('Đã bật AutoMix — Chuyển tiếp thông minh kiểu DJ');
+                      } else if (opt.key === 'crossfade') {
+                        onShowToast(`Đã bật Đan xen (${crossfadeSeconds} giây)`);
+                      } else {
+                        onShowToast('Đã tắt chuyển tiếp bài hát');
+                      }
                     }}
                   >
-                    {sec === 0 ? 'Tắt' : `${sec}s`}
+                    {opt.label}
                   </button>
                 ))}
               </div>
+
+              <p className="settings-footnote" style={{ marginBottom: transitionMode === 'crossfade' ? 12 : 2 }}>
+                {transitionMode === 'automix'
+                  ? 'AutoMix: Chuyển tiếp thông minh kiểu DJ — tự nhận diện outro cuối bài và khớp nhẹ nhịp để nối bài liền mạch.'
+                  : transitionMode === 'crossfade'
+                    ? 'Đan xen (Crossfade): Giảm dần âm lượng bài đang phát và tăng dần âm lượng bài kế tiếp mượt mà.'
+                    : 'Phát hết bài hiện tại rồi mới chuyển sang bài tiếp theo.'}
+              </p>
+
+              {transitionMode === 'crossfade' && (
+                <div className="crossfade-slider-wrap">
+                  <div className="crossfade-slider-head">
+                    <span>Thời gian đan xen</span>
+                    <strong className="accent-text">{crossfadeSeconds} giây</strong>
+                  </div>
+                  <input
+                    type="range"
+                    className="bin-range-slider"
+                    min={MIN_CROSSFADE_SECONDS}
+                    max={MAX_CROSSFADE_SECONDS}
+                    step={1}
+                    value={crossfadeSeconds}
+                    onChange={(e) => setCrossfadeSeconds(Number(e.target.value))}
+                    aria-label="Thời gian đan xen từ 1 đến 12 giây"
+                  />
+                  <div className="crossfade-slider-scale">
+                    <span>{MIN_CROSSFADE_SECONDS}s</span>
+                    <span>6s</span>
+                    <span>{MAX_CROSSFADE_SECONDS}s</span>
+                  </div>
+                </div>
+              )}
             </div>
             <div className="settings-divider" />
             <div className="settings-toggle-row">

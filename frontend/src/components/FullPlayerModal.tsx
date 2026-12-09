@@ -60,6 +60,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     playbackRate,
     qualityMode,
     audioQuality,
+    transitionMode,
     crossfadeSeconds,
     sleepTimerRemaining,
     stopAfterCurrentTrack,
@@ -71,7 +72,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     cycleRepeatMode,
     setPlaybackRate,
     cycleQualityMode,
-    cycleCrossfadeSeconds,
+    cycleTransitionMode,
     setSleepTimer,
     setSleepTimerEndOfTrack,
     cancelSleepTimer,
@@ -480,7 +481,12 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 
   const repeatLabel =
     repeatMode === 'off' ? 'Tắt lặp' : repeatMode === 'all' ? 'Lặp tất' : 'Lặp 1';
-  const crossfadeLabel = crossfadeSeconds > 0 ? `Mix ${crossfadeSeconds}s` : 'Tắt mix';
+  const transitionLabel =
+    transitionMode === 'automix'
+      ? 'AutoMix'
+      : transitionMode === 'crossfade'
+        ? `Đan xen ${crossfadeSeconds}s`
+        : 'Tắt mix';
 
   const formatSpeed = (rate: number) => `${Number.isInteger(rate) ? rate.toFixed(0) : rate}x`;
 
@@ -744,21 +750,27 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 
           <button
             type="button"
-            className={`fp-pill-btn lg-pill ${crossfadeSeconds > 0 ? 'is-active lg-active' : ''}`}
+            className={`fp-pill-btn lg-pill ${transitionMode !== 'off' ? 'is-active lg-active' : ''}`}
             onClick={() => {
-              const order = [6, 9, 12, 0, 3];
-              const nextSec = order[(order.indexOf(crossfadeSeconds) + 1) % order.length];
-              cycleCrossfadeSeconds();
-              onShowToast(
-                nextSec > 0
-                  ? `Hòa trộn chuyển bài: ${nextSec} giây`
-                  : 'Đã tắt hòa trộn chuyển bài'
-              );
+              const nextMode =
+                transitionMode === 'automix'
+                  ? 'crossfade'
+                  : transitionMode === 'crossfade'
+                    ? 'off'
+                    : 'automix';
+              cycleTransitionMode();
+              if (nextMode === 'automix') {
+                onShowToast('AutoMix — Chuyển tiếp thông minh kiểu DJ');
+              } else if (nextMode === 'crossfade') {
+                onShowToast(`Đan xen (Crossfade) — ${crossfadeSeconds} giây`);
+              } else {
+                onShowToast('Đã tắt hòa trộn chuyển bài');
+              }
             }}
-            aria-label="Hòa trộn chuyển bài (Crossfade)"
+            aria-label="Chuyển tiếp bài hát (AutoMix / Đan xen / Tắt)"
           >
             <AudioWaveform size={13} className="shrink-0" />
-            <span>{crossfadeLabel}</span>
+            <span>{transitionLabel}</span>
           </button>
 
           <button

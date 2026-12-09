@@ -10,18 +10,21 @@ import { getOfflineBlobUrl, hasOfflineTrackSync } from '../services/offlineStore
 import {
   AUTO_DOWNGRADE_STALL_MS,
   AudioErrorGuard,
-  CrossfadeSeconds,
   PERSIST_INTERVAL_MS,
   SKIP_DEBOUNCE_MS,
   STALL_RECOVERY_DELAY_MS,
+  TransitionMode,
+  clampCrossfadeSeconds,
   clearPersistedPlaybackState,
   detectNetworkQuality,
   formatAudioErrorMessage,
   getNetworkConnection,
-  getNextCrossfadeSeconds,
+  getNextTransitionMode,
   getStoredAudioQuality,
   getStoredAudioQualityMode,
   getStoredCrossfadeSeconds,
+  getStoredTransitionMode,
+  isIOSHardwareVolumeLocked,
   loadPersistedPlaybackState,
   prefetchUpcomingQueueTracks,
   resetAudioElement,
@@ -29,6 +32,7 @@ import {
   setStoredAudioQuality,
   setStoredAudioQualityMode,
   setStoredCrossfadeSeconds,
+  setStoredTransitionMode,
 } from '../store/playerStore';
 import { AudioQuality, AudioQualityMode, RepeatMode, Track } from '../types/music';
 import { getThumbnailFallback } from '../utils/time';
@@ -47,7 +51,8 @@ interface PlayerContextValue {
   playbackRate: number;
   qualityMode: AudioQualityMode;
   audioQuality: AudioQuality;
-  crossfadeSeconds: CrossfadeSeconds;
+  transitionMode: TransitionMode;
+  crossfadeSeconds: number;
   isRadioMode: boolean;
   isFetchingRadio: boolean;
   sleepTimerRemaining: number | null;
@@ -74,8 +79,9 @@ interface PlayerContextValue {
   cycleQualityMode: () => void;
   setAudioQuality: (quality: AudioQuality) => void;
   toggleAudioQuality: () => void;
-  setCrossfadeSeconds: (seconds: CrossfadeSeconds) => void;
-  cycleCrossfadeSeconds: () => void;
+  setTransitionMode: (mode: TransitionMode) => void;
+  cycleTransitionMode: () => void;
+  setCrossfadeSeconds: (seconds: number) => void;
   setSleepTimer: (minutes: number) => void;
   setSleepTimerEndOfTrack: () => void;
   cancelSleepTimer: () => void;
@@ -123,33 +129,67 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setStoredAudioQuality(q);
     return q;
   });
-  const [crossfadeSeconds, setCrossfadeSecondsState] = useState<CrossfadeSeconds>(() =>
+  const [transitionMode, setTransitionModeState] = useState<TransitionMode>(() =>
+    getStoredTransitionMode()
+  );
+  const [crossfadeSeconds, setCrossfadeSecondsState] = useState<number>(() =>
     getStoredCrossfadeSeconds()
   );
 
   // Persistent single HTMLAudioElement for reliable iOS Safari background playback
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const nextDeckRef = useRef<HTMLAudioElement | null>(null);
+  const nextDeckVideoIdRef = useRef<string | null>(null);
+  const nextDeckStartedRef = useRef(false);
+  const nextDeckFadeDurationRef = useRef(0);
+  const nextDeckFadeStartAtRef = useRef(0);
+  const nextDeckTempoNudgeRef = useRef(1);
+  const outroEnergyAvgRef = useRef(0);
+  const outroEnergySamplesRef = useRef(0);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
   const corsDisabledRef = useRef(false);
-  const crossfadeSecondsRef = useRef<CrossfadeSeconds>(crossfadeSeconds);
+  const transitionModeRef = useRef<TransitionMode>(transitionMode);
+  const crossfadeSecondsRef = useRef<number>(crossfadeSeconds);
   const crossfadeIncomingRef = useRef(false);
+  const tempoEaseUntilRef = useRef(0);
+  const iosVolumeLockedRef = useRef<boolean>(isIOSHardwareVolumeLocked());
+
+  transitionModeRef.current = transitionMode;
   crossfadeSecondsRef.current = crossfadeSeconds;
 
+  const stopAndResetNextDeck = useCallback(() => {
+    nextDeckStartedRef.current = false;
+    nextDeckVideoIdRef.current = null;
+    nextDeckFadeDurationRef.current = 0;
+    nextDeckFadeStartAtRef.current = 0;
+    nextDeckTempoNudgeRef.current = 1;
+    outroEnergyAvgRef.current = 0;
+    outroEnergySamplesRef.current = 0;
+    if (nextDeckRef.current) {
+      resetAudioElement(nextDeckRef.current);
+      try {
+        nextDeckRef.current.volume = 0;
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
   const applyOutputGain = useCallback((level: number) => {
-    const clamped = Math.max(0.02, Math.min(1, level));
+    const clamped = Math.max(0.0, Math.min(1, level));
     const gain = gainNodeRef.current;
     const ctx = audioCtxRef.current;
     if (gain && ctx) {
       try {
-        gain.gain.setTargetAtTime(clamped, ctx.currentTime, 0.04);
+        gain.gain.setTargetAtTime(Math.max(0.001, clamped), ctx.currentTime, 0.04);
       } catch {
-        gain.gain.value = clamped;
+        gain.gain.value = Math.max(0.001, clamped);
       }
     }
-    if (audioRef.current) {
+    if (audioRef.current && !iosVolumeLockedRef.current) {
       try {
         audioRef.current.volume = clamped;
       } catch {
@@ -158,22 +198,30 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, []);
 
-  const setCrossfadeSeconds = useCallback(
-    (seconds: CrossfadeSeconds) => {
-      crossfadeSecondsRef.current = seconds;
-      setCrossfadeSecondsState(seconds);
-      setStoredCrossfadeSeconds(seconds);
-      if (seconds === 0) {
+  const setTransitionMode = useCallback(
+    (mode: TransitionMode) => {
+      transitionModeRef.current = mode;
+      setTransitionModeState(mode);
+      setStoredTransitionMode(mode);
+      if (mode === 'off') {
         crossfadeIncomingRef.current = false;
+        stopAndResetNextDeck();
         applyOutputGain(1);
       }
     },
-    [applyOutputGain]
+    [applyOutputGain, stopAndResetNextDeck]
   );
 
-  const cycleCrossfadeSeconds = useCallback(() => {
-    setCrossfadeSeconds(getNextCrossfadeSeconds(crossfadeSecondsRef.current));
-  }, [setCrossfadeSeconds]);
+  const cycleTransitionMode = useCallback(() => {
+    setTransitionMode(getNextTransitionMode(transitionModeRef.current));
+  }, [setTransitionMode]);
+
+  const setCrossfadeSeconds = useCallback((seconds: number) => {
+    const clamped = clampCrossfadeSeconds(seconds);
+    crossfadeSecondsRef.current = clamped;
+    setCrossfadeSecondsState(clamped);
+    setStoredCrossfadeSeconds(clamped);
+  }, []);
 
   if (!audioRef.current && typeof Audio !== 'undefined') {
     const audio = new Audio();
@@ -870,6 +918,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       activeBlobUrlRef.current = null;
     }
     resetAudioElement(audioRef.current);
+    stopAndResetNextDeck();
+    applyOutputGain(1);
     clearPersistedPlaybackState();
     queueRef.current = [];
     indexRef.current = null;
@@ -977,6 +1027,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (audio) {
       audio.pause();
     }
+    stopAndResetNextDeck();
+    applyOutputGain(1);
     setIsPlaying(false);
     syncMediaSessionPlaybackState(false);
     persistPlaybackSnapshot(false);
@@ -1409,36 +1461,177 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           persistPlaybackSnapshot(true);
         }
 
-        // Guard against overshooting authoritative duration + smooth Crossfade / AutoMix transition
+        // Guard against overshooting authoritative duration + Apple Music AutoMix / 1-12s Crossfade engine
         const authDur = authoritativeDurationRef.current;
         const rawDur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
         const effectiveDur = authDur > 1 && (rawDur <= 0 || rawDur > authDur + 5) ? authDur : rawDur;
-        const cf = crossfadeSecondsRef.current;
+        const mode = transitionModeRef.current;
+        const cfSec = clampCrossfadeSeconds(crossfadeSecondsRef.current);
+        const curIdx = indexRef.current;
+        const curQueue = queueRef.current;
+        const upcomingTrack =
+          curIdx !== null && curIdx + 1 < curQueue.length ? curQueue[curIdx + 1] : null;
 
-        if (cf > 0 && repeatRef.current !== 'one' && effectiveDur > cf + 6) {
+        // Smoothly ease DJ playbackRate back to user's target playbackRate over first 3s of incoming track
+        if (tempoEaseUntilRef.current > 0) {
+          const nowMs = Date.now();
+          if (nowMs >= tempoEaseUntilRef.current) {
+            tempoEaseUntilRef.current = 0;
+            audio.playbackRate = rateRef.current;
+          } else {
+            const leftRatio = (tempoEaseUntilRef.current - nowMs) / 3000;
+            const startNudge = nextDeckTempoNudgeRef.current;
+            const blended = rateRef.current * (1 + (startNudge - 1) * leftRatio);
+            audio.playbackRate = Math.max(0.95, Math.min(1.05, blended));
+          }
+        }
+
+        if (
+          mode !== 'off' &&
+          repeatRef.current !== 'one' &&
+          upcomingTrack &&
+          effectiveDur > 16
+        ) {
           const remaining = effectiveDur - t;
-          const fadeInDur = Math.min(2.6, cf * 0.45);
-          if (crossfadeIncomingRef.current && t < fadeInDur) {
-            applyOutputGain(0.14 + (t / fadeInDur) * 0.86);
-          } else if (remaining <= cf && remaining > 0) {
-            crossfadeIncomingRef.current = false;
-            const ratio = Math.max(0, Math.min(1, remaining / cf));
-            applyOutputGain(Math.max(0.05, Math.pow(ratio, 1.35)));
-            if (remaining <= Math.min(1.1, cf * 0.22) && !audio.paused) {
-              crossfadeIncomingRef.current = true;
+
+          // Step A: Preload nextDeck (or prefetch stream on iOS) when ~20s remaining
+          if (remaining <= 20 && remaining > 1.5 && nextDeckVideoIdRef.current !== upcomingTrack.videoID) {
+            nextDeckVideoIdRef.current = upcomingTrack.videoID;
+            prefetchUpcomingQueueTracks(curQueue, curIdx!, audioQualityRef.current);
+            if (!iosVolumeLockedRef.current && typeof Audio !== 'undefined') {
+              if (!nextDeckRef.current) {
+                const deck = new Audio();
+                deck.preload = 'auto';
+                deck.setAttribute('playsinline', 'true');
+                nextDeckRef.current = deck;
+              }
+              const deck = nextDeckRef.current;
+              try {
+                deck.pause();
+                deck.volume = 0;
+                deck.src = getAudioStreamProxyUrl(upcomingTrack.videoID, {
+                  quality: audioQualityRef.current,
+                });
+                deck.load();
+              } catch {
+                // ignore preload errors
+              }
+            }
+          }
+
+          // Step B: iOS Safari / CarPlay safety (hardware volume locked at 1.0 -> clean Gapless at 0.3s, never clip)
+          if (iosVolumeLockedRef.current) {
+            if (remaining <= 0.35 && !audio.paused) {
+              stopAndResetNextDeck();
               handleTrackFinish();
               return;
             }
           } else {
-            crossfadeIncomingRef.current = false;
-            applyOutputGain(1);
+            // Desktop / Android: Full Dual-Deck AutoMix (DJ smart outro + tempo nudge) or 1-12s Crossfade
+            let shouldStartBlend = false;
+            let blendDuration = cfSec;
+
+            if (mode === 'automix') {
+              // Sample outro energy in the final 12 seconds to find natural low-energy DJ mix point
+              if (remaining <= 12 && analyserRef.current) {
+                const bins = new Uint8Array(analyserRef.current.frequencyBinCount);
+                analyserRef.current.getByteFrequencyData(bins);
+                let sum = 0;
+                const count = Math.min(48, bins.length);
+                for (let i = 1; i < count; i++) sum += bins[i];
+                const energy = count > 1 ? sum / ((count - 1) * 255) : 0;
+                outroEnergySamplesRef.current += 1;
+                outroEnergyAvgRef.current =
+                  outroEnergySamplesRef.current === 1
+                    ? energy
+                    : outroEnergyAvgRef.current * 0.88 + energy * 0.12;
+
+                const isOutroDip =
+                  outroEnergySamplesRef.current >= 4 &&
+                  outroEnergyAvgRef.current > 0.05 &&
+                  energy < outroEnergyAvgRef.current * 0.48;
+
+                if (remaining <= 7 && remaining >= 3 && isOutroDip) {
+                  shouldStartBlend = true;
+                  blendDuration = Math.max(3, Math.min(7, remaining));
+                }
+              }
+              // Optimal default DJ blend window (3-7s based on track length)
+              const defaultAutoMixSec = effectiveDur > 210 ? 6 : effectiveDur > 120 ? 4.5 : 3;
+              if (!shouldStartBlend && remaining <= defaultAutoMixSec) {
+                shouldStartBlend = true;
+                blendDuration = defaultAutoMixSec;
+              }
+            } else if (mode === 'crossfade') {
+              const safeCf = Math.min(cfSec, Math.max(1, effectiveDur - 6));
+              if (remaining <= safeCf) {
+                shouldStartBlend = true;
+                blendDuration = safeCf;
+              }
+            }
+
+            if (shouldStartBlend && !nextDeckStartedRef.current && nextDeckRef.current) {
+              nextDeckStartedRef.current = true;
+              nextDeckFadeDurationRef.current = Math.max(1, blendDuration);
+              nextDeckFadeStartAtRef.current = t;
+              const deck = nextDeckRef.current;
+              const djNudge = mode === 'automix' ? 1.02 : 1.0;
+              nextDeckTempoNudgeRef.current = djNudge;
+              try {
+                deck.currentTime = 0;
+                deck.volume = 0.02;
+                deck.playbackRate = rateRef.current * djNudge;
+                void deck.play().catch(() => {});
+              } catch {
+                // fallback if deck play blocked
+              }
+            }
+
+            if (nextDeckStartedRef.current && nextDeckRef.current) {
+              const fadeDur = Math.max(1, nextDeckFadeDurationRef.current);
+              const progress = Math.max(0, Math.min(1, (t - nextDeckFadeStartAtRef.current) / fadeDur));
+              // Equal-power crossfade curve (smooth DJ energy without volume dip)
+              const outVol = Math.cos(progress * Math.PI * 0.5);
+              const inVol = Math.sin(progress * Math.PI * 0.5);
+              applyOutputGain(outVol);
+              try {
+                nextDeckRef.current.volume = Math.max(0, Math.min(1, inVol));
+              } catch {
+                // ignore
+              }
+
+              if (progress >= 0.96 || remaining <= 0.35) {
+                const carryPos =
+                  Number.isFinite(nextDeckRef.current.currentTime) &&
+                  nextDeckRef.current.currentTime > 0.2
+                    ? nextDeckRef.current.currentTime
+                    : 0;
+                const usedAutoMix = mode === 'automix';
+                stopAndResetNextDeck();
+                applyOutputGain(1);
+                if (usedAutoMix) {
+                  tempoEaseUntilRef.current = Date.now() + 3000;
+                }
+                if (curIdx !== null && curIdx + 1 < curQueue.length) {
+                  playTrackAt(curIdx + 1, curQueue, false, carryPos, 0);
+                } else {
+                  handleTrackFinish();
+                }
+                return;
+              }
+            } else {
+              applyOutputGain(1);
+            }
           }
         } else {
-          crossfadeIncomingRef.current = false;
+          if (nextDeckStartedRef.current) {
+            stopAndResetNextDeck();
+          }
           applyOutputGain(1);
         }
 
         if (authDur > 1 && t >= authDur - 0.35 && !audio.paused) {
+          stopAndResetNextDeck();
           handleTrackFinish();
           return;
         }
@@ -1708,6 +1901,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         playbackRate,
         qualityMode,
         audioQuality,
+        transitionMode,
         crossfadeSeconds,
         isRadioMode,
         isFetchingRadio,
@@ -1735,8 +1929,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         cycleQualityMode,
         setAudioQuality,
         toggleAudioQuality,
+        setTransitionMode,
+        cycleTransitionMode,
         setCrossfadeSeconds,
-        cycleCrossfadeSeconds,
         setSleepTimer,
         setSleepTimerEndOfTrack,
         cancelSleepTimer,

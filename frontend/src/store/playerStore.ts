@@ -226,17 +226,52 @@ export function prefetchUpcomingQueueTracks(
   }
 }
 
-export const CROSSFADE_OPTIONS = [0, 3, 6, 9, 12] as const;
-export type CrossfadeSeconds = (typeof CROSSFADE_OPTIONS)[number];
+export type TransitionMode = 'automix' | 'crossfade' | 'off';
+
+const TRANSITION_MODE_KEY = 'binmusic_transition_mode';
 const CROSSFADE_STORAGE_KEY = 'binmusic_crossfade_seconds';
 
-export function getStoredCrossfadeSeconds(): CrossfadeSeconds {
+export const MIN_CROSSFADE_SECONDS = 1;
+export const MAX_CROSSFADE_SECONDS = 12;
+
+export function clampCrossfadeSeconds(seconds: number): number {
+  const rounded = Math.round(Number(seconds) || 6);
+  return Math.max(MIN_CROSSFADE_SECONDS, Math.min(MAX_CROSSFADE_SECONDS, rounded));
+}
+
+export function getStoredTransitionMode(): TransitionMode {
+  try {
+    const raw = localStorage.getItem(TRANSITION_MODE_KEY)?.trim().toLowerCase();
+    if (raw === 'automix' || raw === 'crossfade' || raw === 'off') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'automix';
+}
+
+export function setStoredTransitionMode(mode: TransitionMode): void {
+  try {
+    localStorage.setItem(TRANSITION_MODE_KEY, mode);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getNextTransitionMode(current: TransitionMode): TransitionMode {
+  if (current === 'automix') return 'crossfade';
+  if (current === 'crossfade') return 'off';
+  return 'automix';
+}
+
+export function getStoredCrossfadeSeconds(): number {
   try {
     const raw = localStorage.getItem(CROSSFADE_STORAGE_KEY);
     if (raw === null) return 6;
     const parsed = Number(raw);
-    if ((CROSSFADE_OPTIONS as readonly number[]).includes(parsed)) {
-      return parsed as CrossfadeSeconds;
+    if (Number.isFinite(parsed) && parsed >= MIN_CROSSFADE_SECONDS && parsed <= MAX_CROSSFADE_SECONDS) {
+      return Math.round(parsed);
     }
   } catch {
     // ignore storage errors
@@ -244,16 +279,21 @@ export function getStoredCrossfadeSeconds(): CrossfadeSeconds {
   return 6;
 }
 
-export function setStoredCrossfadeSeconds(seconds: CrossfadeSeconds): void {
+export function setStoredCrossfadeSeconds(seconds: number): void {
   try {
-    localStorage.setItem(CROSSFADE_STORAGE_KEY, String(seconds));
+    localStorage.setItem(CROSSFADE_STORAGE_KEY, String(clampCrossfadeSeconds(seconds)));
   } catch {
     // ignore storage errors
   }
 }
 
-export function getNextCrossfadeSeconds(current: CrossfadeSeconds): CrossfadeSeconds {
-  const order: CrossfadeSeconds[] = [6, 9, 12, 0, 3];
-  const idx = order.indexOf(current);
-  return order[(idx + 1) % order.length];
+/**
+ * Detects iOS / iPadOS devices where HTMLAudioElement.volume is hardware-locked to 1.0.
+ */
+export function isIOSHardwareVolumeLocked(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  if (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) return true;
+  return false;
 }
