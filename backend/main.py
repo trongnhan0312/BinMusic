@@ -896,8 +896,20 @@ async def api_lyrics(
     title: str = Query(..., min_length=1),
     artist: str = Query(""),
     duration: float = Query(0.0),
+    v: Optional[str] = Query(None),
 ) -> dict:
-    result = await fetch_lyrics(title=title, artist=artist, duration=duration)
+    result = await fetch_lyrics(title=title, artist=artist, duration=duration, video_id=v)
+    return {"lyrics": result}
+
+
+@protected_router.get("/lyrics/{video_id}")
+async def api_lyrics_by_video(
+    video_id: str,
+    title: str = Query(..., min_length=1),
+    artist: str = Query(""),
+    duration: float = Query(0.0),
+) -> dict:
+    result = await fetch_lyrics(title=title, artist=artist, duration=duration, video_id=video_id)
     return {"lyrics": result}
 
 

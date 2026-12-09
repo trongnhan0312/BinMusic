@@ -69,8 +69,15 @@ export interface LyricLine {
   words: LyricWord[];
 }
 
+export type LyricsMode = 'synced' | 'plain' | 'none';
+
 export interface TrackLyrics {
+  type?: LyricsMode;
   lines: LyricLine[];
+  plainLyrics?: string;
   isSynced: boolean;
   source: string;
+  isRemix?: boolean;
+  note?: string;
+  reason?: string;
 }

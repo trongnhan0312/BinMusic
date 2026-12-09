@@ -507,7 +507,9 @@ export async function fetchTrackLyrics(track: Track): Promise<TrackLyrics | null
     artist: track.channelName,
     duration: String(track.duration || 0),
   });
-  const data = await fetchJson<{ lyrics: TrackLyrics | null }>(`/lyrics?${params.toString()}`);
+  const data = await fetchJson<{ lyrics: TrackLyrics | null }>(
+    `/lyrics/${encodeURIComponent(track.videoID)}?${params.toString()}`
+  );
   return data.lyrics ?? null;
 }
 

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Loader2, Minus, Plus, Quote } from 'lucide-react';
+import { Loader2, Music2, Quote } from 'lucide-react';
 import { fetchTrackLyrics } from '../services/api';
 import { Track, TrackLyrics } from '../types/music';
 
@@ -11,19 +11,6 @@ interface LyricsPanelProps {
   audioDuration?: number;
   playbackRate: number;
   onSeek: (time: number) => void;
-}
-
-const LYRIC_OFFSET_PREFIX = 'binmusic_lyric_offset_';
-
-function readLyricOffset(videoID: string): number {
-  try {
-    const raw = localStorage.getItem(`${LYRIC_OFFSET_PREFIX}${videoID}`);
-    if (!raw) return 0;
-    const val = Number(raw);
-    return Number.isFinite(val) ? val : 0;
-  } catch {
-    return 0;
-  }
 }
 
 export const LyricsPanel: React.FC<LyricsPanelProps> = ({
@@ -38,14 +25,16 @@ export const LyricsPanel: React.FC<LyricsPanelProps> = ({
   const [lyrics, setLyrics] = useState<TrackLyrics | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [smoothTime, setSmoothTime] = useState(currentTime);
-  const [syncOffset, setSyncOffset] = useState<number>(() => readLyricOffset(track.videoID));
 
   const lastSyncRef = useRef({ time: currentTime, stamp: performance.now() });
   const lineRefs = useRef<Record<number, HTMLButtonElement | null>>({});
 
-  useEffect(() => {
-    setSyncOffset(readLyricOffset(track.videoID));
-  }, [track.videoID]);
+  const resolvedMode: 'synced' | 'plain' | 'none' = useMemo(() => {
+    if (!lyrics) return 'none';
+    if (lyrics.type === 'none' || lyrics.lines.length === 0) return 'none';
+    if (lyrics.type === 'plain' || !lyrics.isSynced) return 'plain';
+    return 'synced';
+  }, [lyrics]);
 
   useEffect(() => {
     lastSyncRef.current = { time: currentTime, stamp: performance.now() };
@@ -53,13 +42,13 @@ export const LyricsPanel: React.FC<LyricsPanelProps> = ({
   }, [currentTime, isPlaying, isAudioLoading]);
 
   useEffect(() => {
-    if (!isPlaying || isAudioLoading) return;
+    if (resolvedMode !== 'synced' || !isPlaying || isAudioLoading) return;
     const id = window.setInterval(() => {
       const elapsed = Math.min(0.25, (performance.now() - lastSyncRef.current.stamp) / 1000);
       setSmoothTime(lastSyncRef.current.time + elapsed * playbackRate);
     }, 60);
     return () => window.clearInterval(id);
-  }, [isPlaying, isAudioLoading, playbackRate]);
+  }, [resolvedMode, isPlaying, isAudioLoading, playbackRate]);
 
   const queryDuration = track.duration > 0 ? track.duration : Math.round(audioDuration);
 
@@ -82,46 +71,27 @@ export const LyricsPanel: React.FC<LyricsPanelProps> = ({
     };
   }, [track.videoID, track.title, track.channelName, queryDuration]);
 
-  const effectiveTime = Math.max(0, smoothTime + syncOffset);
-
   const activeIndex = useMemo(() => {
-    if (!lyrics || !lyrics.isSynced) return -1;
+    if (resolvedMode !== 'synced' || !lyrics) return -1;
     let matched = -1;
     for (let i = 0; i < lyrics.lines.length; i++) {
       const lineTime = lyrics.lines[i].time;
-      if (lineTime !== null && lineTime <= effectiveTime) {
+      if (lineTime !== null && lineTime <= smoothTime) {
         matched = i;
       } else {
         break;
       }
     }
     return matched;
-  }, [lyrics, effectiveTime]);
+  }, [resolvedMode, lyrics, smoothTime]);
 
   useEffect(() => {
-    if (activeIndex < 0) return;
+    if (resolvedMode !== 'synced' || activeIndex < 0) return;
     const el = lineRefs.current[activeIndex];
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-  }, [activeIndex]);
-
-  const updateOffset = (delta: number) => {
-    setSyncOffset((prev) => {
-      const next = delta === 0 ? 0 : Math.round((prev + delta) * 10) / 10;
-      const clamped = Math.max(-30, Math.min(30, next));
-      try {
-        if (clamped === 0) {
-          localStorage.removeItem(`${LYRIC_OFFSET_PREFIX}${track.videoID}`);
-        } else {
-          localStorage.setItem(`${LYRIC_OFFSET_PREFIX}${track.videoID}`, String(clamped));
-        }
-      } catch {
-        // ignore
-      }
-      return clamped;
-    });
-  };
+  }, [resolvedMode, activeIndex]);
 
   if (isLoading) {
     return (
@@ -132,11 +102,58 @@ export const LyricsPanel: React.FC<LyricsPanelProps> = ({
     );
   }
 
-  if (!lyrics || lyrics.lines.length === 0) {
+  if (resolvedMode === 'none' || !lyrics) {
     return (
       <div className="lyrics-empty">
         <Quote size={34} className="muted-icon" />
-        <p>Chưa có lời cho bài hát này</p>
+        <p>{lyrics?.reason || 'Chưa có lời cho bài hát này'}</p>
+      </div>
+    );
+  }
+
+  if (resolvedMode === 'plain') {
+    const plainNote =
+      lyrics.note ||
+      (lyrics.isRemix ? 'Bản phối Remix — hiển thị lời bài hát' : 'Hiển thị lời bài hát');
+
+    return (
+      <div className="lyrics-scroll">
+        <div className="lyrics-list" style={{ gap: 14, paddingTop: 18 }}>
+          <div
+            className="lyrics-source"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              alignSelf: 'flex-start',
+              padding: '5px 11px',
+              borderRadius: 999,
+              background: 'rgba(255, 255, 255, 0.08)',
+              border: '1px solid rgba(255, 255, 255, 0.12)',
+              color: 'rgba(255, 255, 255, 0.78)',
+              fontSize: 11.5,
+              fontWeight: 600,
+              marginBottom: 4,
+            }}
+          >
+            <Music2 size={12} className="accent-text" />
+            <span>{plainNote}</span>
+          </div>
+
+          {lyrics.lines.map((line) => (
+            <p
+              key={line.id}
+              className="lyric-line is-plain"
+              style={{ margin: 0, fontSize: 17.5, lineHeight: 1.55 }}
+            >
+              {line.text}
+            </p>
+          ))}
+
+          <div className="lyrics-footer">
+            <div className="lyrics-source">Nguồn: {lyrics.source}</div>
+          </div>
+        </div>
       </div>
     );
   }
@@ -145,8 +162,8 @@ export const LyricsPanel: React.FC<LyricsPanelProps> = ({
     <div className="lyrics-scroll">
       <div className="lyrics-list">
         {lyrics.lines.map((line, index) => {
-          const isActive = lyrics.isSynced && index === activeIndex;
-          const isPast = lyrics.isSynced && activeIndex >= 0 && index < activeIndex;
+          const isActive = index === activeIndex;
+          const isPast = activeIndex >= 0 && index < activeIndex;
 
           return (
             <button
@@ -155,12 +172,10 @@ export const LyricsPanel: React.FC<LyricsPanelProps> = ({
               ref={(el) => {
                 lineRefs.current[index] = el;
               }}
-              className={`lyric-line ${isActive ? 'is-active' : ''} ${isPast ? 'is-past' : ''} ${
-                !lyrics.isSynced ? 'is-plain' : ''
-              }`}
+              className={`lyric-line ${isActive ? 'is-active' : ''} ${isPast ? 'is-past' : ''}`}
               onClick={() => {
                 if (line.time !== null) {
-                  onSeek(Math.max(0, line.time - syncOffset));
+                  onSeek(Math.max(0, line.time));
                 }
               }}
             >
@@ -168,9 +183,9 @@ export const LyricsPanel: React.FC<LyricsPanelProps> = ({
                 <span className="lyric-words">
                   {line.words.map((w, wIdx) => {
                     const cls =
-                      effectiveTime >= w.endTime
+                      smoothTime >= w.endTime
                         ? 'word-done'
-                        : effectiveTime >= w.startTime
+                        : smoothTime >= w.startTime
                           ? 'word-active'
                           : 'word-upcoming';
                     return (
@@ -190,39 +205,8 @@ export const LyricsPanel: React.FC<LyricsPanelProps> = ({
 
         <div className="lyrics-footer">
           <div className="lyrics-source">
-            Nguồn: {lyrics.source}
-            {lyrics.isSynced ? ' • Chạm vào dòng lời để tua' : ''}
+            Nguồn: {lyrics.source} • Chạm vào dòng lời để tua
           </div>
-          {lyrics.isSynced && (
-            <div className="lyrics-sync-bar">
-              <button
-                type="button"
-                className="lyrics-sync-btn"
-                onClick={() => updateOffset(-0.5)}
-                title="Làm lời chậm hơn 0.5 giây"
-              >
-                <Minus size={12} />
-                <span>0.5s</span>
-              </button>
-              <button
-                type="button"
-                className="lyrics-sync-reset"
-                onClick={() => updateOffset(0)}
-                title="Đặt lại đồng bộ lời"
-              >
-                {syncOffset === 0 ? 'Khớp chuẩn' : `Lệch ${syncOffset > 0 ? '+' : ''}${syncOffset}s`}
-              </button>
-              <button
-                type="button"
-                className="lyrics-sync-btn"
-                onClick={() => updateOffset(0.5)}
-                title="Làm lời nhanh hơn 0.5 giây"
-              >
-                <Plus size={12} />
-                <span>0.5s</span>
-              </button>
-            </div>
-          )}
         </div>
       </div>
     </div>
