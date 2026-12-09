@@ -180,6 +180,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 
     const tick = (now: number) => {
       let targetIntensity = 0;
+      let maxScaleDelta = 0.1;
 
       if (useLiveAnalyser && analyser && freqData) {
         analyser.getByteFrequencyData(freqData);
@@ -202,47 +203,46 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
           targetIntensity = 0;
         } else {
           silentFrames = 0;
-          // Rolling baseline + transient flux detection (spike above moving average + frame-to-frame attack)
-          const spike = Math.max(0, bassEnergy - avgBass * 1.08);
+          // Higher sensitivity baseline (1.015) + amplified transient flux for crisp kick punches
+          const spike = Math.max(0, bassEnergy - avgBass * 1.015);
           const delta = Math.max(0, bassEnergy - prevBass);
-          avgBass = avgBass * 0.92 + bassEnergy * 0.08;
+          avgBass = avgBass * 0.91 + bassEnergy * 0.09;
           prevBass = bassEnergy;
 
-          // Combine transient punch with subtle deep-bass presence; stays near 0 during quiet vocal breaks
-          const flux = spike * 3.1 + delta * 2.4;
-          const sustained = Math.max(0, bassEnergy - 0.42) * 0.28;
-          targetIntensity = Math.min(1, Math.pow(Math.min(1, flux + sustained), 0.9));
+          const flux = spike * 4.6 + delta * 3.4;
+          const sustained = Math.max(0, bassEnergy - 0.34) * 0.42;
+          targetIntensity = Math.min(1, Math.pow(Math.min(1, flux + sustained), 0.78));
+          maxScaleDelta = 0.1;
         }
       }
 
       if (!useLiveAnalyser) {
-        // Natural multi-phrase groove fallback (NOT a uniform sine wave):
-        // combines phrase dynamics (quiet verses / energetic drops) + syncopated kick hits + rests
+        // Punchy multi-phrase groove fallback (scale 1.00 -> 1.09) with strong/light hits & natural rests
         const t = (now - startTs) / 1000;
         const speed = Math.max(0.75, Math.min(1.5, playbackRate));
         const phraseWave = 0.5 + 0.5 * Math.sin(t * 0.37 + Math.sin(t * 0.13) * 1.4);
-        const sectionIntensity = phraseWave < 0.24 ? 0.08 : 0.35 + 0.65 * phraseWave;
+        const sectionIntensity = phraseWave < 0.2 ? 0.14 : 0.48 + 0.52 * phraseWave;
 
-        const beatPos = t * 2.08 * speed;
+        const beatPos = t * 2.12 * speed;
         const step = Math.floor(beatPos * 2) % 8;
         const frac = (beatPos * 2) % 1;
-        // Accent pattern: strong beat 1, light syncopation on "and" of 2, medium beat 3, rest on quiet steps
-        const stepWeights = [1.0, 0.0, 0.45, 0.72, 0.88, 0.18, 0.55, 0.0];
+        const stepWeights = [1.0, 0.0, 0.55, 0.82, 0.96, 0.24, 0.68, 0.0];
         const hitWeight = stepWeights[step] ?? 0;
-        const hitEnvelope = hitWeight > 0 ? Math.exp(-frac * 6.5) * hitWeight : 0;
+        const hitEnvelope = hitWeight > 0 ? Math.exp(-frac * 5.4) * hitWeight : 0;
 
         targetIntensity = Math.min(1, hitEnvelope * sectionIntensity);
+        maxScaleDelta = 0.09;
       }
 
-      // Fast punchy attack on kick hits, smooth natural decay back to rest
-      const smoothing = targetIntensity > pulseIntensity ? 0.5 : 0.13;
+      // Snappy pop on beat hit, smooth ease-out release
+      const smoothing = targetIntensity > pulseIntensity ? 0.62 : 0.14;
       pulseIntensity += (targetIntensity - pulseIntensity) * smoothing;
       if (pulseIntensity < 0.004) pulseIntensity = 0;
 
       const [pr, pg, pb] = paletteRef.current.primary;
-      const scale = 1 + pulseIntensity * 0.06;
-      const glowBlur = (18 + pulseIntensity * 24).toFixed(1);
-      const glowAlpha = (0.18 + pulseIntensity * 0.38).toFixed(3);
+      const scale = 1 + pulseIntensity * maxScaleDelta;
+      const glowBlur = (20 + pulseIntensity * 30).toFixed(1);
+      const glowAlpha = (0.2 + pulseIntensity * 0.46).toFixed(3);
 
       if (vinylWrapperRef.current) {
         vinylWrapperRef.current.style.transform = `scale(${scale.toFixed(4)})`;
@@ -250,8 +250,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
       }
 
       if (ambientAuraRef.current) {
-        const auraOpacity = (0.42 + pulseIntensity * 0.24).toFixed(3);
-        const auraScale = (1 + pulseIntensity * 0.075).toFixed(4);
+        const auraOpacity = (0.42 + pulseIntensity * 0.3).toFixed(3);
+        const auraScale = (1 + pulseIntensity * 0.14).toFixed(4);
         ambientAuraRef.current.style.opacity = auraOpacity;
         ambientAuraRef.current.style.transform = `scale(${auraScale})`;
       }
