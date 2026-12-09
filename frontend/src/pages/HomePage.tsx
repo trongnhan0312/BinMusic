@@ -40,37 +40,19 @@ interface HomePageProps {
   onShowToast: (msg: string) => void;
 }
 
-function shuffleArray<T>(list: T[]): T[] {
-  const arr = [...list];
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-
-function shuffleSectionsForRefresh(
+function rotateSectionsByStep(
   incoming: HomeSection[],
-  previous: HomeSection[]
+  stepOffset: number
 ): HomeSection[] {
-  const prevTopByTitle = new Map<string, Set<string>>();
-  for (const sec of previous) {
-    prevTopByTitle.set(
-      sec.title.toLowerCase(),
-      new Set(sec.items.slice(0, 3).map((it) => it.id))
-    );
-  }
-
+  if (stepOffset <= 0) return incoming;
   return incoming.map((sec) => {
-    if (sec.items.length <= 3) {
-      return { ...sec, items: shuffleArray(sec.items) };
-    }
-    const prevTop = prevTopByTitle.get(sec.title.toLowerCase()) ?? new Set(sec.items.slice(0, 3).map((it) => it.id));
-    const fresh = shuffleArray(sec.items.filter((it) => !prevTop.has(it.id)));
-    const older = shuffleArray(sec.items.filter((it) => prevTop.has(it.id)));
+    const len = sec.items.length;
+    if (len <= 1) return sec;
+    const shift = stepOffset % len;
+    if (shift === 0) return sec;
     return {
       ...sec,
-      items: [...fresh, ...older],
+      items: [...sec.items.slice(shift), ...sec.items.slice(0, shift)],
     };
   });
 }
@@ -110,6 +92,7 @@ export const HomePage: React.FC<HomePageProps> = ({
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const pullStartYRef = useRef<number | null>(null);
   const pullDistanceRef = useRef(0);
+  const refreshOffsetRef = useRef(0);
   const isRefreshingRef = useRef(false);
   isRefreshingRef.current = isRefreshing;
 
@@ -123,9 +106,12 @@ export const HomePage: React.FC<HomePageProps> = ({
         const incomingSections = page.sections ?? [];
         let finalSections = incomingSections;
         if (forceRefresh) {
-          setSections((prev) => {
-            finalSections = shuffleSectionsForRefresh(incomingSections, prev);
-            return finalSections;
+          refreshOffsetRef.current += 3;
+          finalSections = rotateSectionsByStep(incomingSections, refreshOffsetRef.current);
+          setSections(finalSections);
+          // Reset horizontal scroll of each shelf to the front so the next 3 items are immediately visible
+          pageRef.current?.querySelectorAll('.shelf-scroll').forEach((el) => {
+            el.scrollTo({ left: 0, behavior: 'smooth' });
           });
         } else {
           setSections(incomingSections);
