@@ -336,7 +336,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           <img src="/icons/icon-192.png" alt="BinMusic" className="settings-logo" />
           <div>
             <div className="row-main-text">BinMusic</div>
-            <div className="row-sub-text">Phiên bản 2.2 • Cảm hứng từ ytm-rs</div>
+            <div className="row-sub-text">Phiên bản {__APP_VERSION__}</div>
           </div>
         </div>
 
@@ -421,13 +421,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <span style={{ fontSize: 14 }}>CarPlay & Màn hình khóa</span>
               <span className="row-sub-text" style={{ marginTop: 0 }}>
                 MediaSession chuẩn iOS
-              </span>
-            </div>
-            <div className="settings-divider" />
-            <div className="settings-toggle-row">
-              <span style={{ fontSize: 14 }}>Tải trước bài kế tiếp</span>
-              <span className="row-sub-text" style={{ marginTop: 0 }}>
-                Đang bật
               </span>
             </div>
           </div>

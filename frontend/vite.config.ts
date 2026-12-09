@@ -1,3 +1,4 @@
+import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defineConfig, Plugin } from 'vite';
@@ -6,7 +7,25 @@ import { VitePWA } from 'vite-plugin-pwa';
 
 const APP_BUILD_ID = Date.now().toString();
 
-function versionJsonPlugin(buildId: string): Plugin {
+function resolveAutoVersion(): string {
+  try {
+    const count = execSync('git rev-list --count HEAD', {
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+      .toString()
+      .trim();
+    if (/^\d+$/.test(count)) {
+      return `2.3.${count}`;
+    }
+  } catch {
+    // fallback if git is unavailable
+  }
+  return `2.3.${APP_BUILD_ID.slice(-4)}`;
+}
+
+const APP_VERSION = resolveAutoVersion();
+
+function versionJsonPlugin(buildId: string, version: string): Plugin {
   return {
     name: 'binmusic-version-json',
     writeBundle(options) {
@@ -14,7 +33,7 @@ function versionJsonPlugin(buildId: string): Plugin {
       fs.mkdirSync(outDir, { recursive: true });
       fs.writeFileSync(
         path.join(outDir, 'version.json'),
-        JSON.stringify({ buildId }, null, 2),
+        JSON.stringify({ buildId, version }, null, 2),
         'utf-8'
       );
     },
@@ -24,10 +43,11 @@ function versionJsonPlugin(buildId: string): Plugin {
 export default defineConfig({
   define: {
     __APP_BUILD_ID__: JSON.stringify(APP_BUILD_ID),
+    __APP_VERSION__: JSON.stringify(APP_VERSION),
   },
   plugins: [
     react(),
-    versionJsonPlugin(APP_BUILD_ID),
+    versionJsonPlugin(APP_BUILD_ID, APP_VERSION),
     VitePWA({
       registerType: 'autoUpdate',
       includeAssets: [
