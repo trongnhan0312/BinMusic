@@ -394,6 +394,9 @@ async def _proxy_stream_response(
     raw_range = request.headers.get("range")
     http_client: httpx.AsyncClient = request.app.state.http_client
 
+    if await request.is_disconnected():
+        return Response(status_code=499)
+
     if force_retry:
         invalidate_audio_cache(video_id, quality=q)
     else:
@@ -411,6 +414,9 @@ async def _proxy_stream_response(
     except Exception as exc:
         logger.error("Stream extract failed for video_id=%s (%s): %s", video_id, q, exc)
         raise HTTPException(status_code=502, detail=f"Cannot resolve stream: {exc}") from exc
+
+    if await request.is_disconnected():
+        return Response(status_code=499)
 
     has_range, start, req_end = _parse_range_header(raw_range)
     total: Optional[int] = info.get("filesize")
@@ -564,6 +570,8 @@ async def _proxy_stream_response(
                     up_resp = await http_client.send(up_req, stream=True)
                 if up_resp.status_code < 400:
                     async for chunk in up_resp.aiter_bytes(chunk_size=65536):
+                        if await request.is_disconnected():
+                            break
                         yield chunk
             finally:
                 if up_resp is not None:
@@ -709,6 +717,8 @@ async def _proxy_stream_response(
             if ram_prefix:
                 yield ram_prefix
             async for chunk in upstream_resp.aiter_bytes(chunk_size=65536):
+                if await request.is_disconnected():
+                    break
                 if head_capture is not None and not head_flushed:
                     rem = HEAD_CACHE_BYTES - len(head_capture)
                     if rem > 0:

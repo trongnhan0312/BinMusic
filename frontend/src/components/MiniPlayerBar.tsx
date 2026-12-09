@@ -8,8 +8,16 @@ interface MiniPlayerBarProps {
 }
 
 export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = ({ onOpenFullPlayer }) => {
-  const { currentTrack, isPlaying, isLoading, currentTime, duration, togglePlayPause, nextTrack } =
-    usePlayer();
+  const {
+    currentTrack,
+    isPlaying,
+    isLoading,
+    isBuffering,
+    currentTime,
+    duration,
+    togglePlayPause,
+    nextTrack,
+  } = usePlayer();
 
   if (!currentTrack) return null;
 
@@ -49,7 +57,7 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = ({ onOpenFullPlayer }
               togglePlayPause();
             }}
           >
-            {isLoading ? (
+            {isLoading || isBuffering ? (
               <Loader2 size={20} className="spin accent-text" />
             ) : isPlaying ? (
               <Pause size={20} fill="currentColor" />

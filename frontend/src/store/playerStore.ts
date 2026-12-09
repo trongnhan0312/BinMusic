@@ -2,6 +2,20 @@ import { prefetchTrackStreams } from '../services/api';
 import { AudioQuality, Track } from '../types/music';
 
 export const AUDIO_QUALITY_KEY = 'binmusic_audio_quality';
+export const PLAYBACK_STATE_KEY = 'binmusic_last_playback_state';
+
+export const SKIP_DEBOUNCE_MS = 350;
+export const STALL_RECOVERY_DELAY_MS = 5000;
+export const PERSIST_INTERVAL_MS = 3000;
+export const RETRY_BACKOFF_DELAYS_MS = [1000, 2000, 4000, 8000, 8000] as const;
+
+export interface PersistedPlaybackState {
+  lastQueue: Track[];
+  lastIndex: number;
+  lastPosition: number;
+  wasPlayingBeforeSuspend: boolean;
+  updatedAt: number;
+}
 
 export function getStoredAudioQuality(): AudioQuality {
   try {
@@ -17,6 +31,81 @@ export function setStoredAudioQuality(quality: AudioQuality): void {
     localStorage.setItem(AUDIO_QUALITY_KEY, quality);
   } catch {
     // ignore storage quota errors
+  }
+}
+
+export function savePersistedPlaybackState(state: PersistedPlaybackState): void {
+  try {
+    if (!state.lastQueue.length || state.lastIndex < 0 || state.lastIndex >= state.lastQueue.length) {
+      return;
+    }
+    // Keep up to 80 tracks around active index so localStorage never overflows
+    const MAX_SAVED_TRACKS = 80;
+    let savedQueue = state.lastQueue;
+    let savedIndex = state.lastIndex;
+    if (savedQueue.length > MAX_SAVED_TRACKS) {
+      const start = Math.max(0, Math.min(savedIndex - 20, savedQueue.length - MAX_SAVED_TRACKS));
+      savedQueue = savedQueue.slice(start, start + MAX_SAVED_TRACKS);
+      savedIndex = savedIndex - start;
+    }
+    const payload: PersistedPlaybackState = {
+      lastQueue: savedQueue,
+      lastIndex: savedIndex,
+      lastPosition: Number.isFinite(state.lastPosition) && state.lastPosition >= 0 ? state.lastPosition : 0,
+      wasPlayingBeforeSuspend: Boolean(state.wasPlayingBeforeSuspend),
+      updatedAt: Date.now(),
+    };
+    localStorage.setItem(PLAYBACK_STATE_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadPersistedPlaybackState(): PersistedPlaybackState | null {
+  try {
+    const raw = localStorage.getItem(PLAYBACK_STATE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedPlaybackState>;
+    if (
+      !Array.isArray(parsed.lastQueue) ||
+      parsed.lastQueue.length === 0 ||
+      typeof parsed.lastIndex !== 'number' ||
+      parsed.lastIndex < 0 ||
+      parsed.lastIndex >= parsed.lastQueue.length
+    ) {
+      return null;
+    }
+    return {
+      lastQueue: parsed.lastQueue,
+      lastIndex: parsed.lastIndex,
+      lastPosition:
+        typeof parsed.lastPosition === 'number' && Number.isFinite(parsed.lastPosition) && parsed.lastPosition >= 0
+          ? parsed.lastPosition
+          : 0,
+      wasPlayingBeforeSuspend: Boolean(parsed.wasPlayingBeforeSuspend),
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearPersistedPlaybackState(): void {
+  try {
+    localStorage.removeItem(PLAYBACK_STATE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function resetAudioElement(audio: HTMLAudioElement | null): void {
+  if (!audio) return;
+  try {
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+  } catch {
+    // ignore
   }
 }
 
@@ -52,15 +141,19 @@ export class AudioErrorGuard {
   }
 
   /**
-   * Returns `'retry'` on first error (`consecutiveErrors === 1`) so caller reloads with `?retry=1`.
-   * Returns `'stop'` once `consecutiveErrors >= 2` to prevent infinite auto-skipping across the queue.
+   * Exponential backoff retry guard: up to 5 attempts (1s, 2s, 4s, 8s, 8s).
    */
-  registerError(): 'retry' | 'stop' {
-    this.consecutiveErrors += 1;
-    if (this.consecutiveErrors < 2) {
-      return 'retry';
+  registerRetry(): { shouldRetry: boolean; delayMs: number; attempt: number } {
+    const attempt = this.consecutiveErrors + 1;
+    if (attempt > RETRY_BACKOFF_DELAYS_MS.length) {
+      return { shouldRetry: false, delayMs: 0, attempt };
     }
-    return 'stop';
+    this.consecutiveErrors = attempt;
+    return {
+      shouldRetry: true,
+      delayMs: RETRY_BACKOFF_DELAYS_MS[attempt - 1],
+      attempt,
+    };
   }
 }
 

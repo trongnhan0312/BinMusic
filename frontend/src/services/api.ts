@@ -223,12 +223,30 @@ const PREFETCH_COOLDOWN_MS = 5 * 60 * 1000;
 let _prefetchBatchTimer: number | null = null;
 const _pendingBatchIds = new Set<string>();
 let _pendingBatchQuality: AudioQuality = 'high';
+let _prefetchAbortController: AbortController | null = null;
+
+export function abortPendingPrefetches(): void {
+  if (_prefetchBatchTimer !== null) {
+    window.clearTimeout(_prefetchBatchTimer);
+    _prefetchBatchTimer = null;
+  }
+  _pendingBatchIds.clear();
+  if (_prefetchAbortController) {
+    _prefetchAbortController.abort();
+    _prefetchAbortController = null;
+  }
+}
 
 function _dispatchPrefetch(videoIDs: string[], quality: AudioQuality): Promise<void> {
+  if (!_prefetchAbortController || _prefetchAbortController.signal.aborted) {
+    _prefetchAbortController = new AbortController();
+  }
+  const { signal } = _prefetchAbortController;
   return fetchJson('/prefetch', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ videoIDs, quality }),
+    signal,
   }).then(() => undefined);
 }
 

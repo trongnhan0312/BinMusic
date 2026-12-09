@@ -113,6 +113,7 @@ _disk_downloads: Dict[str, asyncio.Task] = {}
 _in_flight: Dict[str, asyncio.Future] = {}
 _thread_local = threading.local()
 _stream_semaphore = asyncio.Semaphore(MAX_CONCURRENT_STREAMS)
+_ytdlp_semaphore = asyncio.Semaphore(3)
 _active_streams = 0
 _shared_http_client: Optional[httpx.AsyncClient] = None
 _cached_visitor_data: Optional[str] = None
@@ -933,8 +934,9 @@ async def resolve_audio_info_async(
         if payload is not None:
             _store_cache(video_id, payload, quality=q)
         else:
-            # Priority 2: Blocking yt-dlp run off the event loop via thread pool
-            payload = await asyncio.to_thread(_resolve_blocking, video_id, q)
+            # Priority 2: Blocking yt-dlp run off the event loop via thread pool (capped at 3 concurrent)
+            async with _ytdlp_semaphore:
+                payload = await asyncio.to_thread(_resolve_blocking, video_id, q)
 
         if not future.done():
             future.set_result(payload)

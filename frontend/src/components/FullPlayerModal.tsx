@@ -46,6 +46,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     currentTrack,
     isPlaying,
     isLoading,
+    isBuffering,
     currentTime,
     duration,
     isShuffle,
@@ -239,11 +240,14 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
             <span className="fp-header-kicker">
               {centerPage === 1 ? 'LỜI BÀI HÁT' : 'ĐANG PHÁT'}
             </span>
-            {sponsorBlockNotice && <span className="fp-status-pill">{sponsorBlockNotice}</span>}
-            {!sponsorBlockNotice && sleepTimerRemaining !== null && (
+            {isBuffering && <span className="fp-status-pill">Đang đệm mạng...</span>}
+            {!isBuffering && sponsorBlockNotice && (
+              <span className="fp-status-pill">{sponsorBlockNotice}</span>
+            )}
+            {!isBuffering && !sponsorBlockNotice && sleepTimerRemaining !== null && (
               <span className="fp-status-pill">Tắt sau {formatTime(sleepTimerRemaining)}</span>
             )}
-            {!sponsorBlockNotice && sleepTimerRemaining === null && stopAfterCurrentTrack && (
+            {!isBuffering && !sponsorBlockNotice && sleepTimerRemaining === null && stopAfterCurrentTrack && (
               <span className="fp-status-pill">Dừng khi hết bài</span>
             )}
           </div>
@@ -291,7 +295,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
                 track={currentTrack}
                 currentTime={currentTime}
                 isPlaying={isPlaying}
-                isAudioLoading={isLoading}
+                isAudioLoading={isLoading || isBuffering}
                 audioDuration={duration}
                 playbackRate={playbackRate}
                 onSeek={seek}
@@ -374,7 +378,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
             onClick={togglePlayPause}
             aria-label={isPlaying ? 'Tạm dừng' : 'Phát'}
           >
-            {isLoading ? (
+            {isLoading || isBuffering ? (
               <Loader2 size={28} className="spin" />
             ) : isPlaying ? (
               <Pause size={28} fill="currentColor" />
