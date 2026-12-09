@@ -225,3 +225,35 @@ export function prefetchUpcomingQueueTracks(
     prefetchTrackStreams(upcomingIds, true, quality).catch(() => {});
   }
 }
+
+export const CROSSFADE_OPTIONS = [0, 3, 6, 9, 12] as const;
+export type CrossfadeSeconds = (typeof CROSSFADE_OPTIONS)[number];
+const CROSSFADE_STORAGE_KEY = 'binmusic_crossfade_seconds';
+
+export function getStoredCrossfadeSeconds(): CrossfadeSeconds {
+  try {
+    const raw = localStorage.getItem(CROSSFADE_STORAGE_KEY);
+    if (raw === null) return 6;
+    const parsed = Number(raw);
+    if ((CROSSFADE_OPTIONS as readonly number[]).includes(parsed)) {
+      return parsed as CrossfadeSeconds;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 6;
+}
+
+export function setStoredCrossfadeSeconds(seconds: CrossfadeSeconds): void {
+  try {
+    localStorage.setItem(CROSSFADE_STORAGE_KEY, String(seconds));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getNextCrossfadeSeconds(current: CrossfadeSeconds): CrossfadeSeconds {
+  const order: CrossfadeSeconds[] = [6, 9, 12, 0, 3];
+  const idx = order.indexOf(current);
+  return order[(idx + 1) % order.length];
+}

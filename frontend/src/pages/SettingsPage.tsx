@@ -13,6 +13,8 @@ import {
   Youtube,
 } from 'lucide-react';
 import { useOffline } from '../context/OfflineContext';
+import { usePlayer } from '../context/PlayerContext';
+import { CROSSFADE_OPTIONS } from '../store/playerStore';
 import {
   clearBackendCache,
   getApiBaseUrl,
@@ -45,6 +47,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onShowToast,
 }) => {
   const { records, totalStorageFormatted, removeAllDownloads } = useOffline();
+  const { crossfadeSeconds, setCrossfadeSeconds } = usePlayer();
 
   const [showLoginModal, setShowLoginModal] = useState(false);
 
@@ -413,10 +416,32 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           </div>
         </div>
 
-        {/* Supported Devices */}
+        {/* Supported Devices & Playback */}
         <div className="settings-group">
-          <div className="settings-group-title">HỖ TRỢ THIẾT BỊ</div>
+          <div className="settings-group-title">PHÁT NHẠC & HỖ TRỢ THIẾT BỊ</div>
           <div className="card-block settings-card">
+            <div className="settings-toggle-row" style={{ flexWrap: 'wrap', gap: 10 }}>
+              <span style={{ fontSize: 14 }}>Hòa trộn chuyển bài (Crossfade)</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {CROSSFADE_OPTIONS.map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    className={`filter-chip ${crossfadeSeconds === sec ? 'is-active' : ''}`}
+                    style={{ padding: '4px 10px', fontSize: 11.5 }}
+                    onClick={() => {
+                      setCrossfadeSeconds(sec);
+                      onShowToast(
+                        sec > 0 ? `Hòa trộn chuyển bài: ${sec} giây` : 'Đã tắt hòa trộn chuyển bài'
+                      );
+                    }}
+                  >
+                    {sec === 0 ? 'Tắt' : `${sec}s`}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="settings-divider" />
             <div className="settings-toggle-row">
               <span style={{ fontSize: 14 }}>CarPlay & Màn hình khóa</span>
               <span className="row-sub-text" style={{ marginTop: 0 }}>

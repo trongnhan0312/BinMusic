@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Airplay,
   ArrowDownCircle,
+  AudioWaveform,
   CheckCircle2,
   ChevronDown,
   Gauge,
@@ -59,6 +60,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     playbackRate,
     qualityMode,
     audioQuality,
+    crossfadeSeconds,
     sleepTimerRemaining,
     stopAfterCurrentTrack,
     togglePlayPause,
@@ -69,6 +71,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     cycleRepeatMode,
     setPlaybackRate,
     cycleQualityMode,
+    cycleCrossfadeSeconds,
     setSleepTimer,
     setSleepTimerEndOfTrack,
     cancelSleepTimer,
@@ -476,7 +479,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   const downloadedNow = isDownloaded(currentTrack.videoID);
 
   const repeatLabel =
-    repeatMode === 'off' ? 'Tắt lặp lại' : repeatMode === 'all' ? 'Lặp toàn bộ' : 'Lặp 1 bài';
+    repeatMode === 'off' ? 'Tắt lặp' : repeatMode === 'all' ? 'Lặp tất' : 'Lặp 1';
+  const crossfadeLabel = crossfadeSeconds > 0 ? `Mix ${crossfadeSeconds}s` : 'Tắt mix';
 
   const formatSpeed = (rate: number) => `${Number.isInteger(rate) ? rate.toFixed(0) : rate}x`;
 
@@ -714,29 +718,52 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
           </button>
         </div>
 
-        {/* Secondary Single-Line Pills: Shuffle, Repeat & Quality */}
+        {/* Secondary Single-Line Pills (4 columns): Shuffle, Repeat, Crossfade Mix & Quality */}
         <div className="fp-secondary-row">
           <button
             type="button"
-            className={`fp-pill-btn ${isShuffle ? 'is-active' : ''}`}
+            className={`fp-pill-btn lg-pill ${isShuffle ? 'is-active lg-active' : ''}`}
             onClick={toggleShuffle}
           >
-            <Shuffle size={14} />
+            <Shuffle size={13} className="shrink-0" />
             <span>Trộn bài</span>
           </button>
 
           <button
             type="button"
-            className={`fp-pill-btn ${repeatMode !== 'off' ? 'is-active' : ''}`}
+            className={`fp-pill-btn lg-pill ${repeatMode !== 'off' ? 'is-active lg-active' : ''}`}
             onClick={cycleRepeatMode}
           >
-            {repeatMode === 'one' ? <Repeat1 size={14} /> : <Repeat size={14} />}
+            {repeatMode === 'one' ? (
+              <Repeat1 size={13} className="shrink-0" />
+            ) : (
+              <Repeat size={13} className="shrink-0" />
+            )}
             <span>{repeatLabel}</span>
           </button>
 
           <button
             type="button"
-            className={`fp-pill-btn ${audioQuality === 'saver' ? 'is-active' : ''}`}
+            className={`fp-pill-btn lg-pill ${crossfadeSeconds > 0 ? 'is-active lg-active' : ''}`}
+            onClick={() => {
+              const order = [6, 9, 12, 0, 3];
+              const nextSec = order[(order.indexOf(crossfadeSeconds) + 1) % order.length];
+              cycleCrossfadeSeconds();
+              onShowToast(
+                nextSec > 0
+                  ? `Hòa trộn chuyển bài: ${nextSec} giây`
+                  : 'Đã tắt hòa trộn chuyển bài'
+              );
+            }}
+            aria-label="Hòa trộn chuyển bài (Crossfade)"
+          >
+            <AudioWaveform size={13} className="shrink-0" />
+            <span>{crossfadeLabel}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`fp-pill-btn lg-pill ${audioQuality === 'saver' ? 'is-active lg-active' : ''}`}
             onClick={() => {
               const nextMode =
                 qualityMode === 'auto' ? 'high' : qualityMode === 'high' ? 'saver' : 'auto';
@@ -751,7 +778,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
             }}
             aria-label="Chuyển chế độ chất lượng âm thanh Auto / HQ 128k / 4G 48k"
           >
-            <Gauge size={14} />
+            <Gauge size={13} className="shrink-0" />
             <span>
               {qualityMode === 'auto'
                 ? audioQuality === 'high'

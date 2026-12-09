@@ -10,6 +10,7 @@ import { getOfflineBlobUrl, hasOfflineTrackSync } from '../services/offlineStore
 import {
   AUTO_DOWNGRADE_STALL_MS,
   AudioErrorGuard,
+  CrossfadeSeconds,
   PERSIST_INTERVAL_MS,
   SKIP_DEBOUNCE_MS,
   STALL_RECOVERY_DELAY_MS,
@@ -17,14 +18,17 @@ import {
   detectNetworkQuality,
   formatAudioErrorMessage,
   getNetworkConnection,
+  getNextCrossfadeSeconds,
   getStoredAudioQuality,
   getStoredAudioQualityMode,
+  getStoredCrossfadeSeconds,
   loadPersistedPlaybackState,
   prefetchUpcomingQueueTracks,
   resetAudioElement,
   savePersistedPlaybackState,
   setStoredAudioQuality,
   setStoredAudioQualityMode,
+  setStoredCrossfadeSeconds,
 } from '../store/playerStore';
 import { AudioQuality, AudioQualityMode, RepeatMode, Track } from '../types/music';
 import { getThumbnailFallback } from '../utils/time';
@@ -43,6 +47,7 @@ interface PlayerContextValue {
   playbackRate: number;
   qualityMode: AudioQualityMode;
   audioQuality: AudioQuality;
+  crossfadeSeconds: CrossfadeSeconds;
   isRadioMode: boolean;
   isFetchingRadio: boolean;
   sleepTimerRemaining: number | null;
@@ -69,6 +74,8 @@ interface PlayerContextValue {
   cycleQualityMode: () => void;
   setAudioQuality: (quality: AudioQuality) => void;
   toggleAudioQuality: () => void;
+  setCrossfadeSeconds: (seconds: CrossfadeSeconds) => void;
+  cycleCrossfadeSeconds: () => void;
   setSleepTimer: (minutes: number) => void;
   setSleepTimerEndOfTrack: () => void;
   cancelSleepTimer: () => void;
@@ -116,13 +123,57 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setStoredAudioQuality(q);
     return q;
   });
+  const [crossfadeSeconds, setCrossfadeSecondsState] = useState<CrossfadeSeconds>(() =>
+    getStoredCrossfadeSeconds()
+  );
 
   // Persistent single HTMLAudioElement for reliable iOS Safari background playback
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
   const corsDisabledRef = useRef(false);
+  const crossfadeSecondsRef = useRef<CrossfadeSeconds>(crossfadeSeconds);
+  const crossfadeIncomingRef = useRef(false);
+  crossfadeSecondsRef.current = crossfadeSeconds;
+
+  const applyOutputGain = useCallback((level: number) => {
+    const clamped = Math.max(0.02, Math.min(1, level));
+    const gain = gainNodeRef.current;
+    const ctx = audioCtxRef.current;
+    if (gain && ctx) {
+      try {
+        gain.gain.setTargetAtTime(clamped, ctx.currentTime, 0.04);
+      } catch {
+        gain.gain.value = clamped;
+      }
+    }
+    if (audioRef.current) {
+      try {
+        audioRef.current.volume = clamped;
+      } catch {
+        // iOS Safari hardware volume is read-only
+      }
+    }
+  }, []);
+
+  const setCrossfadeSeconds = useCallback(
+    (seconds: CrossfadeSeconds) => {
+      crossfadeSecondsRef.current = seconds;
+      setCrossfadeSecondsState(seconds);
+      setStoredCrossfadeSeconds(seconds);
+      if (seconds === 0) {
+        crossfadeIncomingRef.current = false;
+        applyOutputGain(1);
+      }
+    },
+    [applyOutputGain]
+  );
+
+  const cycleCrossfadeSeconds = useCallback(() => {
+    setCrossfadeSeconds(getNextCrossfadeSeconds(crossfadeSecondsRef.current));
+  }, [setCrossfadeSeconds]);
 
   if (!audioRef.current && typeof Audio !== 'undefined') {
     const audio = new Audio();
@@ -151,15 +202,19 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (!AudioCtxCtor) return null;
 
       const ctx = new AudioCtxCtor();
+      const gainNode = ctx.createGain();
+      gainNode.gain.value = 1;
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 1024;
       analyser.smoothingTimeConstant = 0.68;
 
       const source = ctx.createMediaElementSource(audio);
-      source.connect(analyser);
+      source.connect(gainNode);
+      gainNode.connect(analyser);
       analyser.connect(ctx.destination);
 
       audioCtxRef.current = ctx;
+      gainNodeRef.current = gainNode;
       analyserRef.current = analyser;
       mediaSourceRef.current = source;
 
@@ -1354,8 +1409,35 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           persistPlaybackSnapshot(true);
         }
 
-        // Guard against overshooting authoritative duration
+        // Guard against overshooting authoritative duration + smooth Crossfade / AutoMix transition
         const authDur = authoritativeDurationRef.current;
+        const rawDur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+        const effectiveDur = authDur > 1 && (rawDur <= 0 || rawDur > authDur + 5) ? authDur : rawDur;
+        const cf = crossfadeSecondsRef.current;
+
+        if (cf > 0 && repeatRef.current !== 'one' && effectiveDur > cf + 6) {
+          const remaining = effectiveDur - t;
+          const fadeInDur = Math.min(2.6, cf * 0.45);
+          if (crossfadeIncomingRef.current && t < fadeInDur) {
+            applyOutputGain(0.14 + (t / fadeInDur) * 0.86);
+          } else if (remaining <= cf && remaining > 0) {
+            crossfadeIncomingRef.current = false;
+            const ratio = Math.max(0, Math.min(1, remaining / cf));
+            applyOutputGain(Math.max(0.05, Math.pow(ratio, 1.35)));
+            if (remaining <= Math.min(1.1, cf * 0.22) && !audio.paused) {
+              crossfadeIncomingRef.current = true;
+              handleTrackFinish();
+              return;
+            }
+          } else {
+            crossfadeIncomingRef.current = false;
+            applyOutputGain(1);
+          }
+        } else {
+          crossfadeIncomingRef.current = false;
+          applyOutputGain(1);
+        }
+
         if (authDur > 1 && t >= authDur - 0.35 && !audio.paused) {
           handleTrackFinish();
           return;
@@ -1626,6 +1708,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         playbackRate,
         qualityMode,
         audioQuality,
+        crossfadeSeconds,
         isRadioMode,
         isFetchingRadio,
         sleepTimerRemaining,
@@ -1652,6 +1735,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         cycleQualityMode,
         setAudioQuality,
         toggleAudioQuality,
+        setCrossfadeSeconds,
+        cycleCrossfadeSeconds,
         setSleepTimer,
         setSleepTimerEndOfTrack,
         cancelSleepTimer,
