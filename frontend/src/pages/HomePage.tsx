@@ -21,7 +21,6 @@ import {
   prefetchTrackStreams,
 } from '../services/api';
 import {
-  HomeFeedMode,
   HomeFilterMode,
   HomeSection,
   RemotePlaylist,
@@ -52,7 +51,7 @@ export const HomePage: React.FC<HomePageProps> = ({
 }) => {
   const { currentTrack, playSingleTrackWithRadio, playPlaylist } = usePlayer();
 
-  const [feedMode, setFeedMode] = useState<HomeFeedMode>('music');
+  const feedMode = 'music' as const;
   const [filterMode, setFilterMode] = useState<HomeFilterMode>('all');
   const [sections, setSections] = useState<HomeSection[]>(
     () => getCachedHomeFeed('music')?.sections ?? []
@@ -230,23 +229,6 @@ export const HomePage: React.FC<HomePageProps> = ({
         </div>
       </header>
 
-      <div className="segmented-control">
-        <button
-          type="button"
-          className={`segmented-btn ${feedMode === 'music' ? 'is-active' : ''}`}
-          onClick={() => setFeedMode('music')}
-        >
-          Nhạc đề xuất
-        </button>
-        <button
-          type="button"
-          className={`segmented-btn ${feedMode === 'video' ? 'is-active' : ''}`}
-          onClick={() => setFeedMode('video')}
-        >
-          Video đề xuất
-        </button>
-      </div>
-
       {(isPersonalized || isYoutubeLoggedIn) && !isYoutubeSessionExpired && (
         <div
           className="guest-banner lg-surface"
@@ -355,7 +337,6 @@ export const HomePage: React.FC<HomePageProps> = ({
                 <div className="shelf-scroll">
                   {section.items.map((item) => {
                     const useWideCard =
-                      feedMode === 'video' ||
                       section.id.startsWith('video-') ||
                       (item.kind === 'playlist' && item.playlist.isMix);
 

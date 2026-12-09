@@ -159,13 +159,12 @@ const AppShell: React.FC = () => {
       setYoutubeAccountAvatar(stored?.avatar ?? null);
       setIsYoutubeSessionExpired(false);
     }
-    // Pre-refresh both Music & Video home tabs in background so switching tabs is instant
-    Promise.all([
-      fetchHomeFeed('music', null, true).catch(() => null),
-      fetchHomeFeed('video', null, true).catch(() => null),
-    ]).finally(() => {
-      setAuthRevision((r) => r + 1);
-    });
+    // Pre-refresh home music feed in background so Home tab updates immediately
+    fetchHomeFeed('music', null, true)
+      .catch(() => null)
+      .finally(() => {
+        setAuthRevision((r) => r + 1);
+      });
     setAuthRevision((r) => r + 1);
   };
 
