@@ -1452,20 +1452,133 @@ button:disabled {
   padding: 6px 0;
 }
 
+.vinyl-artwork-wrapper {
+  position: relative;
+  width: min(64vw, 248px);
+  height: min(64vw, 248px);
+  max-width: 100%;
+  aspect-ratio: 1;
+  margin-bottom: calc(min(64vw, 248px) * 0.28);
+  transform: scale(var(--beat-scale, 1));
+  filter: drop-shadow(
+    0 16px calc(22px + var(--beat-glow, 0) * 18px)
+      rgba(0, 229, 163, calc(0.1 + var(--beat-glow, 0) * 0.28))
+  );
+  transition: transform 0.25s ease-out, filter 0.25s ease-out;
+  will-change: transform;
+}
+
+.vinyl-artwork-wrapper.is-playing {
+  transition: transform 0.06s linear;
+}
+
+.vinyl-disc-slot {
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  width: 84%;
+  aspect-ratio: 1;
+  z-index: 1;
+  transform: translateX(-50%) translateY(24%);
+  transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.vinyl-artwork-wrapper.is-playing .vinyl-disc-slot {
+  transform: translateX(-50%) translateY(38%);
+}
+
+.vinyl-disc {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  background:
+    repeating-radial-gradient(
+      circle at center,
+      rgba(255, 255, 255, 0.045) 0px,
+      rgba(255, 255, 255, 0.045) 1px,
+      rgba(10, 11, 14, 0.96) 2px,
+      rgba(18, 20, 25, 0.98) 4px
+    ),
+    radial-gradient(circle at center, #1b1d24 0%, #090a0d 62%, #171920 100%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow:
+    0 16px 34px rgba(0, 0, 0, 0.72),
+    inset 0 0 18px rgba(0, 0, 0, 0.85);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  animation: vinylSpin 9s linear infinite;
+  will-change: transform;
+}
+
+.vinyl-sheen {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: conic-gradient(
+    from 25deg,
+    transparent 0deg,
+    rgba(255, 255, 255, 0.16) 28deg,
+    transparent 62deg,
+    transparent 180deg,
+    rgba(255, 255, 255, 0.12) 210deg,
+    transparent 245deg
+  );
+  pointer-events: none;
+}
+
+.vinyl-label {
+  position: relative;
+  width: 35%;
+  height: 35%;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 2px solid rgba(255, 255, 255, 0.24);
+  box-shadow: 0 0 0 4px rgba(10, 11, 14, 0.92);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.vinyl-label-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.vinyl-spindle {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #f4f5f7;
+  border: 2px solid rgba(10, 11, 14, 0.85);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+
+@keyframes vinylSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .fp-artwork {
-  width: min(74vw, 300px);
-  height: min(74vw, 300px);
-  max-height: 100%;
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
   aspect-ratio: 1;
   border-radius: 18px;
   object-fit: cover;
-  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.6);
-  transform: scale(0.94);
-  transition: transform 0.4s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.fp-artwork.is-playing {
-  transform: scale(1);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.12);
 }
 
 .fp-dots {

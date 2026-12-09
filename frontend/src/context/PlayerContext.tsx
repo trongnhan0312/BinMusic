@@ -69,6 +69,7 @@ interface PlayerContextValue {
   setSleepTimerEndOfTrack: () => void;
   cancelSleepTimer: () => void;
   showAirPlayPicker: () => Promise<boolean>;
+  getAudioElement: () => HTMLAudioElement | null;
   clearError: () => void;
 }
 
@@ -1357,6 +1358,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     syncMediaSessionPosition,
   ]);
 
+  const getAudioElement = useCallback(() => audioRef.current, []);
+
   return (
     <PlayerContext.Provider
       value={{
@@ -1402,6 +1405,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setSleepTimerEndOfTrack,
         cancelSleepTimer,
         showAirPlayPicker,
+        getAudioElement,
         clearError: () => setErrorMessage(null),
       }}
     >

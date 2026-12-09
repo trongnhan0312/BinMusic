@@ -67,6 +67,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     setSleepTimerEndOfTrack,
     cancelSleepTimer,
     showAirPlayPicker,
+    getAudioElement,
   } = usePlayer();
 
   const { isDownloaded, isDownloading, downloadTrack, removeDownload } = useOffline();
@@ -81,6 +82,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 
   const pagerRef = useRef<HTMLDivElement | null>(null);
   const seekTrackRef = useRef<HTMLDivElement | null>(null);
+  const vinylWrapperRef = useRef<HTMLDivElement | null>(null);
 
   const effDuration = duration > 0 ? duration : currentTrack?.duration ?? 0;
   const displayedTime = isDragging ? dragTime : currentTime;
@@ -100,6 +102,138 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
       setSheetDragY(0);
     }
   }, [isOpen]);
+
+  // Safe beat-reactive pulse for vinyl + thumbnail wrapper (captureStream AnalyserNode -> organic fallback)
+  useEffect(() => {
+    const wrapper = vinylWrapperRef.current;
+    const activePlayback = isOpen && isPlaying && !isBuffering;
+
+    if (!activePlayback) {
+      if (wrapper) {
+        wrapper.style.setProperty('--beat-scale', '1');
+        wrapper.style.setProperty('--beat-glow', '0');
+      }
+      return;
+    }
+
+    let rafId: number | null = null;
+    let audioCtx: AudioContext | null = null;
+    let analyser: AnalyserNode | null = null;
+    let freqData: Uint8Array | null = null;
+    let capturedStream: MediaStream | null = null;
+    let useLiveAnalyser = false;
+    let silentFrames = 0;
+
+    // Attempt safe non-intrusive captureStream() (NEVER createMediaElementSource on primary <audio>)
+    try {
+      const audio = getAudioElement() as
+        | (HTMLAudioElement & {
+            captureStream?: () => MediaStream;
+            mozCaptureStream?: () => MediaStream;
+          })
+        | null;
+      const AudioCtxCtor =
+        window.AudioContext ||
+        (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+
+      if (audio && AudioCtxCtor) {
+        const streamFn = audio.captureStream || audio.mozCaptureStream;
+        if (typeof streamFn === 'function') {
+          const stream = streamFn.call(audio);
+          if (stream && stream.getAudioTracks().length > 0) {
+            capturedStream = stream;
+            audioCtx = new AudioCtxCtor();
+            const source = audioCtx.createMediaStreamSource(stream);
+            analyser = audioCtx.createAnalyser();
+            analyser.fftSize = 128;
+            analyser.smoothingTimeConstant = 0.72;
+            source.connect(analyser);
+            freqData = new Uint8Array(analyser.frequencyBinCount);
+            useLiveAnalyser = true;
+            if (audioCtx.state === 'suspended') {
+              audioCtx.resume().catch(() => {});
+            }
+          }
+        }
+      }
+    } catch {
+      useLiveAnalyser = false;
+    }
+
+    let smoothedEnergy = 0;
+    const startTs = performance.now();
+
+    const tick = (now: number) => {
+      let targetEnergy = 0;
+
+      if (useLiveAnalyser && analyser && freqData) {
+        analyser.getByteFrequencyData(freqData as Uint8Array<ArrayBuffer>);
+        // Focus on low-end bass bins (20Hz - 150Hz)
+        let bassSum = 0;
+        const binCount = Math.min(5, freqData.length);
+        for (let i = 0; i < binCount; i++) {
+          bassSum += freqData[i];
+        }
+        const avgBass = binCount > 0 ? bassSum / (binCount * 255) : 0;
+        if (avgBass < 0.015) {
+          silentFrames += 1;
+          if (silentFrames > 28) {
+            // Cross-origin stream returned zeros -> switch to organic multi-layer beat oscillator
+            useLiveAnalyser = false;
+          }
+        } else {
+          silentFrames = 0;
+          targetEnergy = Math.min(1, Math.pow(avgBass, 1.35) * 1.45);
+        }
+      }
+
+      if (!useLiveAnalyser) {
+        // Multi-layer organic beat oscillator (~126 BPM kick + sub groove + subtle drift)
+        const t = (now - startTs) / 1000;
+        const bpm = 126 * Math.max(0.75, Math.min(1.5, playbackRate));
+        const beatPhase = (t * bpm) / 60;
+        const beatFrac = beatPhase - Math.floor(beatPhase);
+        const kick = Math.exp(-beatFrac * 7.2);
+        const halfBar = 0.5 + 0.5 * Math.sin(beatPhase * Math.PI * 0.5);
+        const microGroove = 0.5 + 0.5 * Math.sin(t * 5.7 + Math.cos(t * 2.3));
+        targetEnergy = Math.min(1, kick * (0.62 + 0.28 * halfBar) + microGroove * 0.12);
+      }
+
+      // Fast attack, smooth decay
+      const lerp = targetEnergy > smoothedEnergy ? 0.36 : 0.14;
+      smoothedEnergy += (targetEnergy - smoothedEnergy) * lerp;
+
+      const scale = 1 + smoothedEnergy * 0.045;
+      if (vinylWrapperRef.current) {
+        vinylWrapperRef.current.style.setProperty('--beat-scale', scale.toFixed(4));
+        vinylWrapperRef.current.style.setProperty('--beat-glow', smoothedEnergy.toFixed(3));
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+
+    return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      if (vinylWrapperRef.current) {
+        vinylWrapperRef.current.style.setProperty('--beat-scale', '1');
+        vinylWrapperRef.current.style.setProperty('--beat-glow', '0');
+      }
+      if (capturedStream) {
+        try {
+          capturedStream.getTracks().forEach((tr) => tr.stop());
+        } catch {
+          // ignore
+        }
+      }
+      if (audioCtx) {
+        audioCtx.close().catch(() => {});
+      }
+    };
+  }, [isOpen, isPlaying, isBuffering, playbackRate, getAudioElement]);
 
   if (!isOpen || !currentTrack) return null;
 
@@ -279,11 +413,26 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
         <div className="fp-center-wrap">
           <div ref={pagerRef} className="fp-pager" onScroll={handlePagerScroll}>
             <div className="fp-page fp-page-art">
-              <img
-                src={thumbUrl}
-                alt={currentTrack.title}
-                className={`fp-artwork ${isPlaying ? 'is-playing' : ''}`}
-              />
+              <div
+                ref={vinylWrapperRef}
+                className={`vinyl-artwork-wrapper ${isPlaying && !isBuffering ? 'is-playing' : ''}`}
+              >
+                <div className="vinyl-disc-slot" aria-hidden="true">
+                  <div
+                    className="vinyl-disc"
+                    style={{
+                      animationPlayState: isPlaying && !isBuffering ? 'running' : 'paused',
+                    }}
+                  >
+                    <div className="vinyl-sheen" />
+                    <div className="vinyl-label">
+                      <img src={thumbUrl} alt="" className="vinyl-label-img" />
+                      <div className="vinyl-spindle" />
+                    </div>
+                  </div>
+                </div>
+                <img src={thumbUrl} alt={currentTrack.title} className="fp-artwork" />
+              </div>
             </div>
 
             <div className="fp-page fp-page-lyrics">
