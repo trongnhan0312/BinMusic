@@ -1,0 +1,25 @@
+{
+  "name": "BinMusic",
+  "short_name": "BinMusic",
+  "description": "Nghe nhạc YouTube không quảng cáo, phát nền & hỗ trợ CarPlay Now Playing.",
+  "theme_color": "#0A0B0C",
+  "background_color": "#0A0B0C",
+  "display": "standalone",
+  "orientation": "portrait",
+  "start_url": "/",
+  "scope": "/",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
