@@ -60,6 +60,9 @@ export const HomePage: React.FC<HomePageProps> = ({
   const [continuationToken, setContinuationToken] = useState<string | null>(
     () => getCachedHomeFeed('music')?.continuationToken ?? null
   );
+  const [isPersonalized, setIsPersonalized] = useState<boolean>(
+    () => Boolean(getCachedHomeFeed('music')?.personalized ?? isYoutubeLoggedIn)
+  );
   const [isLoading, setIsLoading] = useState(() => !getCachedHomeFeed('music'));
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [quickPlayingId, setQuickPlayingId] = useState<string | null>(null);
@@ -77,6 +80,7 @@ export const HomePage: React.FC<HomePageProps> = ({
         const page = await fetchHomeFeed(feedMode, null, forceRefresh);
         setSections(page.sections ?? []);
         setContinuationToken(page.continuationToken ?? null);
+        setIsPersonalized(Boolean(page.personalized));
         if (page.cookieExpired) {
           onCookieExpired();
         }
@@ -102,6 +106,7 @@ export const HomePage: React.FC<HomePageProps> = ({
     if (cached) {
       setSections(cached.sections ?? []);
       setContinuationToken(cached.continuationToken ?? null);
+      setIsPersonalized(Boolean(cached.personalized));
       setIsLoading(false);
       return;
     }
@@ -242,18 +247,19 @@ export const HomePage: React.FC<HomePageProps> = ({
         </button>
       </div>
 
-      {isYoutubeLoggedIn && !isYoutubeCookieExpired && (
+      {isPersonalized && !isYoutubeCookieExpired && (
         <div
-          className="guest-banner"
+          className="guest-banner lg-surface"
           style={{
-            borderColor: 'rgba(0, 229, 163, 0.28)',
-            background: 'rgba(0, 229, 163, 0.08)',
+            borderColor: 'rgba(0, 229, 163, 0.3)',
+            background:
+              'linear-gradient(145deg, rgba(0, 229, 163, 0.14) 0%, rgba(255, 255, 255, 0.04) 100%), rgba(16, 18, 26, 0.48)',
             padding: '8px 12px',
           }}
         >
           <Sparkles size={15} className="accent-text shrink-0" />
-          <span style={{ flex: 1, color: 'rgba(255,255,255,0.9)', fontWeight: 500 }}>
-            Đề xuất cá nhân hóa{youtubeAccountName ? ` • ${youtubeAccountName}` : ''}
+          <span style={{ flex: 1, color: 'rgba(255,255,255,0.92)', fontWeight: 500 }}>
+            Đề xuất cá nhân hóa từ YouTube Music{youtubeAccountName ? ` • ${youtubeAccountName}` : ''}
           </span>
           <button
             type="button"
@@ -281,10 +287,10 @@ export const HomePage: React.FC<HomePageProps> = ({
         </div>
       )}
 
-      {!isYoutubeLoggedIn && !isYoutubeCookieExpired && !bannerDismissed && (
+      {!isPersonalized && !isYoutubeLoggedIn && !isYoutubeCookieExpired && !bannerDismissed && (
         <div className="guest-banner">
           <UserPlus size={18} className="accent-text shrink-0" />
-          <span>Đăng nhập Cookie YouTube trong Cài đặt để xem đề xuất riêng của bạn</span>
+          <span>Kết nối Cookie YouTube trong Cài đặt để nhận đề xuất đúng gu của bạn</span>
           <button
             type="button"
             className="icon-hit-btn-sm"
@@ -391,6 +397,7 @@ export const HomePage: React.FC<HomePageProps> = ({
 
                     const tr = item.track;
                     const isCurrent = currentTrack?.videoID === tr.videoID;
+                    const trackIdx = sectionTracks.findIndex((t) => t.videoID === tr.videoID);
                     return (
                       <div
                         key={item.id}
@@ -398,7 +405,13 @@ export const HomePage: React.FC<HomePageProps> = ({
                         onPointerDown={() => {
                           prefetchTrackStreams([tr.videoID], true).catch(() => {});
                         }}
-                        onClick={() => playSingleTrackWithRadio(tr)}
+                        onClick={() => {
+                          if (sectionTracks.length > 1 && trackIdx >= 0) {
+                            playPlaylist(sectionTracks, trackIdx, false);
+                          } else {
+                            playSingleTrackWithRadio(tr);
+                          }
+                        }}
                         role="button"
                         tabIndex={0}
                       >

@@ -22,7 +22,7 @@ _USER_AGENT = (
 )
 
 STREAM_CACHE_TTL = 20 * 60  # 20 minutes
-HOME_CACHE_TTL = 5 * 60  # 5 minutes (strictly isolated per guest vs auth_<hash>)
+HOME_CACHE_TTL = 10 * 60  # 10 minutes (strictly isolated per guest vs auth_<hash>)
 SUGGESTIONS_CACHE_TTL = 5 * 60  # 5 minutes
 LYRICS_CACHE_TTL = 30 * 60  # 30 minutes
 LYRICS_CACHE_VERSION = "v3"
@@ -1465,9 +1465,15 @@ def _convert_ytmusic_home_shelves(raw_shelves: List[Dict[str, Any]]) -> List[dic
 
             if vid and not (isinstance(pid, str) and pid.startswith("RD") and not entry.get("artists")):
                 artists = entry.get("artists") or []
-                artist_names = [a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")]
+                artist_names = [
+                    str(a.get("name") or "").strip()
+                    for a in artists
+                    if isinstance(a, dict) and str(a.get("name") or "").strip()
+                ]
                 channel = ", ".join(artist_names) or "YouTube Music"
                 dur = float(entry.get("duration_seconds") or 0) or parse_youtube_duration(entry.get("duration"))
+                if not item_title:
+                    continue
                 parsed = _make_track_item(
                     {
                         "videoID": vid,
@@ -1479,6 +1485,8 @@ def _convert_ytmusic_home_shelves(raw_shelves: List[Dict[str, Any]]) -> List[dic
                 )
             elif pid or (isinstance(bid, str) and (bid.startswith("VL") or bid.startswith("MPRE"))):
                 pl_id = str(pid) if pid else _strip_vl(bid)
+                if not pl_id and not (isinstance(bid, str) and (bid.startswith("VL") or bid.startswith("MPRE"))):
+                    continue
                 is_mix = (
                     (pl_id or "").startswith("RD")
                     or (isinstance(bid, str) and bid.startswith("VLRD"))
@@ -1491,6 +1499,7 @@ def _convert_ytmusic_home_shelves(raw_shelves: List[Dict[str, Any]]) -> List[dic
                         desc = ", ".join(a.get("name", "") for a in authors if isinstance(a, dict) and a.get("name"))
                 parsed = _make_playlist_item(bid, pl_id, vid, item_title, desc, thumb, is_mix)
             else:
+                # Skip non-playable entries (artist profiles, podcast hubs, etc.)
                 continue
 
             if parsed and parsed["id"] not in seen:
@@ -1606,6 +1615,7 @@ async def fetch_initial_home(
             pass
 
     # For authenticated Music home, try ytmusicapi browser auth first for rich personalized shelves
+    ytm_loaded = False
     if mode == "music" and norm_cookie and _YTMusic is not None:
         try:
             ytm_sections = await asyncio.wait_for(
@@ -1614,10 +1624,13 @@ async def fetch_initial_home(
             )
             if ytm_sections:
                 merged = _merge_sections(merged, ytm_sections)
+                personalized = True
+                ytm_loaded = True
         except Exception:
             pass
 
-    for page_idx in range(3):
+    max_pages = 1 if (ytm_loaded and len(merged) >= 6) else 3
+    for page_idx in range(max_pages):
         try:
             page = await fetch_home_page(
                 mode=mode,
@@ -1628,8 +1641,11 @@ async def fetch_initial_home(
         except Exception:
             break
         if page_idx == 0:
-            personalized = personalized or bool(page.get("personalized"))
-            cookie_expired = bool(page.get("cookieExpired"))
+            if page.get("cookieExpired"):
+                cookie_expired = True
+                personalized = False
+            else:
+                personalized = personalized or bool(page.get("personalized"))
         merged = _merge_sections(merged, page["sections"])
         token = page.get("continuationToken")
         if not token or len(merged) >= 10:

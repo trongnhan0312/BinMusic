@@ -435,10 +435,11 @@ button:disabled {
   position: relative;
   width: 156px;
   height: 156px;
-  border-radius: 12px;
+  border-radius: 14px;
   overflow: hidden;
-  background: var(--surface-elevated);
-  border: 1px solid var(--hairline);
+  background: var(--lg-surface-bg);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-shadow-surface);
   margin-bottom: 8px;
 }
 
