@@ -50,7 +50,7 @@ SPONSORBLOCK_CACHE_TTL = 24 * 60 * 60  # 24 hours in RAM
 RADIO_CACHE_TTL = 30 * 60  # 30 minutes in RAM
 COLLECTIONS_CACHE_TTL = 60 * 60  # 60 minutes in RAM
 COLLECTION_DETAIL_TTL = 30 * 60  # 30 minutes in RAM
-LYRICS_CACHE_VERSION = "v3"
+LYRICS_CACHE_VERSION = "v4"
 _stream_cache: Dict[str, Tuple[dict, float]] = {}
 _home_cache: Dict[str, Tuple[dict, float]] = {}
 _HOME_CACHE_MAX_ENTRIES = 100
@@ -2930,6 +2930,7 @@ async def _fetch_lyrics_uncached(
         return _cache_and_return(
             {
                 "type": "none",
+                "synced": False,
                 "isSynced": False,
                 "lines": [],
                 "source": "BinMusic",
@@ -2938,13 +2939,48 @@ async def _fetch_lyrics_uncached(
         )
 
     is_remix = _is_remix_variant(title, artist)
-    has_intro_risk = _has_video_intro_risk(title, artist)
     effective_duration = float(duration or 0.0)
 
-    # Step 2: Primary source — LRCLIB (with proportional time-scaling for Remix tracks)
+    # Step 2: Primary source — LRCLIB (/api/get exact lookup first, then /api/search fallback)
     title_candidates = _extract_title_candidates(title, artist)
     cleaned_artist = _clean_lyrics_artist(artist)
     artist_is_remix_channel = bool(_CHANNEL_HINT_RE.search(_strip_diacritics(artist)))
+    client = _get_yt_http_client()
+
+    # Step 2a: Direct exact lookup via https://lrclib.net/api/get (fast path)
+    if title_candidates and cleaned_artist and not artist_is_remix_channel and not is_remix:
+        primary_title = title_candidates[0]
+        get_params: Dict[str, Any] = {
+            "track_name": primary_title,
+            "artist_name": cleaned_artist,
+        }
+        if effective_duration > 0:
+            get_params["duration"] = int(round(effective_duration))
+        try:
+            get_resp = await client.get(
+                "https://lrclib.net/api/get",
+                params=get_params,
+                headers={"User-Agent": "BinMusic/2.3 (Web)"},
+                timeout=5.0,
+            )
+            if get_resp.status_code == 200:
+                exact_hit = get_resp.json()
+                if isinstance(exact_hit, dict) and _title_match_score(primary_title, exact_hit) >= 0.75:
+                    if exact_hit.get("syncedLyrics"):
+                        lines = _parse_lrc(exact_hit["syncedLyrics"])
+                        if lines:
+                            return _cache_and_return(
+                                {
+                                    "type": "synced",
+                                    "synced": True,
+                                    "isSynced": True,
+                                    "lines": lines,
+                                    "source": "LRCLib",
+                                    "isRemix": False,
+                                }
+                            )
+        except Exception:
+            pass
 
     queries: List[Tuple[str, str]] = []  # (search_query, expected_core_title)
     for cand in title_candidates:
@@ -2960,7 +2996,7 @@ async def _fetch_lyrics_uncached(
             seen_q.add(key)
             dedup_queries.append((q_str, expected))
 
-    client = _get_yt_http_client()
+    # Step 2b: Fallback search via https://lrclib.net/api/search
     for q_str, expected_title in dedup_queries:
         try:
             resp = await client.get(
@@ -2995,39 +3031,39 @@ async def _fetch_lyrics_uncached(
             # Sort by closest duration among strong title matches so exact audio version wins
             scored_hits.sort(key=lambda item: (item[1], -round(item[0], 2)))
 
-            # Synced lyrics from LRCLIB: exact match for studio tracks, proportional scaling for Remix tracks
-            max_sync_diff = 0.8 if has_intro_risk else 1.5
-            if effective_duration > 0:
-                for _, dur_diff, hit in scored_hits:
-                    if not hit.get("syncedLyrics"):
-                        continue
-                    h_dur = float(hit.get("duration") or 0)
-                    if not is_remix and dur_diff <= max_sync_diff:
+            # Prioritize syncedLyrics (allow up to 20s diff for YouTube MVs with intros/outros; user has sync offset)
+            for _, dur_diff, hit in scored_hits:
+                if not hit.get("syncedLyrics"):
+                    continue
+                h_dur = float(hit.get("duration") or 0)
+                if not is_remix and (effective_duration <= 0 or dur_diff <= 20.0):
+                    lines = _parse_lrc(hit["syncedLyrics"])
+                    if lines:
+                        return _cache_and_return(
+                            {
+                                "type": "synced",
+                                "synced": True,
+                                "isSynced": True,
+                                "lines": lines,
+                                "source": "LRCLib",
+                                "isRemix": False,
+                            }
+                        )
+                elif is_remix and effective_duration > 0 and h_dur > 30:
+                    ratio = effective_duration / h_dur
+                    if 0.72 <= ratio <= 1.38:
                         lines = _parse_lrc(hit["syncedLyrics"])
                         if lines:
                             return _cache_and_return(
                                 {
                                     "type": "synced",
+                                    "synced": True,
                                     "isSynced": True,
-                                    "lines": lines,
-                                    "source": "LRCLib",
-                                    "isRemix": False,
+                                    "lines": _scale_lrc_lines(lines, ratio),
+                                    "source": "LRCLib (Remix Sync)",
+                                    "isRemix": True,
                                 }
                             )
-                    elif is_remix and h_dur > 30:
-                        ratio = effective_duration / h_dur
-                        if 0.72 <= ratio <= 1.38:
-                            lines = _parse_lrc(hit["syncedLyrics"])
-                            if lines:
-                                return _cache_and_return(
-                                    {
-                                        "type": "synced",
-                                        "isSynced": True,
-                                        "lines": _scale_lrc_lines(lines, ratio),
-                                        "source": "LRCLib (Remix Sync)",
-                                        "isRemix": True,
-                                    }
-                                )
 
             # Plain lyrics fallback from LRCLIB
             scored_hits.sort(key=lambda item: (-round(item[0], 2), item[1]))
@@ -3035,20 +3071,18 @@ async def _fetch_lyrics_uncached(
             raw_plain = best_hit.get("plainLyrics") or best_hit.get("syncedLyrics") or ""
             plain_lines = _strip_lrc_to_plain_lines(raw_plain)
             if plain_lines:
-                note = (
-                    "Bản phối Remix — hiển thị lời bài hát"
-                    if is_remix
-                    else ("Hiển thị lời bài hát (bản MV/Video)" if has_intro_risk else "Hiển thị lời bài hát")
-                )
+                plain_text = "\n".join(ln["text"] for ln in plain_lines)
                 return _cache_and_return(
                     {
                         "type": "plain",
+                        "synced": False,
                         "isSynced": False,
                         "lines": plain_lines,
-                        "plainLyrics": "\n".join(ln["text"] for ln in plain_lines),
+                        "plain": plain_text,
+                        "plainLyrics": plain_text,
                         "source": "LRCLib",
                         "isRemix": is_remix,
-                        "note": note,
+                        "note": "Lời bài hát này chưa hỗ trợ chạy theo nhịp",
                     }
                 )
         except Exception:
@@ -3063,6 +3097,7 @@ async def _fetch_lyrics_uncached(
             return _cache_and_return(
                 {
                     "type": "none",
+                    "synced": False,
                     "isSynced": False,
                     "lines": [],
                     "source": "BinMusic",
@@ -3073,6 +3108,7 @@ async def _fetch_lyrics_uncached(
             return _cache_and_return(
                 {
                     "type": "synced",
+                    "synced": True,
                     "isSynced": True,
                     "lines": yt_captions,
                     "source": "YouTube Transcript",
@@ -3083,6 +3119,7 @@ async def _fetch_lyrics_uncached(
     return _cache_and_return(
         {
             "type": "none",
+            "synced": False,
             "isSynced": False,
             "lines": [],
             "source": "BinMusic",

@@ -407,7 +407,11 @@ async def cache_control_headers_middleware(request: Request, call_next):
     if norm.startswith(("/license", "/admin", "/billing", "/device")):
         response.headers["Cache-Control"] = "no-store"
     elif request.method == "GET" and response.status_code < 400:
-        if norm.startswith(("/lyrics", "/radio", "/sponsorblock")):
+        if norm.startswith("/lyrics"):
+            response.headers["Cache-Control"] = (
+                "public, max-age=86400, s-maxage=86400, stale-while-revalidate=86400"
+            )
+        elif norm.startswith(("/radio", "/sponsorblock")):
             response.headers["Cache-Control"] = (
                 "public, max-age=1800, s-maxage=86400, stale-while-revalidate=86400"
             )

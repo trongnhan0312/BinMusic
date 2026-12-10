@@ -97,7 +97,9 @@ export type LyricsMode = 'synced' | 'plain' | 'none';
 export interface TrackLyrics {
   type?: LyricsMode;
   lines: LyricLine[];
+  plain?: string;
   plainLyrics?: string;
+  synced?: boolean;
   isSynced: boolean;
   source: string;
   isRemix?: boolean;
