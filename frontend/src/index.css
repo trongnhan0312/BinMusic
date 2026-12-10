@@ -79,8 +79,8 @@ body,
   margin: 0;
   padding: 0;
   width: 100%;
-  min-height: 100dvh;
-  height: 100dvh;
+  height: 100%;
+  min-height: 100%;
   background-color: var(--bg);
   background: var(--bg);
   color: var(--text-primary);
@@ -201,8 +201,8 @@ button:disabled {
 .app-shell {
   position: relative;
   width: 100%;
-  min-height: 100dvh;
-  height: 100dvh;
+  height: 100%;
+  min-height: 100%;
   max-width: 680px;
   margin: 0 auto;
   background: var(--bg);
@@ -215,11 +215,11 @@ button:disabled {
   min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  padding-bottom: calc(88px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(74px + max(8px, calc(env(safe-area-inset-bottom, 0px) - 10px)));
 }
 
 .app-main.has-mini {
-  padding-bottom: calc(164px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(146px + max(8px, calc(env(safe-area-inset-bottom, 0px) - 10px)));
 }
 
 .page-container {
@@ -1294,11 +1294,12 @@ button:disabled {
 /* Bottom Chrome (Floating Liquid Glass MiniPlayer + Dock TabBar) */
 .bottom-chrome {
   position: fixed;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  right: 0;
   bottom: 0;
   width: 100%;
   max-width: 680px;
+  margin: 0 auto;
   z-index: 30;
   background: transparent;
   pointer-events: none;
@@ -1306,7 +1307,7 @@ button:disabled {
 
 .mini-player {
   pointer-events: auto;
-  margin: 0 12px 10px;
+  margin: 0 12px 7px;
   background: var(--lg-bar-bg);
   backdrop-filter: var(--lg-blur-bar);
   -webkit-backdrop-filter: var(--lg-blur-bar);
@@ -1394,10 +1395,16 @@ button:disabled {
   backdrop-filter: var(--lg-blur-bar);
   -webkit-backdrop-filter: var(--lg-blur-bar);
   border-top: 1px solid var(--lg-border-strong);
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
   box-shadow:
     inset 0 1px 1px rgba(255, 255, 255, 0.45),
     0 -10px 30px rgba(0, 0, 0, 0.36);
-  padding: 8px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+  margin-bottom: 0;
+  padding-top: 6px;
+  padding-left: 12px;
+  padding-right: 12px;
+  padding-bottom: max(8px, calc(env(safe-area-inset-bottom, 0px) - 10px));
 }
 
 .tab-btn {
@@ -2392,7 +2399,7 @@ button:disabled {
 
 .toast-pill {
   position: fixed;
-  bottom: calc(156px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(142px + max(8px, calc(env(safe-area-inset-bottom, 0px) - 10px)));
   left: 50%;
   transform: translateX(-50%);
   z-index: 90;
