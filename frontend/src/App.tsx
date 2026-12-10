@@ -345,7 +345,7 @@ const AppShell: React.FC = () => {
     invalidateClientCollectionsCache();
 
     if (activeTab === 'home' && !selectedRemotePlaylist) {
-      // Refresh Home recommendations + Collections + Account/Plan in place without interrupting playback
+      // Home tab: strictly soft-refresh Home recommendations, Collections & Account/Plan — NEVER touch <audio> or stream cache
       syncYouTubeAuthStatus();
       await Promise.allSettled([
         fetchHomeFeed('music', null, true),
@@ -357,7 +357,20 @@ const AppShell: React.FC = () => {
       return;
     }
 
-    // All other tabs: update Service Worker, clear caches, and cleanly reload the entire app
+    // Other tabs: NEVER reload the page while music is playing (prevents iOS playback stall / loading spinner hang)
+    if (isPlaying) {
+      syncYouTubeAuthStatus();
+      await Promise.allSettled([
+        refreshEntitlement(true),
+        fetchHomeFeed('music', null, true),
+        fetchHomeCollections(12, true),
+      ]);
+      setAuthRevision((r) => r + 1);
+      showToast('Đã làm mới dữ liệu');
+      return;
+    }
+
+    // Music is paused/stopped: safe to update Service Worker and reload the app cleanly
     await applyAppUpdateNow();
   };
 

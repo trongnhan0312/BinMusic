@@ -277,40 +277,25 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return () => window.clearTimeout(timer);
   }, [entitlement.plan, entitlement.hasAds, entitlement.has_ads]);
 
-  // Cold-start / post-update instant restore: pre-warm <audio> with cached or freshly resolved URL
-  // for the last track in localStorage so pressing Play starts in 0ms without waiting.
+  // Cold-start / post-update instant restore: silently prefetch URL into cache (NEVER auto-play or trigger isLoading spinner)
   useEffect(() => {
     const saved = initialPersisted.current;
     if (!saved) return;
     const savedTrack = saved.lastQueue[saved.lastIndex];
     if (!savedTrack?.videoID) return;
 
-    const quality = audioQualityRef.current;
-    const applyPrewarmedUrl = (streamUrl: string) => {
-      const audio = audioRef.current;
-      // Do not overwrite if user has already started playing or switched tracks
-      if (!audio || shouldPlayRef.current || playRequestIdRef.current > 0) return;
-      if (audio.getAttribute('src')) return;
-      activeStreamModeRef.current = 'direct';
-      audio.removeAttribute('crossorigin');
-      audio.preload = 'auto';
-      audio.src = streamUrl;
-      if (saved.lastPosition > 0) {
-        pendingSeekRef.current = saved.lastPosition;
-      }
-    };
+    // Guarantee idle state on cold start / page reload so iOS Safari never gets stuck in loading spinner
+    shouldPlayRef.current = false;
+    isBufferingRef.current = false;
+    setIsPlaying(false);
+    setIsLoading(false);
+    setIsBuffering(false);
 
+    const quality = audioQualityRef.current;
     const cached = getCachedDirectAudioInfo(savedTrack.videoID, quality);
-    if (cached?.stream_url) {
-      applyPrewarmedUrl(cached.stream_url);
-    } else {
-      resolveDirectAudioStream(savedTrack.videoID, { quality })
-        .then((info) => {
-          if (info?.stream_url) {
-            applyPrewarmedUrl(info.stream_url);
-          }
-        })
-        .catch(() => {});
+    if (!cached?.stream_url) {
+      // Silently warm the client stream cache in background without touching <audio> src until user taps Play
+      resolveDirectAudioStream(savedTrack.videoID, { quality }).catch(() => {});
     }
 
     // Also silently warm the next 2 tracks in the restored queue
@@ -1276,6 +1261,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           .catch((err) => {
             if (playRequestIdRef.current !== reqId) return;
             if (err?.name === 'AbortError') return;
+            // iOS Safari autoplay policy rejection -> immediately release loading spinner and wait for user tap
+            if (err?.name === 'NotAllowedError') {
+              shouldPlayRef.current = false;
+              isBufferingRef.current = false;
+              setIsBuffering(false);
+              setIsLoading(false);
+              setIsPlaying(false);
+              syncMediaSessionPlaybackState(false);
+              return;
+            }
             if (mode === 'direct') {
               // Browser rejected direct stream (e.g. NotSupportedError / IP-bound 403) -> fallback to Mac mini proxy
               const streamKey = `${track.videoID}_${audioQualityRef.current}`;
@@ -2812,6 +2807,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         window.clearTimeout(carplayResumeWatchdogRef.current);
         carplayResumeWatchdogRef.current = null;
       }
+      isBufferingRef.current = false;
+      setIsBuffering(false);
+      setIsLoading(false);
       setIsPlaying(false);
       syncMediaSessionPlaybackState(false);
       // If paused externally by CarPlay / Bluetooth disconnect while user was playing, persist exact position immediately
@@ -2824,7 +2822,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const onLoadStart = () => {
-      if (!audio.getAttribute('src')) return;
+      if (!audio.getAttribute('src') || !shouldPlayRef.current) return;
       isBufferingRef.current = true;
       setIsBuffering(true);
       setIsLoading(true);
@@ -2846,14 +2844,41 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       }
       if (shouldPlayRef.current && audio.paused) {
-        audio.play().catch(() => {});
+        audio.play().catch((err) => {
+          if (err?.name === 'NotAllowedError') {
+            shouldPlayRef.current = false;
+            isBufferingRef.current = false;
+            setIsBuffering(false);
+            setIsLoading(false);
+            setIsPlaying(false);
+            syncMediaSessionPlaybackState(false);
+          }
+        });
       }
     };
-    const onEnded = () => handleTrackFinish();
+    const onEnded = () => {
+      isBufferingRef.current = false;
+      setIsBuffering(false);
+      setIsLoading(false);
+      handleTrackFinish();
+    };
+
+    const onAbort = () => {
+      if (!shouldPlayRef.current || !audio.getAttribute('src')) {
+        isBufferingRef.current = false;
+        setIsBuffering(false);
+        setIsLoading(false);
+      }
+    };
 
     const onError = () => {
       // Ignore errors triggered while intentionally clearing <audio src>
-      if (!audio.getAttribute('src')) return;
+      if (!audio.getAttribute('src')) {
+        isBufferingRef.current = false;
+        setIsBuffering(false);
+        setIsLoading(false);
+        return;
+      }
       // Safe fallback: if an audio ad fails to load, skip immediately into the pending track
       if (isPlayingAdRef.current) {
         clearAdWatchdog();
@@ -2867,6 +2892,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (pending) {
           playTrackAt(pending.idx, pending.queue, false, 0, 0, true);
         }
+        return;
+      }
+      if (!shouldPlayRef.current) {
+        isBufferingRef.current = false;
+        setIsBuffering(false);
+        setIsLoading(false);
+        setIsPlaying(false);
         return;
       }
       scheduleNetworkRetry();
@@ -2929,9 +2961,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (idx !== null && queueRef.current[idx]) {
         syncMediaSessionMetadata(queueRef.current[idx]);
       }
-      const persisted = loadPersistedPlaybackState();
-      const wantsResume = shouldPlayRef.current || Boolean(persisted?.wasPlayingBeforeSuspend);
-      if (wantsResume && (audio.paused || !audio.getAttribute('src') || audio.error || audio.readyState === 0)) {
+      // Only auto-resume on wake if the user actively initiated playback in this session
+      // (never auto-play on cold reload without user gesture, which triggers iOS NotAllowedError)
+      if (shouldPlayRef.current && (audio.paused || !audio.getAttribute('src') || audio.error || audio.readyState === 0)) {
         mediaActionsRef.current.resume();
       }
     };
@@ -2954,6 +2986,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     audio.addEventListener('canplay', onCanPlay);
     audio.addEventListener('ended', onEnded);
     audio.addEventListener('error', onError);
+    audio.addEventListener('abort', onAbort);
 
     window.addEventListener('online', handleNetworkRecovered);
     window.addEventListener('pagehide', handlePageSuspend);
@@ -2988,6 +3021,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audio.removeEventListener('canplay', onCanPlay);
       audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('error', onError);
+      audio.removeEventListener('abort', onAbort);
 
       window.removeEventListener('online', handleNetworkRecovered);
       window.removeEventListener('pagehide', handlePageSuspend);
