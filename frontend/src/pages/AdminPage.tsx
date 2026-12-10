@@ -31,11 +31,8 @@ import {
 const ADMIN_TOKEN_SESSION_KEY = 'binmusic_admin_token_v1';
 
 const PLAN_OPTIONS: Array<{ value: LicensePlanType; label: string }> = [
-  { value: 'GIFT_FREE_30D', label: 'Tặng VIP 30 ngày (GIFT_FREE_30D)' },
-  { value: 'GIFT_FREE_365D', label: 'Tặng VIP 1 năm (GIFT_FREE_365D)' },
-  { value: 'GIFT_LIFETIME', label: 'VIP Vĩnh viễn (GIFT_LIFETIME)' },
-  { value: 'MONTHLY_30D', label: 'Pro Tháng 30 ngày (MONTHLY_30D)' },
-  { value: 'YEARLY_365D', label: 'Pro Năm 365 ngày (YEARLY_365D)' },
+  { value: 'MONTHLY_30D', label: 'Pro 1 tháng (30 ngày)' },
+  { value: 'YEARLY_365D', label: 'Pro 1 năm (365 ngày)' },
 ];
 
 function formatDate(ts: number | null | undefined): string {
@@ -93,7 +90,7 @@ export const AdminPage: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'devices' | 'keys'>('devices');
 
   // Create key form state
-  const [planType, setPlanType] = useState<LicensePlanType>('GIFT_FREE_30D');
+  const [planType, setPlanType] = useState<LicensePlanType>('MONTHLY_30D');
   const [quantity, setQuantity] = useState(1);
   const [maxDevices, setMaxDevices] = useState(1);
   const [note, setNote] = useState('');
@@ -195,10 +192,9 @@ export const AdminPage: React.FC = () => {
   const handleUpdateDevice = async (
     deviceId: string,
     payload: {
-      plan?: 'FREE' | 'PRO_MONTHLY' | 'PRO_YEARLY' | 'VIP_FREE';
+      plan?: 'FREE' | 'PRO_MONTHLY' | 'PRO_YEARLY';
       extend_days?: number;
       is_blocked?: boolean;
-      set_lifetime?: boolean;
     },
     successMsg: string
   ) => {
@@ -337,15 +333,18 @@ export const AdminPage: React.FC = () => {
         const retentionPct =
           stats.retentionPct ??
           (totalDevices > 0 ? Math.min(100, Math.round((stats.activeDevices24h / totalDevices) * 100)) : 0);
-        const breakdown = stats.planBreakdown ?? stats.plan_breakdown ?? {
-          free: Math.max(0, totalDevices - stats.proDevices),
-          pro: stats.proDevices,
-          vip: 0,
-        };
+        const breakdown = stats.planBreakdown;
+        const breakdownSnake = stats.plan_breakdown;
+        const freeCount =
+          breakdown?.free ?? breakdownSnake?.free ?? Math.max(0, totalDevices - stats.proDevices);
+        const proMonthlyCount =
+          breakdown?.proMonthly ?? breakdownSnake?.pro_monthly ?? 0;
+        const proYearlyCount =
+          breakdown?.proYearly ?? breakdownSnake?.pro_yearly ?? 0;
         const breakdownRows = [
-          { label: 'Free', count: breakdown.free },
-          { label: 'Pro Tháng/Năm', count: breakdown.pro },
-          { label: 'VIP Free', count: breakdown.vip },
+          { label: 'Free', count: freeCount },
+          { label: 'Pro 1 tháng', count: proMonthlyCount },
+          { label: 'Pro 1 năm', count: proYearlyCount },
         ];
         const maxBreakdown = Math.max(1, ...breakdownRows.map((r) => r.count));
         const alertCount =
@@ -478,10 +477,10 @@ export const AdminPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Col 2 Bottom: Đang dùng Pro / VIP (Emerald Border + Check) */}
+            {/* Col 2 Bottom: Đang dùng Pro (Emerald Border + Check) */}
             <div className="bento-card bento-col2-bot bento-pro-card">
               <div className="bento-head">
-                <span className="bento-title">Đang dùng Pro / VIP</span>
+                <span className="bento-title">Đang dùng Pro</span>
               </div>
               <div className="bento-hero-num" style={{ color: '#22c55e' }}>
                 {stats.proDevices}
@@ -786,13 +785,13 @@ export const AdminPage: React.FC = () => {
                         {dev.isBlocked
                           ? 'BỊ KHÓA'
                           : dev.isPro
-                            ? dev.isLifetime
-                              ? `${dev.plan} · Vĩnh viễn`
-                              : dev.plan
+                            ? dev.plan === 'PRO_YEARLY'
+                              ? 'Pro 1 năm'
+                              : 'Pro 1 tháng'
                             : 'FREE'}
                       </span>
                       <div className="admin-sub">
-                        {dev.isPro && !dev.isLifetime ? `Hết hạn: ${formatDate(dev.expiresAt)}` : ''}
+                        {dev.isPro && dev.expiresAt ? `Hết hạn: ${formatDate(dev.expiresAt)}` : ''}
                       </div>
                     </td>
                     <td>
@@ -814,8 +813,8 @@ export const AdminPage: React.FC = () => {
                           onClick={() =>
                             void handleUpdateDevice(
                               dev.deviceId,
-                              { extend_days: 30 },
-                              'Đã cộng +30 ngày VIP'
+                              { plan: 'PRO_MONTHLY', extend_days: 30 },
+                              'Đã cộng +30 ngày (Pro 1 tháng)'
                             )
                           }
                         >
@@ -827,25 +826,12 @@ export const AdminPage: React.FC = () => {
                           onClick={() =>
                             void handleUpdateDevice(
                               dev.deviceId,
-                              { extend_days: 365 },
-                              'Đã cộng +365 ngày VIP'
+                              { plan: 'PRO_YEARLY', extend_days: 365 },
+                              'Đã cộng +365 ngày (Pro 1 năm)'
                             )
                           }
                         >
                           +1 năm
-                        </button>
-                        <button
-                          type="button"
-                          className="admin-mini-btn is-accent"
-                          onClick={() =>
-                            void handleUpdateDevice(
-                              dev.deviceId,
-                              { plan: 'VIP_FREE', set_lifetime: true },
-                              'Đã bật VIP Vĩnh viễn'
-                            )
-                          }
-                        >
-                          Vĩnh viễn
                         </button>
                         <button
                           type="button"
@@ -995,11 +981,9 @@ export const AdminPage: React.FC = () => {
                         </div>
                       )}
                       <div className="admin-sub">
-                        {k.durationDays === null
-                          ? 'Vĩnh viễn'
-                          : k.expiresAt
-                            ? `Hết hạn: ${formatDate(k.expiresAt)}`
-                            : `${k.durationDays} ngày từ lúc kích hoạt`}
+                        {k.expiresAt
+                          ? `Hết hạn: ${formatDate(k.expiresAt)}`
+                          : `${k.durationDays ?? 30} ngày từ lúc kích hoạt`}
                       </div>
                     </td>
                     <td>

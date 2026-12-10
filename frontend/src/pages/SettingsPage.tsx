@@ -314,9 +314,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div style={{ minWidth: 0 }}>
                 <div className="row-main-text">
                   {isPro
-                    ? entitlement.isLifetime
-                      ? 'VIP Vĩnh viễn'
-                      : `BinMusic Pro (${entitlement.plan})`
+                    ? entitlement.plan === 'PRO_YEARLY'
+                      ? 'BinMusic Pro (Gói Năm)'
+                      : 'BinMusic Pro (Gói Tháng)'
                     : 'BinMusic Free'}
                 </div>
                 {!isPro && (

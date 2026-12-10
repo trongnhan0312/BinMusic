@@ -90,14 +90,9 @@ export interface TrackLyrics {
   reason?: string;
 }
 
-export type DevicePlan = 'FREE' | 'PRO_MONTHLY' | 'PRO_YEARLY' | 'VIP_FREE';
+export type DevicePlan = 'FREE' | 'PRO_MONTHLY' | 'PRO_YEARLY';
 
-export type LicensePlanType =
-  | 'MONTHLY_30D'
-  | 'YEARLY_365D'
-  | 'GIFT_FREE_30D'
-  | 'GIFT_FREE_365D'
-  | 'GIFT_LIFETIME';
+export type LicensePlanType = 'MONTHLY_30D' | 'YEARLY_365D';
 
 export interface DeviceEntitlement {
   deviceId: string;
@@ -180,12 +175,14 @@ export interface AdminStats {
   planBreakdown?: {
     free: number;
     pro: number;
-    vip: number;
+    proMonthly?: number;
+    proYearly?: number;
   };
   plan_breakdown?: {
     free: number;
     pro: number;
-    vip: number;
+    pro_monthly?: number;
+    pro_yearly?: number;
   };
   totalKeys: number;
   activeKeys: number;

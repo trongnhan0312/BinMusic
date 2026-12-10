@@ -38,31 +38,16 @@ PLAN_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     "MONTHLY_30D": {
         "device_plan": "PRO_MONTHLY",
         "duration_days": 30,
-        "label": "Pro Tháng (30 ngày)",
+        "label": "Pro 1 tháng (30 ngày)",
     },
     "YEARLY_365D": {
         "device_plan": "PRO_YEARLY",
         "duration_days": 365,
-        "label": "Pro Năm (365 ngày)",
-    },
-    "GIFT_FREE_30D": {
-        "device_plan": "VIP_FREE",
-        "duration_days": 30,
-        "label": "Tặng VIP 30 ngày",
-    },
-    "GIFT_FREE_365D": {
-        "device_plan": "VIP_FREE",
-        "duration_days": 365,
-        "label": "Tặng VIP 1 năm",
-    },
-    "GIFT_LIFETIME": {
-        "device_plan": "VIP_FREE",
-        "duration_days": None,
-        "label": "VIP Vĩnh viễn",
+        "label": "Pro 1 năm (365 ngày)",
     },
 }
 
-VALID_DEVICE_PLANS = ("FREE", "PRO_MONTHLY", "PRO_YEARLY", "VIP_FREE")
+VALID_DEVICE_PLANS = ("FREE", "PRO_MONTHLY", "PRO_YEARLY")
 
 
 def get_admin_access_token() -> str:
@@ -261,6 +246,52 @@ class LicensingStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_email ON orders(user_email)")
             # Migrate any legacy TRIAL rows cleanly to permanent FREE tier
             conn.execute("UPDATE devices SET plan = 'FREE', expires_at = NULL WHERE UPPER(plan) = 'TRIAL'")
+            # Migrate legacy VIP_FREE devices and GIFT_* keys to PRO_MONTHLY / PRO_YEARLY
+            mig_now = time.time()
+            conn.execute(
+                """
+                UPDATE devices
+                SET plan = 'PRO_MONTHLY'
+                WHERE UPPER(plan) = 'VIP_FREE'
+                  AND expires_at IS NOT NULL
+                  AND expires_at > ?
+                  AND (expires_at - ?) <= ?
+                """,
+                (mig_now, mig_now, 45 * 86400),
+            )
+            conn.execute(
+                """
+                UPDATE devices
+                SET plan = 'PRO_YEARLY',
+                    expires_at = COALESCE(expires_at, ?)
+                WHERE UPPER(plan) = 'VIP_FREE'
+                  AND (expires_at IS NULL OR expires_at > ?)
+                """,
+                (mig_now + 365 * 86400, mig_now),
+            )
+            conn.execute(
+                "UPDATE devices SET plan = 'FREE', expires_at = NULL WHERE UPPER(plan) = 'VIP_FREE'"
+            )
+            conn.execute(
+                """
+                UPDATE license_keys
+                SET plan_type = 'MONTHLY_30D', duration_days = 30
+                WHERE UPPER(plan_type) = 'GIFT_FREE_30D'
+                """
+            )
+            conn.execute(
+                """
+                UPDATE license_keys
+                SET plan_type = 'YEARLY_365D',
+                    duration_days = 365,
+                    expires_at = CASE
+                        WHEN expires_at IS NULL AND status = 'ACTIVE' THEN ?
+                        ELSE expires_at
+                    END
+                WHERE UPPER(plan_type) IN ('GIFT_FREE_365D', 'GIFT_LIFETIME')
+                """,
+                (mig_now + 365 * 86400,),
+            )
             conn.commit()
             self._conn = conn
         return self._conn
@@ -397,9 +428,9 @@ class LicensingStore:
         dev_row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
         if dev_row is None or dev_row["is_blocked"]:
             return []
-        # Already has active paid/VIP plan on this device
-        if dev_row["plan"] in ("PRO_MONTHLY", "PRO_YEARLY", "VIP_FREE") and (
-            dev_row["expires_at"] is None or float(dev_row["expires_at"]) > now
+        # Already has active Pro plan on this device
+        if dev_row["plan"] in ("PRO_MONTHLY", "PRO_YEARLY") and (
+            dev_row["expires_at"] is not None and float(dev_row["expires_at"]) > now
         ):
             return []
 
@@ -527,8 +558,8 @@ class LicensingStore:
         is_blocked = bool(row["is_blocked"])
         created_at = float(row["created_at"])
 
-        is_paid_active = plan in ("PRO_MONTHLY", "PRO_YEARLY", "VIP_FREE") and (
-            expires_at is None or expires_at > now
+        is_paid_active = plan in ("PRO_MONTHLY", "PRO_YEARLY") and (
+            expires_at is not None and expires_at > now
         )
         if not is_paid_active:
             plan = "FREE"
@@ -547,7 +578,7 @@ class LicensingStore:
             "has_ads": has_ads,
             "hasProAccess": has_pro_access,
             "expiresAt": expires_at,
-            "isLifetime": is_paid_active and expires_at is None,
+            "isLifetime": False,
             "isBlocked": is_blocked,
             "activeLicenseKey": row["active_license_key"],
             "totalPlays": int(row["total_plays"] or 0),
@@ -1107,42 +1138,44 @@ class LicensingStore:
                 conn.execute("SELECT COALESCE(SUM(total_plays), 0) FROM devices").fetchone()[0] or 0
             )
 
-            pro_paid = int(
+            pro_monthly = int(
                 conn.execute(
                     """
                     SELECT COUNT(*) FROM devices
-                    WHERE plan IN ('PRO_MONTHLY', 'PRO_YEARLY')
-                      AND (expires_at IS NULL OR expires_at > ?)
+                    WHERE plan = 'PRO_MONTHLY'
+                      AND expires_at IS NOT NULL
+                      AND expires_at > ?
                       AND is_blocked = 0
                     """,
                     (now,),
                 ).fetchone()[0]
                 or 0
             )
-            vip_free = int(
+            pro_yearly = int(
                 conn.execute(
                     """
                     SELECT COUNT(*) FROM devices
-                    WHERE plan = 'VIP_FREE'
-                      AND (expires_at IS NULL OR expires_at > ?)
+                    WHERE plan = 'PRO_YEARLY'
+                      AND expires_at IS NOT NULL
+                      AND expires_at > ?
                       AND is_blocked = 0
                     """,
                     (now,),
                 ).fetchone()[0]
                 or 0
             )
-            paid_devices = pro_paid + vip_free
+            paid_devices = pro_monthly + pro_yearly
 
             blocked_devices = int(
                 conn.execute("SELECT COUNT(*) FROM devices WHERE is_blocked = 1").fetchone()[0] or 0
             )
-            free_count = max(0, total_devices - pro_paid - vip_free)
+            free_count = max(0, total_devices - paid_devices)
 
             expiring_soon = int(
                 conn.execute(
                     """
                     SELECT COUNT(*) FROM devices
-                    WHERE plan IN ('PRO_MONTHLY', 'PRO_YEARLY', 'VIP_FREE')
+                    WHERE plan IN ('PRO_MONTHLY', 'PRO_YEARLY')
                       AND expires_at IS NOT NULL
                       AND expires_at > ?
                       AND expires_at <= ?
@@ -1227,13 +1260,15 @@ class LicensingStore:
                 "expiring_soon_count": expiring_soon,
                 "planBreakdown": {
                     "free": free_count,
-                    "pro": pro_paid,
-                    "vip": vip_free,
+                    "pro": paid_devices,
+                    "proMonthly": pro_monthly,
+                    "proYearly": pro_yearly,
                 },
                 "plan_breakdown": {
                     "free": free_count,
-                    "pro": pro_paid,
-                    "vip": vip_free,
+                    "pro": paid_devices,
+                    "pro_monthly": pro_monthly,
+                    "pro_yearly": pro_yearly,
                 },
                 "totalKeys": total_keys,
                 "activeKeys": active_keys,
@@ -1287,7 +1322,6 @@ class LicensingStore:
         plan: Optional[str] = None,
         extend_days: Optional[int] = None,
         is_blocked: Optional[bool] = None,
-        set_lifetime: bool = False,
     ) -> dict:
         now = time.time()
         with self._lock:
@@ -1305,14 +1339,11 @@ class LicensingStore:
                 if p == "FREE":
                     next_exp = None
 
-            if set_lifetime:
-                if next_plan == "FREE":
-                    next_plan = "VIP_FREE"
-                next_exp = None
-            elif extend_days is not None and int(extend_days) != 0:
+            if extend_days is not None and int(extend_days) != 0:
                 days = int(extend_days)
-                if next_plan == "FREE" and days > 0:
-                    next_plan = "VIP_FREE"
+                if days > 0:
+                    if plan is None:
+                        next_plan = "PRO_YEARLY" if days >= 180 else "PRO_MONTHLY"
                 base = next_exp if (next_exp is not None and next_exp > now) else now
                 next_exp = base + days * 86400
                 if next_exp <= now:

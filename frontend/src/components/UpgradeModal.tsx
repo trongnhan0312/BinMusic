@@ -296,13 +296,13 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
             <div>
               <div className="upgrade-status-title">
                 {isPro
-                  ? entitlement.isLifetime
-                    ? 'Đang dùng VIP Vĩnh viễn'
-                    : `Đang dùng gói ${entitlement.plan}`
+                  ? entitlement.plan === 'PRO_YEARLY'
+                    ? 'BinMusic Pro (Gói Năm)'
+                    : 'BinMusic Pro (Gói Tháng)'
                   : 'BinMusic Free'}
               </div>
               {isPro ? (
-                !entitlement.isLifetime && entitlement.expiresAt && (
+                entitlement.expiresAt && (
                   <div className="upgrade-device-id">
                     Hạn sử dụng:{' '}
                     {new Date(entitlement.expiresAt * 1000).toLocaleDateString('vi-VN')}

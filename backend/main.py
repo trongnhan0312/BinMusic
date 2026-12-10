@@ -203,11 +203,10 @@ class AdminUpdateDevicePayload(BaseModel):
     plan: Optional[str] = None
     extend_days: Optional[int] = None
     is_blocked: Optional[bool] = None
-    set_lifetime: bool = False
 
 
 class AdminCreateKeysPayload(BaseModel):
-    plan_type: str = "GIFT_FREE_30D"
+    plan_type: str = "MONTHLY_30D"
     quantity: int = 1
     max_devices: int = 1
     note: str = ""
@@ -1393,7 +1392,6 @@ async def api_admin_update_device(device_id: str, payload: AdminUpdateDevicePayl
             payload.plan,
             payload.extend_days,
             payload.is_blocked,
-            payload.set_lifetime,
         )
         return {"device": updated}
     except ValueError as exc:

@@ -1020,7 +1020,6 @@ export async function adminUpdateDevice(
     plan?: DevicePlan;
     extend_days?: number;
     is_blocked?: boolean;
-    set_lifetime?: boolean;
   }
 ): Promise<AdminDeviceRecord> {
   const data = await fetchAdminJson<{ device: AdminDeviceRecord }>(
