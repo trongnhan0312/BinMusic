@@ -68,7 +68,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setCrossfadeSeconds,
     setSponsorBlockEnabled,
   } = usePlayer();
-  const { deviceId, entitlement, isPro, openUpgradeModal } = useEntitlement();
+  const { deviceId, entitlement, isPro, openUpgradeModal, resetToFree } = useEntitlement();
 
   const [showLoginModal, setShowLoginModal] = useState(false);
   const [showAccountSheet, setShowAccountSheet] = useState(false);
@@ -269,6 +269,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const handleLogout = async () => {
     setShowAccountSheet(false);
     await logoutYouTubeServer();
+    resetToFree();
     onAuthChanged({
       loggedIn: false,
       connected: false,
@@ -277,7 +278,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       accountAvatar: null,
       expired: false,
     });
-    onShowToast('Đã đăng xuất tài khoản Google');
+    onShowToast('Đã đăng xuất — chuyển về gói Miễn Phí');
   };
 
   const handleTestBackend = async () => {

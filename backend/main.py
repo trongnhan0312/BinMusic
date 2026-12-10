@@ -633,15 +633,34 @@ async def youtube_auth_status(
     return result
 
 
+@protected_router.post("/auth/logout")
 @protected_router.post("/auth/youtube/logout")
 async def youtube_logout(
+    request: Request,
     authorization: Optional[str] = Header(None, alias="Authorization"),
     x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
     x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
 ) -> dict:
     oauth_tok = _extract_bearer_or_oauth(authorization, x_youtube_oauth)
     clear_home_cache(cookie_header=x_youtube_cookie, oauth_token=oauth_tok)
-    return {"ok": True}
+    dev_id = _resolve_request_device_id(request)
+    if dev_id:
+        try:
+            await asyncio.to_thread(licensing_store.logout_device_sync, dev_id)
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "authenticated": False,
+        "plan": "FREE",
+        "expiresAt": None,
+        "features": {
+            "has_ads": True,
+            "allow_automix": False,
+            "allow_high_quality": False,
+            "allow_skip_non_music": False,
+        },
+    }
 
 
 _RANGE_RE = re.compile(r"^bytes=(\d+)-(\d*)$")
@@ -1529,6 +1548,7 @@ async def _resolve_verified_user_email(
     return resolved
 
 
+@protected_router.get("/license/status")
 @protected_router.get("/device/entitlement")
 async def api_device_entitlement(
     request: Request,

@@ -780,12 +780,18 @@ export async function fetchYouTubeAuthStatus(): Promise<YouTubeAuthStatus> {
 
 export async function logoutYouTubeServer(): Promise<void> {
   try {
-    await fetchJson('/auth/youtube/logout', { method: 'POST' });
+    await fetchJson('/auth/logout', { method: 'POST' });
   } catch {
     // ignore network failure on logout
   } finally {
     logoutYouTubeAll();
     invalidateClientHomeCache();
+    try {
+      localStorage.removeItem('binmusic_entitlement_cache_v1');
+      sessionStorage.removeItem('binmusic_entitlement_cache_v1');
+    } catch {
+      // ignore storage errors
+    }
   }
 }
 

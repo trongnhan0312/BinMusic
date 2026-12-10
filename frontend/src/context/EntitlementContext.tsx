@@ -88,6 +88,7 @@ interface EntitlementContextValue {
   closeUpgradeModal: () => void;
   refreshEntitlement: (force?: boolean) => Promise<DeviceEntitlement | null>;
   applyEntitlement: (next: DeviceEntitlement) => void;
+  resetToFree: () => void;
 }
 
 const EntitlementContext = createContext<EntitlementContextValue | null>(null);
@@ -106,6 +107,18 @@ export const EntitlementProvider: React.FC<{ children: React.ReactNode }> = ({ c
     saveCachedEntitlement(next);
     lastRefreshRef.current = Date.now();
   }, []);
+
+  const resetToFree = useCallback(() => {
+    try {
+      localStorage.removeItem(ENTITLEMENT_CACHE_KEY);
+      sessionStorage.removeItem(ENTITLEMENT_CACHE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    const freeDefault = buildDefaultEntitlement(deviceId);
+    setEntitlement(freeDefault);
+    lastRefreshRef.current = 0;
+  }, [deviceId]);
 
   const refreshEntitlement = useCallback(
     async (force = false): Promise<DeviceEntitlement | null> => {
@@ -171,6 +184,7 @@ export const EntitlementProvider: React.FC<{ children: React.ReactNode }> = ({ c
       closeUpgradeModal,
       refreshEntitlement,
       applyEntitlement,
+      resetToFree,
     }),
     [
       deviceId,
@@ -181,6 +195,7 @@ export const EntitlementProvider: React.FC<{ children: React.ReactNode }> = ({ c
       closeUpgradeModal,
       refreshEntitlement,
       applyEntitlement,
+      resetToFree,
     ]
   );
 

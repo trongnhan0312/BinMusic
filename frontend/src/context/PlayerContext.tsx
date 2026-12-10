@@ -242,12 +242,25 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, []);
 
-  // Strictly enforce FREE-tier limits whenever entitlement loads or downgrades
+  // Strictly enforce FREE-tier limits whenever entitlement loads or downgrades (e.g. upon logout)
   useEffect(() => {
-    if (!canUseAutoMix && transitionModeRef.current === 'automix') {
-      transitionModeRef.current = 'off';
-      setTransitionModeState('off');
-      setStoredTransitionMode('off');
+    if (!canUseAutoMix) {
+      if (transitionModeRef.current !== 'off') {
+        transitionModeRef.current = 'off';
+        setTransitionModeState('off');
+        setStoredTransitionMode('off');
+      }
+      if (sponsorBlockEnabledRef.current) {
+        sponsorBlockEnabledRef.current = false;
+        setSponsorBlockEnabledState(false);
+        setStoredSponsorBlockEnabled(false);
+        sponsorOutroAtRef.current = null;
+        activeSponsorRawRef.current = [];
+        activeSponsorTimelineRef.current = null;
+        nextDeckSponsorRawRef.current = [];
+        nextDeckSponsorTimelineRef.current = null;
+        skippedSegmentIdsRef.current.clear();
+      }
     }
     if (crossfadeSecondsRef.current > maxCrossfadeSeconds) {
       const capped = Math.max(1, maxCrossfadeSeconds);

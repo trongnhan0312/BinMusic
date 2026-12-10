@@ -664,8 +664,62 @@ class LicensingStore:
                 "canUseHighQuality": has_pro_access,
                 "freeMaxBitrateKbps": 128,
             },
+            "features": {
+                "has_ads": has_ads,
+                "allow_automix": has_pro_access,
+                "allow_high_quality": has_pro_access,
+                "allow_skip_non_music": has_pro_access,
+            },
             "pricing": get_pricing_config(),
         }
+
+    def logout_device_sync(self, device_id: str) -> dict:
+        """
+        Unlinks user_email and downgrades the current device to FREE upon logout,
+        while preserving the user's Pro license_keys/orders tied to user_email for future re-login.
+        """
+        now = time.time()
+        with self._lock:
+            conn = self._get_conn()
+            row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+            if row is not None:
+                prev_key = row["active_license_key"]
+                conn.execute(
+                    """
+                    UPDATE devices
+                    SET user_email = NULL,
+                        plan = 'FREE',
+                        expires_at = NULL,
+                        active_license_key = NULL,
+                        last_seen_at = ?
+                    WHERE device_id = ?
+                    """,
+                    (now, device_id),
+                )
+                # Free device slot on account-bound license key (keeping user_email intact on the key)
+                if prev_key:
+                    krow = conn.execute(
+                        "SELECT code, user_email, activated_device_ids FROM license_keys WHERE code = ?",
+                        (prev_key,),
+                    ).fetchone()
+                    if krow is not None and (krow["user_email"] or "").strip():
+                        try:
+                            act_list = json.loads(krow["activated_device_ids"] or "[]")
+                        except Exception:
+                            act_list = []
+                        if isinstance(act_list, list) and device_id in act_list:
+                            act_list = [d for d in act_list if d != device_id]
+                            conn.execute(
+                                "UPDATE license_keys SET activated_device_ids = ?, assigned_device_id = NULL WHERE code = ?",
+                                (json.dumps(act_list), prev_key),
+                            )
+                conn.commit()
+                row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+            else:
+                row = self._ensure_device_row_locked(conn, device_id)
+            ent = self._row_to_entitlement(row)
+        self.invalidate_device_cache(device_id)
+        return ent
 
     def get_entitlement_sync(
         self,
@@ -690,6 +744,27 @@ class LicensingStore:
             if user_email:
                 evicted = self._restore_account_pro_to_device_locked(conn, device_id, user_email)
                 row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+            else:
+                # No valid Google session (logged out): if device had an account-linked Pro plan, downgrade to FREE
+                row_email = (str(row["user_email"]) or "").strip() if "user_email" in row.keys() and row["user_email"] else ""
+                if row_email or str(row["plan"] or "FREE") != "FREE":
+                    # Check if device has a manual device-only key (no user_email on key) vs logged-out account
+                    active_key = row["active_license_key"]
+                    is_device_only_manual_key = False
+                    if active_key and not row_email:
+                        krow = conn.execute(
+                            "SELECT user_email, created_by FROM license_keys WHERE code = ? AND status = 'ACTIVE'",
+                            (active_key,),
+                        ).fetchone()
+                        if krow is not None and not (krow["user_email"] or "").strip() and krow["created_by"] == "ADMIN":
+                            is_device_only_manual_key = True
+                    if not is_device_only_manual_key:
+                        conn.execute(
+                            "UPDATE devices SET user_email = NULL, plan = 'FREE', expires_at = NULL, active_license_key = NULL WHERE device_id = ?",
+                            (device_id,),
+                        )
+                        conn.commit()
+                        row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
             ent = self._row_to_entitlement(row)
         for old_dev in evicted:
             self.invalidate_device_cache(old_dev)
