@@ -328,11 +328,13 @@ class WebAudioAutoMixEngine {
   private interruptionRecoveryTimer: number | null = null;
   private isRebuildingEngine = false;
   private isRebindingCoreAudio = false;
+  private switchingTrack = false;
   private lastRebuildAt = 0;
   private boundDeckHandlers: Array<{
     deck: HTMLAudioElement;
     onPlay: () => void;
     onPlaying: () => void;
+    onPause: () => void;
   }> = [];
   private lifecycleListenersBound = false;
   private silentWatchdogTimer: number | null = null;
@@ -368,6 +370,9 @@ class WebAudioAutoMixEngine {
 
   setActiveDeck(deck: HTMLAudioElement | null): void {
     this.activeDeck = deck;
+    if (deck && !deck.paused) {
+      scheduleMediaSessionPlaybackSync(deck);
+    }
   }
 
   getActiveDeck(): HTMLAudioElement | null {
@@ -392,6 +397,14 @@ class WebAudioAutoMixEngine {
 
   isCrossfading(): boolean {
     return this.crossfadingActive;
+  }
+
+  setSwitchingTrack(active: boolean): void {
+    this.switchingTrack = Boolean(active);
+  }
+
+  isSwitchingTrack(): boolean {
+    return this.switchingTrack;
   }
 
   isRebindingOutput(): boolean {
@@ -485,6 +498,7 @@ class WebAudioAutoMixEngine {
       try {
         entry.deck.removeEventListener('play', entry.onPlay);
         entry.deck.removeEventListener('playing', entry.onPlaying);
+        entry.deck.removeEventListener('pause', entry.onPause);
       } catch {
         // ignore
       }
@@ -492,7 +506,13 @@ class WebAudioAutoMixEngine {
     this.boundDeckHandlers = [];
   }
 
-  private bindDeckListeners(deckA: HTMLAudioElement, deckB: HTMLAudioElement): void {
+  bindDeckListeners(deckA: HTMLAudioElement, deckB: HTMLAudioElement): void {
+    const alreadyBound =
+      this.boundDeckHandlers.length === 2 &&
+      this.boundDeckHandlers[0].deck === deckA &&
+      this.boundDeckHandlers[1].deck === deckB;
+    if (alreadyBound) return;
+
     this.detachBoundDeckListeners();
 
     const onDeckAutoPlay = async (deck: HTMLAudioElement) => {
@@ -501,39 +521,36 @@ class WebAudioAutoMixEngine {
 
       this.playbackIntentActive = true;
       this.onPlaybackSyncCallback?.(true);
-      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-        try {
-          navigator.mediaSession.playbackState = 'playing';
-        } catch {
-          // ignore
-        }
-      }
+      syncMediaSessionPlaybackState(deck);
+      scheduleMediaSessionPlaybackSync(deck);
 
       if (this.isRebindingCoreAudio || this.isRebuildingEngine) return;
 
-      const st = this.ctx ? (this.ctx.state as string) : 'running';
-      if (st === 'interrupted') {
-        this.wasInterrupted = true;
-      }
-      if (this.wasInterrupted) {
-        void this.recoverFromInterruption();
-        return;
-      }
-
-      setBrowserAudioSessionType('playback');
-      if (this.ctx && st !== 'running') {
-        try {
-          await this.ctx.resume();
-        } catch {
-          // ignore
+      if (this.attached && this.ctx) {
+        const st = this.ctx.state as string;
+        if (st === 'interrupted') {
+          this.wasInterrupted = true;
         }
-      }
+        if (this.wasInterrupted) {
+          void this.recoverFromInterruption();
+          return;
+        }
 
-      if (!this.crossfadingActive) {
-        this.enforceStandardDeckGains(deck);
+        setBrowserAudioSessionType('playback');
+        if (st !== 'running') {
+          try {
+            await this.ctx.resume();
+          } catch {
+            // ignore
+          }
+        }
+
+        if (!this.crossfadingActive) {
+          this.enforceStandardDeckGains(deck);
+        }
+        this.startKeepAlive();
+        this.startSilentWatchdog();
       }
-      this.startKeepAlive();
-      this.startSilentWatchdog();
     };
 
     for (const deck of [deckA, deckB]) {
@@ -543,9 +560,29 @@ class WebAudioAutoMixEngine {
       const onPlaying = () => {
         void onDeckAutoPlay(deck);
       };
+      const onPause = () => {
+        // Strictly ignore pause events from inactiveDeck or during crossfade / track switch / rebuild
+        if (
+          deck !== this.activeDeck ||
+          this.crossfadingActive ||
+          this.switchingTrack ||
+          this.isRebindingCoreAudio ||
+          this.isRebuildingEngine
+        ) {
+          // Inactive deck pausing/cleaning up can cause iOS Safari to flip Lock Screen / CarPlay to ▶;
+          // force MediaSession playbackState back to 'playing' if activeDeck is actually playing.
+          if (this.activeDeck && !this.activeDeck.paused) {
+            scheduleMediaSessionPlaybackSync(this.activeDeck);
+          }
+          return;
+        }
+        this.onPlaybackSyncCallback?.(false);
+        syncMediaSessionPlaybackState(deck);
+      };
       deck.addEventListener('play', onPlay);
       deck.addEventListener('playing', onPlaying);
-      this.boundDeckHandlers.push({ deck, onPlay, onPlaying });
+      deck.addEventListener('pause', onPause);
+      this.boundDeckHandlers.push({ deck, onPlay, onPlaying, onPause });
     }
   }
 
@@ -786,6 +823,7 @@ class WebAudioAutoMixEngine {
           this.enforceStandardDeckGains(newDeckA);
         }
       } else {
+        this.bindDeckListeners(newDeckA, newDeckB);
         try {
           newDeckA.muted = false;
           newDeckA.volume = 1.0;
@@ -847,17 +885,14 @@ class WebAudioAutoMixEngine {
               this.startKeepAlive();
               this.startSilentWatchdog();
             }
-            if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-              try {
-                navigator.mediaSession.playbackState = 'playing';
-              } catch {
-                // ignore
-              }
-            }
             this.onPlaybackSyncCallback?.(true);
+            syncMediaSessionPlaybackState(newDeckA);
+            scheduleMediaSessionPlaybackSync(newDeckA);
           } catch {
             // ignore if autoplay blocked without gesture; MediaSession/tap will resume cleanly
           }
+        } else {
+          syncMediaSessionPlaybackState(newDeckA);
         }
       }
 
@@ -912,6 +947,9 @@ class WebAudioAutoMixEngine {
     if (!this.activeDeck) {
       this.activeDeck = deckA;
     }
+    // Always bind guarded dual-deck pause/play listeners so inactiveDeck never flips Lock Screen / CarPlay to ▶
+    this.bindDeckListeners(deckA, deckB);
+
     // Only attach Web Audio (createMediaElementSource) when AutoMix is actually enabled (Pro).
     // When AutoMix is OFF or on Free tier, let <audio> play directly via native iOS AVFoundation
     // so CarPlay handles post-call audio routing 100% natively with zero silence risk.
@@ -1256,6 +1294,70 @@ export function rebuildAudioEngine(
   options?: RebuildAudioEngineOptions
 ): Promise<RebuildAudioEngineResult | null> {
   return webAudioEngine.rebuildAudioEngine(options);
+}
+
+// ---------------------------------------------------------------------------
+// Lock Screen & Apple CarPlay MediaSession PlaybackState Synchronization
+// ---------------------------------------------------------------------------
+
+let _mediaSessionSyncTimer: number | null = null;
+
+/**
+ * Forces navigator.mediaSession.playbackState and setPositionState to match the true live
+ * state of activeDeck so iPhone Lock Screen & Apple CarPlay always display Pause (⏸) when
+ * audio is playing and never get stuck on Play (▶) after a deck swap or rebuild.
+ */
+export function syncMediaSessionPlaybackState(
+  activeDeck?: HTMLAudioElement | null,
+  durationOverride?: number
+): void {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+  const deck = activeDeck ?? webAudioEngine.getActiveDeck();
+  if (!deck) return;
+  try {
+    const actuallyPlaying = !deck.paused && !deck.ended && deck.readyState >= 2;
+    navigator.mediaSession.playbackState = actuallyPlaying ? 'playing' : 'paused';
+    const rawDur = Number.isFinite(deck.duration) && deck.duration > 0 ? deck.duration : 0;
+    const dur =
+      durationOverride && Number.isFinite(durationOverride) && durationOverride > 0
+        ? rawDur > 0 && rawDur <= durationOverride + 5
+          ? rawDur
+          : durationOverride
+        : rawDur;
+    if (
+      actuallyPlaying &&
+      Number.isFinite(dur) &&
+      dur > 0 &&
+      typeof navigator.mediaSession.setPositionState === 'function'
+    ) {
+      navigator.mediaSession.setPositionState({
+        duration: dur,
+        playbackRate: deck.playbackRate || 1,
+        position: Math.max(0, Math.min(deck.currentTime || 0, dur)),
+      });
+    }
+  } catch {
+    // ignore on unsupported browsers
+  }
+}
+
+/**
+ * Runs syncMediaSessionPlaybackState immediately and again after 80ms to override any
+ * delayed iOS Safari MPNowPlayingInfoCenter reset triggered by an inactive deck pausing.
+ */
+export function scheduleMediaSessionPlaybackSync(
+  activeDeck?: HTMLAudioElement | null,
+  durationOverride?: number
+): void {
+  syncMediaSessionPlaybackState(activeDeck, durationOverride);
+  if (typeof window === 'undefined') return;
+  if (_mediaSessionSyncTimer !== null) {
+    window.clearTimeout(_mediaSessionSyncTimer);
+  }
+  _mediaSessionSyncTimer = window.setTimeout(() => {
+    _mediaSessionSyncTimer = null;
+    syncMediaSessionPlaybackState(activeDeck ?? webAudioEngine.getActiveDeck(), durationOverride);
+  }, 80);
 }
 
 // ---------------------------------------------------------------------------

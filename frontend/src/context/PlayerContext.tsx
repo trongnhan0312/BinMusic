@@ -63,6 +63,7 @@ import {
   releaseInactiveAudioDeck,
   resetAudioElement,
   savePersistedPlaybackState,
+  scheduleMediaSessionPlaybackSync,
   selectPlayableStreamUrl,
   setBrowserAudioSessionType,
   setPreResolvedStream,
@@ -74,6 +75,7 @@ import {
   setStoredSponsorBlockEnabled,
   setStoredTransitionMode,
   shouldUseFastStartSaverQuality,
+  syncMediaSessionPlaybackState as syncStoreMediaSessionPlaybackState,
   unlockPersistentAudioDecks,
   webAudioEngine,
 } from '../store/playerStore';
@@ -232,6 +234,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const midSkipRafRef = useRef<number | null>(null);
   const isCrossfadingRef = useRef<boolean>(false);
   const isDeckPromotingRef = useRef<boolean>(false);
+  const isSwitchingTrackRef = useRef<boolean>(false);
   const nextDeckSponsorRawRef = useRef<SponsorBlockSegmentItem[]>([]);
   const nextDeckSponsorTimelineRef = useRef<TrackSponsorTimeline | null>(null);
   const nextDeckPreSeekedRef = useRef<boolean>(false);
@@ -1385,6 +1388,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       persistPlaybackSnapshot(true);
 
       const audio = audioRef.current;
+      isSwitchingTrackRef.current = true;
+      webAudioEngine.setSwitchingTrack(true);
       // Immediately release standby deck & pause old <audio> stream WITHOUT wiping src/calling empty load(),
       // so iOS Safari / Apple CarPlay never tears down the active Now Playing media session between tracks.
       stopAndResetNextDeck();
@@ -1456,6 +1461,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           .play()
           .then(() => {
             if (playRequestIdRef.current !== reqId) return;
+            isSwitchingTrackRef.current = false;
+            webAudioEngine.setSwitchingTrack(false);
             if (webAudioEngine.isAttached()) {
               void webAudioEngine.resumeContext({ force: true });
               if (shouldRampIn) {
@@ -1476,27 +1483,19 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             }
             syncMediaSessionMetadata(track);
             bindMediaSessionHandlers();
+            const effDur = authoritativeDurationRef.current || track.duration || 0;
             syncMediaSessionPlaybackState(true);
             syncMediaSessionPosition(
               resumeSeconds > 0 ? resumeSeconds : 0,
-              authoritativeDurationRef.current || track.duration || 0,
+              effDur,
               rateRef.current
             );
+            scheduleMediaSessionPlaybackSync(audio, effDur);
           })
           .catch((err) => {
             if (playRequestIdRef.current !== reqId) return;
             if (err?.name === 'AbortError') return;
-            // iOS Safari autoplay policy rejection -> immediately release loading spinner and wait for user tap
-            if (err?.name === 'NotAllowedError') {
-              shouldPlayRef.current = false;
-              isBufferingRef.current = false;
-              setIsBuffering(false);
-              setIsLoading(false);
-              setIsPlaying(false);
-              syncMediaSessionPlaybackState(false);
-              return;
-            }
-            if (mode === 'direct') {
+            if (mode === 'direct' && err?.name !== 'NotAllowedError') {
               // Browser rejected direct stream (e.g. CORS / IP-bound 403) -> fallback to lightweight CORS proxy
               const streamKey = `${track.videoID}_${audioQualityRef.current}`;
               directFailedKeysRef.current.add(streamKey);
@@ -1507,6 +1506,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 quality: audioQualityRef.current,
               });
               startAudioSrc(proxyUrl, 'proxy');
+              return;
+            }
+            isSwitchingTrackRef.current = false;
+            webAudioEngine.setSwitchingTrack(false);
+            // iOS Safari autoplay policy rejection -> immediately release loading spinner and wait for user tap
+            if (err?.name === 'NotAllowedError') {
+              shouldPlayRef.current = false;
+              isBufferingRef.current = false;
+              setIsBuffering(false);
+              setIsLoading(false);
+              setIsPlaying(false);
+              syncMediaSessionPlaybackState(false);
               return;
             }
             isBufferingRef.current = false;
@@ -2013,6 +2024,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     activeSponsorAbortRef.current = null;
     radioAbortRef.current?.abort();
     shouldPlayRef.current = false;
+    isSwitchingTrackRef.current = false;
+    webAudioEngine.setSwitchingTrack(false);
     isPlayingAdRef.current = false;
     currentAdRef.current = null;
     pendingAfterAdRef.current = null;
@@ -2163,6 +2176,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           }
           setIsPlaying(true);
           syncMediaSessionPlaybackState(true);
+          scheduleMediaSessionPlaybackSync(audio, authoritativeDurationRef.current);
           persistPlaybackSnapshot(true);
           // CarPlay short-stop watchdog: if TCP socket died silently while parked, reload stream at saved position after 2.5s
           if (!activeBlobUrlRef.current) {
@@ -2212,6 +2226,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const pause = useCallback(() => {
     const audio = audioRef.current;
     shouldPlayRef.current = false;
+    isSwitchingTrackRef.current = false;
+    webAudioEngine.setSwitchingTrack(false);
     clearSkipDebounceTimer();
     clearStallAndRetryTimers();
     clearAdWatchdog();
@@ -3078,6 +3094,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   syncMediaSessionMetadata(promotedTrack);
                   syncMediaSessionPlaybackState(true);
                   syncMediaSessionPosition(savedTimeRef.current, newDur, newDeck.playbackRate);
+                  scheduleMediaSessionPlaybackSync(newDeck, newDur);
                   recordPickedTrack(promotedTrack);
                   prefetchUpcoming(capturedQueue, nextIdx);
                   persistPlaybackSnapshot(true);
@@ -3214,6 +3231,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           }
         }
         syncMediaSessionPosition(audio.currentTime, resolved, rateRef.current);
+        if (
+          !audio.paused &&
+          !audio.ended &&
+          audio.readyState >= 2 &&
+          'mediaSession' in navigator &&
+          navigator.mediaSession.playbackState !== 'playing'
+        ) {
+          syncStoreMediaSessionPlaybackState(audio, resolved);
+        }
       }
     };
 
@@ -3263,6 +3289,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (audioRef.current !== audio) return;
       setIsPlaying(true);
       syncMediaSessionPlaybackState(true);
+      scheduleMediaSessionPlaybackSync(audio, authoritativeDurationRef.current);
       if (
         webAudioEngine.isVoiceSessionActive() ||
         getVoiceCooldownRemainingMs() > 0 ||
@@ -3279,6 +3306,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const onPlaying = () => {
       if (audioRef.current !== audio) return;
+      isSwitchingTrackRef.current = false;
+      webAudioEngine.setSwitchingTrack(false);
       clearStallAndRetryTimers();
       clearAdWatchdog();
       errorGuardRef.current.reset();
@@ -3315,6 +3344,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             ? audio.duration
             : 0;
       syncMediaSessionPosition(audio.currentTime, effDur, rateRef.current);
+      scheduleMediaSessionPlaybackSync(audio, effDur);
       persistPlaybackSnapshot(true);
       if (idx !== null) {
         prefetchUpcoming(queueRef.current, idx);
@@ -3322,12 +3352,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const onPause = () => {
-      // Ignore synthetic pause events during AutoMix deck swap or 1-tick CoreAudio post-call rebind
+      // ONLY process pause when deck === activeDeck AND !isCrossfading AND !isSwitchingTrack (and not promoting/rebinding)
       if (
+        audioRef.current !== audio ||
+        isCrossfadingRef.current ||
+        isSwitchingTrackRef.current ||
         isDeckPromotingRef.current ||
-        webAudioEngine.isRebindingOutput() ||
-        audioRef.current !== audio
+        webAudioEngine.isRebindingOutput()
       ) {
+        if (audioRef.current && !audioRef.current.paused) {
+          scheduleMediaSessionPlaybackSync(audioRef.current, authoritativeDurationRef.current);
+        }
         return;
       }
       lastPausedAtRef.current = Date.now();
@@ -3520,6 +3555,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     audio.addEventListener('error', onError);
     audio.addEventListener('abort', onAbort);
 
+    if (deckARef.current && deckBRef.current) {
+      webAudioEngine.setActiveDeck(audio);
+      webAudioEngine.bindDeckListeners(deckARef.current, deckBRef.current);
+    }
+
     webAudioEngine.setPlaybackSyncCallback((playing) => {
       setIsPlaying(playing);
       syncMediaSessionPlaybackState(playing);
@@ -3561,6 +3601,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         syncMediaSessionMetadata(queueRef.current[curIdx]);
       }
       bindMediaSessionHandlers();
+      scheduleMediaSessionPlaybackSync(result.newDeckA, authoritativeDurationRef.current);
       setDeckEpoch((ep) => ep + 1);
     });
 
