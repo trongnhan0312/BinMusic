@@ -4,6 +4,7 @@ import {
   AdminStats,
   AudioQuality,
   BillingOrder,
+  CollectionDetail,
   DeviceEntitlement,
   DevicePlan,
   HomeFeedMode,
@@ -845,6 +846,43 @@ export async function fetchRemotePlaylistTracks(playlist: RemotePlaylist): Promi
   if (playlist.isMix) params.set('isMix', 'true');
   const data = await fetchJson<{ tracks: Track[] }>(`/playlist?${params.toString()}`);
   return data.tracks ?? [];
+}
+
+const CLIENT_COLLECTIONS_TTL_MS = 10 * 60 * 1000; // 10 minutes
+let _collectionsClientCache: { items: RemotePlaylist[]; expiresAt: number } | null = null;
+
+export function getCachedHomeCollections(): RemotePlaylist[] | null {
+  if (!_collectionsClientCache) return null;
+  if (_collectionsClientCache.expiresAt <= Date.now()) {
+    _collectionsClientCache = null;
+    return null;
+  }
+  return _collectionsClientCache.items;
+}
+
+export async function fetchHomeCollections(
+  limit = 12,
+  forceRefresh = false
+): Promise<RemotePlaylist[]> {
+  if (!forceRefresh) {
+    const cached = getCachedHomeCollections();
+    if (cached) return cached;
+  }
+  const data = await fetchJson<{ collections?: RemotePlaylist[] }>(
+    `/home/collections?limit=${encodeURIComponent(String(limit))}`
+  );
+  const items = Array.isArray(data?.collections) ? data.collections : [];
+  if (items.length > 0) {
+    _collectionsClientCache = {
+      items,
+      expiresAt: Date.now() + CLIENT_COLLECTIONS_TTL_MS,
+    };
+  }
+  return items;
+}
+
+export async function fetchCollectionDetail(playlistId: string): Promise<CollectionDetail> {
+  return fetchJson<CollectionDetail>(`/collections/${encodeURIComponent(playlistId)}`);
 }
 
 export async function fetchRadioTracks(

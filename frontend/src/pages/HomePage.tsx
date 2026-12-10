@@ -15,10 +15,14 @@ import {
 } from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
 import {
+  fetchCollectionDetail,
+  fetchHomeCollections,
   fetchHomeFeed,
   fetchRemotePlaylistTracks,
+  getCachedHomeCollections,
   getCachedHomeFeed,
   invalidateClientHomeCache,
+  prefetchBatchDirectStreams,
   prefetchTrackStreams,
 } from '../services/api';
 import {
@@ -85,6 +89,32 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
   const [pullDistance, setPullDistance] = useState(0);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [quickPlayingId, setQuickPlayingId] = useState<string | null>(null);
+  const [collections, setCollections] = useState<RemotePlaylist[]>(
+    () => getCachedHomeCollections() ?? []
+  );
+  const [collectionsLoading, setCollectionsLoading] = useState<boolean>(
+    () => !getCachedHomeCollections()
+  );
+
+  useEffect(() => {
+    let active = true;
+    if (getCachedHomeCollections()) {
+      setCollectionsLoading(false);
+      return;
+    }
+    setCollectionsLoading(true);
+    fetchHomeCollections(12)
+      .then((list) => {
+        if (active) setCollections(list);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setCollectionsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [bannerDismissed, setBannerDismissed] = useState(false);
 
@@ -292,9 +322,13 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
     if (quickPlayingId) return;
     setQuickPlayingId(playlist.id);
     try {
-      const tracks = await fetchRemotePlaylistTracks(playlist);
+      const tracks =
+        playlist.isCollection && (playlist.playlistId || playlist.id)
+          ? (await fetchCollectionDetail(playlist.playlistId || playlist.id)).tracks
+          : await fetchRemotePlaylistTracks(playlist);
       if (tracks.length > 0) {
         playPlaylist(tracks, 0, false);
+        prefetchBatchDirectStreams(tracks.slice(1, 4).map((t) => t.videoID)).catch(() => {});
       } else {
         onShowToast('Không tìm thấy bài hát trong danh sách này');
       }
@@ -449,14 +483,69 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                 return trackCount >= 4 && trackCount >= Math.ceil(sec.items.length * 0.7);
               })?.id ?? null;
 
-            return displayedSections.map((section) => {
+            const collectionsShelf = (collectionsLoading || collections.length > 0) && (
+              <section key="binmusic-curated-collections" className="home-shelf">
+                <div className="shelf-header">
+                  <h2>Tuyển tập &amp; Album nổi bật</h2>
+                </div>
+                <div className="collections-scroll-row">
+                  {collectionsLoading && collections.length === 0
+                    ? Array.from({ length: 5 }).map((_, i) => (
+                        <div key={`col-skel-${i}`} className="collection-card">
+                          <div className="collection-cover-skeleton" />
+                          <div className="collection-line-skeleton" style={{ width: '82%' }} />
+                          <div className="collection-line-skeleton" style={{ width: '64%' }} />
+                        </div>
+                      ))
+                    : collections.map((col) => (
+                        <div
+                          key={col.id}
+                          className="collection-card"
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => onOpenRemotePlaylist(col)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') onOpenRemotePlaylist(col);
+                          }}
+                        >
+                          <div className="collection-cover-wrap">
+                            <img
+                              src={getThumbnailFallback('', col.thumbnailURL || col.thumbnail, 'medium')}
+                              alt={col.title}
+                              className="collection-cover-img"
+                              loading="lazy"
+                              decoding="async"
+                            />
+                            <button
+                              type="button"
+                              className="collection-play-fab"
+                              aria-label={`Phát ${col.title}`}
+                              onClick={(e) => void handleQuickPlayPlaylist(e, col)}
+                            >
+                              {quickPlayingId === col.id ? (
+                                <Loader2 size={16} className="spin" />
+                              ) : (
+                                <Play size={16} fill="currentColor" style={{ marginLeft: 1 }} />
+                              )}
+                            </button>
+                          </div>
+                          <div className="collection-title">{col.title}</div>
+                          <div className="collection-subtitle">{col.subtitle}</div>
+                        </div>
+                      ))}
+                </div>
+              </section>
+            );
+
+            return displayedSections.map((section, sectionIdx) => {
               const sectionTracks = section.items
                 .filter((i): i is { kind: 'track'; id: string; track: Track } => i.kind === 'track')
                 .map((i) => i.track);
               const isQuickPicksGrid = section.id === quickPickSectionId && sectionTracks.length >= 4;
 
               return (
-                <section key={section.id} className="home-shelf">
+                <React.Fragment key={section.id}>
+                <section className="home-shelf">
                   <div className="shelf-header">
                     <h2>{section.title}</h2>
                     {sectionTracks.length > 0 && (
@@ -620,6 +709,8 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                 </div>
                   )}
               </section>
+              {sectionIdx === 0 && collectionsShelf}
+              </React.Fragment>
               );
             });
           })()}

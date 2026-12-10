@@ -18,11 +18,26 @@ export interface RemotePlaylist {
   id: string;
   browseId: string | null;
   playlistId: string | null;
-  seedVideoId: string | null;
+  seedVideoId?: string | null;
   title: string;
   subtitle: string;
   thumbnailURL: string;
-  isMix: boolean;
+  thumbnail?: string;
+  isMix?: boolean;
+  isCollection?: boolean;
+  track_count?: number | null;
+}
+
+export interface CollectionDetail {
+  id: string;
+  browseId?: string | null;
+  playlistId?: string | null;
+  title: string;
+  subtitle: string;
+  thumbnail: string;
+  thumbnailURL: string;
+  track_count: number;
+  tracks: Track[];
 }
 
 export type HomeItem =

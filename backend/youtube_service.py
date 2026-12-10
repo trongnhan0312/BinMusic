@@ -48,6 +48,8 @@ SUGGESTIONS_CACHE_TTL = 15 * 60  # 15 minutes
 LYRICS_CACHE_TTL = 24 * 60 * 60  # 24 hours in RAM (backed by 7-day SQLite persistent cache)
 SPONSORBLOCK_CACHE_TTL = 24 * 60 * 60  # 24 hours in RAM
 RADIO_CACHE_TTL = 30 * 60  # 30 minutes in RAM
+COLLECTIONS_CACHE_TTL = 60 * 60  # 60 minutes in RAM
+COLLECTION_DETAIL_TTL = 30 * 60  # 30 minutes in RAM
 LYRICS_CACHE_VERSION = "v3"
 _stream_cache: Dict[str, Tuple[dict, float]] = {}
 _home_cache: Dict[str, Tuple[dict, float]] = {}
@@ -56,12 +58,16 @@ _suggestions_cache: TTLCache[List[str]] = TTLCache(max_entries=400)
 _lyrics_cache: TTLCache[dict] = TTLCache(max_entries=400)
 _sponsorblock_cache: TTLCache[dict] = TTLCache(max_entries=1000)
 _radio_cache: TTLCache[List[dict]] = TTLCache(max_entries=300)
+_collections_cache: TTLCache[List[dict]] = TTLCache(max_entries=10)
+_collection_detail_cache: TTLCache[dict] = TTLCache(max_entries=200)
 _search_sf = SingleFlight()
 _suggestions_sf = SingleFlight()
 _home_sf = SingleFlight()
 _lyrics_sf = SingleFlight()
 _sponsorblock_sf = SingleFlight()
 _radio_sf = SingleFlight()
+_collections_sf = SingleFlight()
+_collection_detail_sf = SingleFlight()
 _yt_shared_http_client: Optional[httpx.AsyncClient] = None
 
 
@@ -3161,3 +3167,332 @@ async def fetch_sponsorblock_segments(video_id: str) -> dict:
             return empty
 
     return await _sponsorblock_sf.do(clean_vid, _do_fetch)
+
+
+
+# ---------------------------------------------------------------------------
+# Curated Multi-Artist Collections / Albums (Spotify-style Home & Detail)
+# ---------------------------------------------------------------------------
+
+_CURATED_COLLECTION_QUERIES: List[Tuple[str, str]] = [
+    ("V-Pop Hotlist playlist", "V-Pop Thịnh Hành"),
+    ("Nhạc Trẻ Remix Vinahouse playlist", "Remix & Vinahouse"),
+    ("Ballad Việt buồn hay nhất playlist", "Ballad Việt"),
+    ("Indie Chill Việt Nam playlist", "Indie & Chill"),
+    ("Nhạc Lái Xe Chill Việt playlist", "Nhạc Lái Xe"),
+    ("US-UK Hits 2025 playlist", "US-UK Hits"),
+]
+
+
+def _runs_text(obj: Any) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    if isinstance(obj.get("simpleText"), str):
+        return obj["simpleText"]
+    runs = obj.get("runs")
+    if isinstance(runs, list):
+        return "".join(str(r.get("text") or "") for r in runs if isinstance(r, dict))
+    return ""
+
+
+def _best_thumb_url(thumbs: Any) -> str:
+    if not isinstance(thumbs, list) or not thumbs:
+        return ""
+    valid = [t for t in thumbs if isinstance(t, dict) and t.get("url")]
+    if not valid:
+        return ""
+    valid.sort(key=lambda t: int(t.get("width") or 0) * int(t.get("height") or 0), reverse=True)
+    return str(valid[0]["url"])
+
+
+def _extract_collections_from_node(node: Any, out: List[dict], seen_ids: Set[str]) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _extract_collections_from_node(item, out, seen_ids)
+        return
+    if not isinstance(node, dict):
+        return
+
+    two_row = node.get("musicTwoRowItemRenderer")
+    if isinstance(two_row, dict):
+        nav = two_row.get("navigationEndpoint") or {}
+        browse_ep = nav.get("browseEndpoint") or {}
+        watch_pl_ep = nav.get("watchPlaylistEndpoint") or {}
+        browse_id = str(browse_ep.get("browseId") or "")
+        playlist_id = str(watch_pl_ep.get("playlistId") or "")
+        if not playlist_id and browse_id.startswith("VL"):
+            playlist_id = browse_id[2:]
+        canonical_id = playlist_id or browse_id
+
+        is_playlist = (
+            browse_id.startswith("VL")
+            or playlist_id.startswith(("PL", "RDCLAK5uy_", "OLAK5uy_"))
+        )
+        if is_playlist and canonical_id and canonical_id not in seen_ids:
+            title = _runs_text(two_row.get("title")).strip()
+            subtitle = _runs_text(two_row.get("subtitle")).strip()
+            thumbs = (
+                ((two_row.get("thumbnailRenderer") or {}).get("musicThumbnailRenderer") or {})
+                .get("thumbnail", {})
+                .get("thumbnails", [])
+            )
+            thumb_url = _best_thumb_url(thumbs)
+            if title and thumb_url:
+                seen_ids.add(canonical_id)
+                out.append(
+                    {
+                        "id": canonical_id,
+                        "browseId": browse_id or (f"VL{playlist_id}" if playlist_id else None),
+                        "playlistId": playlist_id or None,
+                        "title": title,
+                        "subtitle": subtitle or "Tuyển tập nhiều nghệ sĩ",
+                        "thumbnail": thumb_url,
+                        "thumbnailURL": thumb_url,
+                        "track_count": None,
+                        "isCollection": True,
+                    }
+                )
+        return
+
+    resp_item = node.get("musicResponsiveListItemRenderer")
+    if isinstance(resp_item, dict):
+        nav = resp_item.get("navigationEndpoint") or {}
+        browse_ep = nav.get("browseEndpoint") or {}
+        browse_id = str(browse_ep.get("browseId") or "")
+        if browse_id.startswith("VL"):
+            playlist_id = browse_id[2:]
+            canonical_id = playlist_id or browse_id
+            if canonical_id and canonical_id not in seen_ids:
+                flex = resp_item.get("flexColumns") or []
+                title = ""
+                subtitle = ""
+                if len(flex) > 0:
+                    title = _runs_text(
+                        ((flex[0].get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text"))
+                    ).strip()
+                if len(flex) > 1:
+                    subtitle = _runs_text(
+                        ((flex[1].get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text"))
+                    ).strip()
+                thumbs = (
+                    ((resp_item.get("thumbnail") or {}).get("musicThumbnailRenderer") or {})
+                    .get("thumbnail", {})
+                    .get("thumbnails", [])
+                )
+                thumb_url = _best_thumb_url(thumbs)
+                tc_match = re.search(r"(\d+)\s*(bài|songs|tracks)", subtitle, re.IGNORECASE)
+                track_count = int(tc_match.group(1)) if tc_match else None
+                if title and thumb_url and (track_count is None or track_count >= 8):
+                    seen_ids.add(canonical_id)
+                    out.append(
+                        {
+                            "id": canonical_id,
+                            "browseId": browse_id,
+                            "playlistId": playlist_id,
+                            "title": title,
+                            "subtitle": subtitle or "Tuyển tập nhiều nghệ sĩ",
+                            "thumbnail": thumb_url,
+                            "thumbnailURL": thumb_url,
+                            "track_count": track_count,
+                            "isCollection": True,
+                        }
+                    )
+        return
+
+    for val in node.values():
+        if isinstance(val, (dict, list)):
+            _extract_collections_from_node(val, out, seen_ids)
+
+
+async def fetch_home_collections(limit: int = 12) -> List[dict]:
+    """
+    Fetches curated multi-artist playlists/albums popular in Vietnam via YouTube Music InnerTube.
+    Cached for 60 minutes in RAM with Singleflight deduplication.
+    """
+    cached = _collections_cache.get("vn_collections")
+    if cached is not None:
+        return cached[:limit]
+
+    async def _load() -> List[dict]:
+        seen_ids: Set[str] = set()
+        collected: List[dict] = []
+
+        async def _browse_source(browse_id: str) -> List[dict]:
+            items: List[dict] = []
+            try:
+                data = await post_innertube(
+                    "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                    "https://music.youtube.com",
+                    "WEB_REMIX",
+                    "1.20250602.01.00",
+                    {"browseId": browse_id},
+                )
+                _extract_collections_from_node(data, items, set())
+            except Exception:
+                pass
+            return items
+
+        async def _search_playlists(query: str, fallback_sub: str) -> List[dict]:
+            items: List[dict] = []
+            try:
+                data = await post_innertube(
+                    "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
+                    "https://music.youtube.com",
+                    "WEB_REMIX",
+                    "1.20250602.01.00",
+                    {
+                        "query": query,
+                        "params": "EgeKAQQoADgBagwQDhAKEAMQBBAJEAU%3D",
+                    },
+                )
+                _extract_collections_from_node(data, items, set())
+                for it in items:
+                    if not it.get("subtitle") or it["subtitle"].lower().startswith("danh sách phát"):
+                        it["subtitle"] = fallback_sub
+            except Exception:
+                pass
+            return items[:3]
+
+        tasks = [
+            _browse_source("FEmusic_explore"),
+            _browse_source("FEmusic_home"),
+            *(_search_playlists(q, label) for q, label in _CURATED_COLLECTION_QUERIES),
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        seen_titles: Set[str] = set()
+        for res in results:
+            if not isinstance(res, list):
+                continue
+            for item in res:
+                cid = str(item.get("id") or "")
+                title_norm = _clean_radio_title(item.get("title", ""))
+                if not cid or cid in seen_ids or (title_norm and title_norm in seen_titles):
+                    continue
+                seen_ids.add(cid)
+                if title_norm:
+                    seen_titles.add(title_norm)
+                collected.append(item)
+                if len(collected) >= 16:
+                    break
+            if len(collected) >= 16:
+                break
+
+        if collected:
+            _collections_cache.set("vn_collections", collected, COLLECTIONS_CACHE_TTL)
+        return collected
+
+    result = await _collections_sf.do("vn_collections", _load)
+    return result[:limit]
+
+
+async def fetch_collection_detail(playlist_id: str) -> dict:
+    """
+    Fetches full album/collection metadata and track list via YouTube Music InnerTube.
+    Cached for 30 minutes in RAM with Singleflight deduplication.
+    """
+    clean_id = (playlist_id or "").strip()
+    if not clean_id:
+        raise ValueError("Invalid collection ID")
+
+    cached = _collection_detail_cache.get(clean_id)
+    if cached is not None:
+        return cached
+
+    async def _load() -> dict:
+        browse_id = clean_id if clean_id.startswith(("VL", "MPRE")) else f"VL{clean_id}"
+        raw_pid = clean_id[2:] if clean_id.startswith("VL") else clean_id
+
+        title = ""
+        subtitle = ""
+        thumb = ""
+        tracks: List[dict] = []
+
+        try:
+            data = await post_innertube(
+                "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                "https://music.youtube.com",
+                "WEB_REMIX",
+                "1.20250602.01.00",
+                {"browseId": browse_id},
+            )
+            header = data.get("header") or {}
+            detail_hdr = (
+                header.get("musicDetailHeaderRenderer")
+                or header.get("musicEditablePlaylistDetailHeaderRenderer", {})
+                .get("header", {})
+                .get("musicDetailHeaderRenderer")
+                or {}
+            )
+            if detail_hdr:
+                title = _runs_text(detail_hdr.get("title")).strip()
+                subtitle = _runs_text(detail_hdr.get("subtitle")).strip()
+                thumbs = (
+                    ((detail_hdr.get("thumbnail") or {}).get("croppedSquareThumbnailRenderer") or {})
+                    .get("thumbnail", {})
+                    .get("thumbnails", [])
+                )
+                thumb = _best_thumb_url(thumbs) or ""
+            _collect_playlist_tracks_browse(data, tracks, set())
+        except Exception:
+            pass
+
+        if not tracks:
+            tracks = await fetch_remote_playlist_tracks(
+                browse_id=browse_id,
+                playlist_id=raw_pid,
+                is_mix=raw_pid.startswith("RD"),
+            )
+
+        clean_tracks: List[dict] = []
+        seen_vids: Set[str] = set()
+        unique_artists: List[str] = []
+        for tr in tracks:
+            vid = str(tr.get("videoID") or tr.get("video_id") or "").strip()
+            if not vid or vid in seen_vids or not _VIDEO_ID_RE.match(vid):
+                continue
+            seen_vids.add(vid)
+            artist = str(tr.get("channelName") or tr.get("artist") or "YouTube").strip()
+            if artist and artist != "YouTube" and artist not in unique_artists:
+                unique_artists.append(artist)
+            clean_tracks.append(
+                {
+                    "videoID": vid,
+                    "video_id": vid,
+                    "title": str(tr.get("title") or "").strip() or "Bài hát",
+                    "channelName": artist,
+                    "artist": artist,
+                    "duration": float(tr.get("duration") or 0),
+                    "thumbnailURL": str(
+                        tr.get("thumbnailURL") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                    ),
+                    "thumbnail": str(
+                        tr.get("thumbnailURL") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                    ),
+                }
+            )
+
+        if not thumb and clean_tracks:
+            thumb = clean_tracks[0]["thumbnailURL"]
+        if not subtitle or len(unique_artists) >= 2:
+            if len(unique_artists) >= 3:
+                subtitle = f"{', '.join(unique_artists[:3])} và nhiều nghệ sĩ khác"
+            elif unique_artists:
+                subtitle = ", ".join(unique_artists)
+
+        payload = {
+            "id": raw_pid,
+            "browseId": browse_id,
+            "playlistId": raw_pid,
+            "title": title or "Tuyển tập nổi bật",
+            "subtitle": subtitle or "Tuyển tập nhiều nghệ sĩ",
+            "thumbnail": thumb,
+            "thumbnailURL": thumb,
+            "track_count": len(clean_tracks),
+            "tracks": clean_tracks,
+        }
+        if clean_tracks:
+            _collection_detail_cache.set(clean_id, payload, COLLECTION_DETAIL_TTL)
+        return payload
+
+    return await _collection_detail_sf.do(clean_id, _load)

@@ -13,7 +13,12 @@ import {
 import { TrackRow } from '../components/TrackRow';
 import { useLibrary } from '../context/LibraryContext';
 import { usePlayer } from '../context/PlayerContext';
-import { fetchRemotePlaylistTracks, prefetchTrackStreams } from '../services/api';
+import {
+  fetchCollectionDetail,
+  fetchRemotePlaylistTracks,
+  prefetchBatchDirectStreams,
+  prefetchTrackStreams,
+} from '../services/api';
 import { RemotePlaylist, Track } from '../types/music';
 import { getThumbnailFallback } from '../utils/time';
 
@@ -34,6 +39,10 @@ export const RemotePlaylistPage: React.FC<RemotePlaylistPageProps> = ({
   const { createPlaylist } = useLibrary();
 
   const [tracks, setTracks] = useState<Track[]>([]);
+  const [resolvedSubtitle, setResolvedSubtitle] = useState<string>(playlist.subtitle || '');
+  const [resolvedCover, setResolvedCover] = useState<string>(
+    playlist.thumbnailURL || playlist.thumbnail || ''
+  );
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -45,11 +54,25 @@ export const RemotePlaylistPage: React.FC<RemotePlaylistPageProps> = ({
   const loadTracks = useCallback(async () => {
     setIsLoading(true);
     setErrorMessage(null);
+    setResolvedSubtitle(playlist.subtitle || '');
+    setResolvedCover(playlist.thumbnailURL || playlist.thumbnail || '');
     try {
-      const list = await fetchRemotePlaylistTracks(playlist);
+      let list: Track[] = [];
+      if (playlist.isCollection && (playlist.playlistId || playlist.id)) {
+        const detail = await fetchCollectionDetail(playlist.playlistId || playlist.id);
+        list = detail.tracks ?? [];
+        if (detail.subtitle) setResolvedSubtitle(detail.subtitle);
+        if (detail.thumbnailURL || detail.thumbnail) {
+          setResolvedCover(detail.thumbnailURL || detail.thumbnail);
+        }
+      } else {
+        list = await fetchRemotePlaylistTracks(playlist);
+      }
       setTracks(list);
       if (list.length > 0) {
-        prefetchTrackStreams(list.slice(0, 3).map((t) => t.videoID)).catch(() => {});
+        const firstThree = list.slice(0, 3).map((t) => t.videoID);
+        prefetchBatchDirectStreams(firstThree).catch(() => {});
+        prefetchTrackStreams(firstThree).catch(() => {});
       }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Không tải được danh sách.');
@@ -74,10 +97,10 @@ export const RemotePlaylistPage: React.FC<RemotePlaylistPageProps> = ({
 
   const combinedSubtitle =
     tracks.length > 0
-      ? playlist.subtitle
-        ? `${playlist.subtitle} • ${tracks.length} bài hát`
+      ? resolvedSubtitle
+        ? `${resolvedSubtitle} • ${tracks.length} bài hát`
         : `${tracks.length} bài hát`
-      : playlist.subtitle || (playlist.isMix ? 'YouTube Mix' : 'Playlist');
+      : resolvedSubtitle || (playlist.isMix ? 'YouTube Mix' : 'Tuyển tập & Album');
 
   const handleSaveToLibrary = () => {
     if (!tracks.length || saved) return;
@@ -86,8 +109,10 @@ export const RemotePlaylistPage: React.FC<RemotePlaylistPageProps> = ({
     onShowToast(`Đã lưu "${playlist.title}" vào Thư viện`);
   };
 
-  const coverUrl =
-    getThumbnailFallback(playlist.seedVideoId ?? tracks[0]?.videoID ?? '', playlist.thumbnailURL || tracks[0]?.thumbnailURL);
+  const coverUrl = getThumbnailFallback(
+    playlist.seedVideoId ?? tracks[0]?.videoID ?? '',
+    resolvedCover || tracks[0]?.thumbnailURL
+  );
 
   return (
     <div className="detail-scroll-view" onScroll={handleScroll}>

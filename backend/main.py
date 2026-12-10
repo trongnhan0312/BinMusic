@@ -58,6 +58,8 @@ try:
     from backend.youtube_service import (
         clear_all_caches as clear_youtube_caches,
         clear_home_cache,
+        fetch_collection_detail,
+        fetch_home_collections,
         fetch_home_page,
         fetch_initial_home,
         fetch_lyrics,
@@ -107,6 +109,8 @@ except ImportError:
     from youtube_service import (
         clear_all_caches as clear_youtube_caches,
         clear_home_cache,
+        fetch_collection_detail,
+        fetch_home_collections,
         fetch_home_page,
         fetch_initial_home,
         fetch_lyrics,
@@ -384,7 +388,7 @@ async def cache_control_headers_middleware(request: Request, call_next):
     elif request.method == "GET" and response.status_code < 400:
         if norm.startswith(("/lyrics", "/cover", "/sponsorblock")):
             response.headers["Cache-Control"] = "public, max-age=86400, stale-while-revalidate=3600"
-        elif norm.startswith(("/home", "/trending", "/recommendations")):
+        elif norm.startswith(("/home", "/trending", "/recommendations", "/collections")):
             has_user_auth = bool(
                 request.headers.get("authorization") or request.headers.get("x-youtube-oauth")
             )
@@ -1238,6 +1242,27 @@ async def api_playlist(
         return {"tracks": tracks}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Playlist load failed: {exc}") from exc
+
+
+@protected_router.get("/home/collections")
+async def api_home_collections(
+    limit: int = Query(12, ge=4, le=20),
+) -> dict:
+    try:
+        collections = await fetch_home_collections(limit=limit)
+        return {"collections": collections}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Collections failed: {exc}") from exc
+
+
+@protected_router.get("/collections/{playlist_id}")
+async def api_collection_detail(playlist_id: str) -> dict:
+    try:
+        return await fetch_collection_detail(playlist_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Collection detail failed: {exc}") from exc
 
 
 @protected_router.get("/radio/{video_id}")
