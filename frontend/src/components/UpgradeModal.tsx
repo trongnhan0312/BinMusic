@@ -48,8 +48,6 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
   const {
     entitlement,
     isPro,
-    isTrial,
-    trialDaysLeft,
     upgradeModalOpen,
     upgradeReason,
     closeUpgradeModal,
@@ -301,14 +299,18 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
                   ? entitlement.isLifetime
                     ? 'Đang dùng VIP Vĩnh viễn'
                     : `Đang dùng gói ${entitlement.plan}`
-                  : isTrial
-                    ? `Đang dùng thử Pro (còn ${trialDaysLeft} ngày)`
-                    : 'Đang ở gói Miễn phí (Free)'}
+                  : 'BinMusic Free'}
               </div>
-              {isPro && !entitlement.isLifetime && entitlement.expiresAt && (
+              {isPro ? (
+                !entitlement.isLifetime && entitlement.expiresAt && (
+                  <div className="upgrade-device-id">
+                    Hạn sử dụng:{' '}
+                    {new Date(entitlement.expiresAt * 1000).toLocaleDateString('vi-VN')}
+                  </div>
+                )
+              ) : (
                 <div className="upgrade-device-id">
-                  Hạn sử dụng:{' '}
-                  {new Date(entitlement.expiresAt * 1000).toLocaleDateString('vi-VN')}
+                  Miễn phí lâu dài · Có quảng cáo âm thanh
                 </div>
               )}
             </div>
@@ -319,19 +321,19 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
             <div className="upgrade-benefit-item">
               <Check size={15} className="accent-text shrink-0" />
               <span>
+                <strong>Nghe nhạc không quảng cáo</strong> — liền mạch không gián đoạn
+              </span>
+            </div>
+            <div className="upgrade-benefit-item">
+              <Check size={15} className="accent-text shrink-0" />
+              <span>
                 <strong>AutoMix DJ</strong> &amp; <strong>Đan xen 1–12 giây</strong> (Free tối đa 3s)
               </span>
             </div>
             <div className="upgrade-benefit-item">
               <Check size={15} className="accent-text shrink-0" />
               <span>
-                <strong>Chất lượng âm thanh tối đa</strong> &amp; tự động thích ứng (Free giới hạn 128k)
-              </span>
-            </div>
-            <div className="upgrade-benefit-item">
-              <Check size={15} className="accent-text shrink-0" />
-              <span>
-                <strong>Hàng chờ không giới hạn</strong> (Free giới hạn 25 bài) &amp; <strong>không quảng cáo</strong>
+                <strong>Chất lượng âm thanh tối đa</strong> &amp; <strong>hàng chờ không giới hạn</strong> (Free 128k · 25 bài)
               </span>
             </div>
           </div>

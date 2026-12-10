@@ -26,7 +26,6 @@ USERS_DB_PATH = _BACKEND_DIR / "data" / "binmusic_users.db"
 
 ENTITLEMENT_CACHE_TTL = 20.0  # seconds
 ONLINE_TTL_SECONDS = 45.0  # Device considered Online if pinged within last 45s
-TRIAL_DAYS = 7
 FREE_MAX_CROSSFADE_SECONDS = 3
 PRO_MAX_CROSSFADE_SECONDS = 12
 FREE_MAX_QUEUE_LENGTH = 25
@@ -260,6 +259,8 @@ class LicensingStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_devices_email ON devices(user_email)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_keys_email ON license_keys(user_email)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_email ON orders(user_email)")
+            # Migrate any legacy TRIAL rows cleanly to permanent FREE tier
+            conn.execute("UPDATE devices SET plan = 'FREE', expires_at = NULL WHERE UPPER(plan) = 'TRIAL'")
             conn.commit()
             self._conn = conn
         return self._conn
@@ -533,10 +534,8 @@ class LicensingStore:
             plan = "FREE"
             expires_at = None
 
-        trial_ends_at = created_at + TRIAL_DAYS * 86400
-        is_trial = (not is_paid_active) and (trial_ends_at > now)
-        trial_days_left = max(0, int(math.ceil((trial_ends_at - now) / 86400))) if is_trial else 0
-        has_pro_access = (is_paid_active or is_trial) and not is_blocked
+        has_pro_access = is_paid_active and not is_blocked
+        has_ads = not is_paid_active
 
         return {
             "deviceId": row["device_id"],
@@ -544,9 +543,8 @@ class LicensingStore:
             "userEmail": (str(row["user_email"]) or None) if "user_email" in row.keys() else None,
             "plan": plan,
             "isPro": is_paid_active,
-            "isTrial": is_trial,
-            "trialEndsAt": trial_ends_at if is_trial else None,
-            "trialDaysLeft": trial_days_left,
+            "hasAds": has_ads,
+            "has_ads": has_ads,
             "hasProAccess": has_pro_access,
             "expiresAt": expires_at,
             "isLifetime": is_paid_active and expires_at is None,
@@ -1035,8 +1033,7 @@ class LicensingStore:
             "userAgent": row["user_agent"],
             "plan": ent["plan"],
             "isPro": ent["isPro"],
-            "isTrial": ent["isTrial"],
-            "trialDaysLeft": ent["trialDaysLeft"],
+            "hasAds": ent["hasAds"],
             "expiresAt": ent["expiresAt"],
             "isLifetime": ent["isLifetime"],
             "isBlocked": bool(row["is_blocked"]),
@@ -1095,7 +1092,6 @@ class LicensingStore:
                 )
         playing_now = len(playing_devices)
         day_ago = now - 86400
-        trial_cutoff = now - TRIAL_DAYS * 86400
         expiring_cutoff = now + 7 * 86400
 
         with self._lock:
@@ -1137,22 +1133,10 @@ class LicensingStore:
             )
             paid_devices = pro_paid + vip_free
 
-            trial_count = int(
-                conn.execute(
-                    """
-                    SELECT COUNT(*) FROM devices
-                    WHERE (plan = 'FREE' OR (expires_at IS NOT NULL AND expires_at <= ?))
-                      AND created_at > ?
-                      AND is_blocked = 0
-                    """,
-                    (now, trial_cutoff),
-                ).fetchone()[0]
-                or 0
-            )
             blocked_devices = int(
                 conn.execute("SELECT COUNT(*) FROM devices WHERE is_blocked = 1").fetchone()[0] or 0
             )
-            free_count = max(0, total_devices - pro_paid - vip_free - trial_count)
+            free_count = max(0, total_devices - pro_paid - vip_free)
 
             expiring_soon = int(
                 conn.execute(
@@ -1243,13 +1227,11 @@ class LicensingStore:
                 "expiring_soon_count": expiring_soon,
                 "planBreakdown": {
                     "free": free_count,
-                    "trial": trial_count,
                     "pro": pro_paid,
                     "vip": vip_free,
                 },
                 "plan_breakdown": {
                     "free": free_count,
-                    "trial": trial_count,
                     "pro": pro_paid,
                     "vip": vip_free,
                 },

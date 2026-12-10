@@ -105,9 +105,8 @@ export interface DeviceEntitlement {
   userEmail?: string | null;
   plan: DevicePlan;
   isPro: boolean;
-  isTrial: boolean;
-  trialEndsAt: number | null;
-  trialDaysLeft: number;
+  hasAds?: boolean;
+  has_ads?: boolean;
   hasProAccess: boolean;
   expiresAt: number | null;
   isLifetime: boolean;
@@ -180,13 +179,11 @@ export interface AdminStats {
   expiring_soon_count?: number;
   planBreakdown?: {
     free: number;
-    trial: number;
     pro: number;
     vip: number;
   };
   plan_breakdown?: {
     free: number;
-    trial: number;
     pro: number;
     vip: number;
   };
@@ -211,8 +208,7 @@ export interface AdminDeviceRecord {
   userAgent: string;
   plan: DevicePlan;
   isPro: boolean;
-  isTrial: boolean;
-  trialDaysLeft: number;
+  hasAds?: boolean;
   expiresAt: number | null;
   isLifetime: boolean;
   isBlocked: boolean;

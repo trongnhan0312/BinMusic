@@ -339,13 +339,11 @@ export const AdminPage: React.FC = () => {
           (totalDevices > 0 ? Math.min(100, Math.round((stats.activeDevices24h / totalDevices) * 100)) : 0);
         const breakdown = stats.planBreakdown ?? stats.plan_breakdown ?? {
           free: Math.max(0, totalDevices - stats.proDevices),
-          trial: 0,
           pro: stats.proDevices,
           vip: 0,
         };
         const breakdownRows = [
           { label: 'Free', count: breakdown.free },
-          { label: 'Trial (7d)', count: breakdown.trial },
           { label: 'Pro Tháng/Năm', count: breakdown.pro },
           { label: 'VIP Free', count: breakdown.vip },
         ];
@@ -784,16 +782,14 @@ export const AdminPage: React.FC = () => {
                       )}
                     </td>
                     <td>
-                      <span className={`admin-badge ${dev.isPro ? 'is-pro' : dev.isTrial ? 'is-trial' : ''}`}>
+                      <span className={`admin-badge ${dev.isPro ? 'is-pro' : dev.isBlocked ? 'is-danger' : ''}`}>
                         {dev.isBlocked
                           ? 'BỊ KHÓA'
                           : dev.isPro
                             ? dev.isLifetime
                               ? `${dev.plan} · Vĩnh viễn`
                               : dev.plan
-                            : dev.isTrial
-                              ? `TRIAL (${dev.trialDaysLeft}d)`
-                              : 'FREE'}
+                            : 'FREE'}
                       </span>
                       <div className="admin-sub">
                         {dev.isPro && !dev.isLifetime ? `Hết hạn: ${formatDate(dev.expiresAt)}` : ''}

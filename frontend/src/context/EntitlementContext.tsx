@@ -26,10 +26,9 @@ function buildDefaultEntitlement(deviceId: string): DeviceEntitlement {
     platform: 'Web',
     plan: 'FREE',
     isPro: false,
-    isTrial: true,
-    trialEndsAt: nowSec + 7 * 86400,
-    trialDaysLeft: 7,
-    hasProAccess: true,
+    hasAds: true,
+    has_ads: true,
+    hasProAccess: false,
     expiresAt: null,
     isLifetime: false,
     isBlocked: false,
@@ -38,10 +37,10 @@ function buildDefaultEntitlement(deviceId: string): DeviceEntitlement {
     createdAt: nowSec,
     lastSeenAt: nowSec,
     limits: {
-      maxCrossfadeSeconds: 12,
-      maxQueueLength: null,
-      canUseAutoMix: true,
-      canUseHighQuality: true,
+      maxCrossfadeSeconds: 3,
+      maxQueueLength: 25,
+      canUseAutoMix: false,
+      canUseHighQuality: false,
       freeMaxBitrateKbps: 128,
     },
     pricing: {
@@ -78,8 +77,7 @@ interface EntitlementContextValue {
   entitlement: DeviceEntitlement;
   hasProAccess: boolean;
   isPro: boolean;
-  isTrial: boolean;
-  trialDaysLeft: number;
+  hasAds: boolean;
   maxCrossfadeSeconds: number;
   maxQueueLength: number | null;
   canUseAutoMix: boolean;
@@ -162,8 +160,7 @@ export const EntitlementProvider: React.FC<{ children: React.ReactNode }> = ({ c
       entitlement,
       hasProAccess: entitlement.hasProAccess,
       isPro: entitlement.isPro,
-      isTrial: entitlement.isTrial,
-      trialDaysLeft: entitlement.trialDaysLeft,
+      hasAds: entitlement.hasAds ?? entitlement.has_ads ?? !entitlement.isPro,
       maxCrossfadeSeconds: entitlement.limits?.maxCrossfadeSeconds ?? (entitlement.hasProAccess ? 12 : 3),
       maxQueueLength: entitlement.limits?.maxQueueLength ?? (entitlement.hasProAccess ? null : 25),
       canUseAutoMix: entitlement.limits?.canUseAutoMix ?? entitlement.hasProAccess,

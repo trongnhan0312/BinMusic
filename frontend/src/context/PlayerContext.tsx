@@ -132,11 +132,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     maxQueueLength,
     openUpgradeModal,
   } = useEntitlement();
-  const isFreePlanRef = useRef(entitlement.plan === 'FREE');
+  const isFreePlanRef = useRef(
+    entitlement.plan === 'FREE' || Boolean(entitlement.hasAds ?? entitlement.has_ads)
+  );
   const canUseAutoMixRef = useRef(canUseAutoMix);
   const maxCrossfadeRef = useRef(maxCrossfadeSeconds);
   const maxQueueLengthRef = useRef(maxQueueLength);
-  isFreePlanRef.current = entitlement.plan === 'FREE';
+  isFreePlanRef.current =
+    entitlement.plan === 'FREE' || Boolean(entitlement.hasAds ?? entitlement.has_ads);
   canUseAutoMixRef.current = canUseAutoMix;
   maxCrossfadeRef.current = maxCrossfadeSeconds;
   maxQueueLengthRef.current = maxQueueLength;

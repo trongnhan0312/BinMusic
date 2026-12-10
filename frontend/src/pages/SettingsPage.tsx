@@ -63,8 +63,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setCrossfadeSeconds,
     setSponsorBlockEnabled,
   } = usePlayer();
-  const { deviceId, entitlement, isPro, isTrial, trialDaysLeft, openUpgradeModal } =
-    useEntitlement();
+  const { deviceId, entitlement, isPro, openUpgradeModal } = useEntitlement();
 
   const [showLoginModal, setShowLoginModal] = useState(false);
   const [copiedDeviceId, setCopiedDeviceId] = useState(false);
@@ -312,14 +311,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           <div className="card-block settings-card">
             <div className="settings-status-row" style={{ alignItems: 'center', gap: 10 }}>
               <Crown size={20} className="accent-text shrink-0" />
-              <div className="row-main-text" style={{ minWidth: 0 }}>
-                {isPro
-                  ? entitlement.isLifetime
-                    ? 'VIP Vĩnh viễn'
-                    : `BinMusic Pro (${entitlement.plan})`
-                  : isTrial
-                    ? `Đang dùng thử Pro (còn ${trialDaysLeft} ngày)`
-                    : 'Bản Miễn phí (Free)'}
+              <div style={{ minWidth: 0 }}>
+                <div className="row-main-text">
+                  {isPro
+                    ? entitlement.isLifetime
+                      ? 'VIP Vĩnh viễn'
+                      : `BinMusic Pro (${entitlement.plan})`
+                    : 'BinMusic Free'}
+                </div>
+                {!isPro && (
+                  <div className="row-sub-text">
+                    Miễn phí lâu dài · Có quảng cáo âm thanh
+                  </div>
+                )}
               </div>
             </div>
 
