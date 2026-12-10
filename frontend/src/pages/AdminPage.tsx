@@ -153,19 +153,29 @@ export const AdminPage: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Auto-refresh Admin dashboard every 5 seconds while tab is open and Live mode is ON
+  // Auto-refresh Admin dashboard every 5 seconds while tab is visible and Live mode is ON
   useEffect(() => {
     if (!authed || !livePolling || !token) return;
     const timer = window.setInterval(() => {
       if (document.hidden) return;
       void loadAll(token, deviceQuery, keyQuery, keyStatusFilter, true);
     }, 5000);
-    return () => window.clearInterval(timer);
+    const onVisible = () => {
+      if (!document.hidden) {
+        void loadAll(token, deviceQuery, keyQuery, keyStatusFilter, true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [authed, livePolling, token, deviceQuery, keyQuery, keyStatusFilter, loadAll]);
 
-  // Real-time footer clock (HH:mm:ss)
+  // Real-time footer clock (HH:mm:ss), paused when tab hidden
   useEffect(() => {
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       setClockText(new Date().toLocaleTimeString('vi-VN', { hour12: false }));
     }, 1000);
     return () => window.clearInterval(timer);

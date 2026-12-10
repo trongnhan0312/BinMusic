@@ -789,18 +789,66 @@ export async function logoutYouTubeServer(): Promise<void> {
   }
 }
 
-const CLIENT_HOME_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const CLIENT_HOME_CACHE_KEY = 'binmusic_home_cache_v1';
+const CLIENT_HOME_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const _homeFeedCache = new Map<HomeFeedMode, { page: HomeFeedPage; expiresAt: number }>();
+let _homeCacheHydrated = false;
+
+function hydrateHomeFeedCache(): void {
+  if (_homeCacheHydrated) return;
+  _homeCacheHydrated = true;
+  try {
+    const raw = localStorage.getItem(CLIENT_HOME_CACHE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<
+      string,
+      { page?: HomeFeedPage; expiresAt?: number }
+    >;
+    const now = Date.now();
+    for (const [mode, entry] of Object.entries(parsed || {})) {
+      if (entry?.page && typeof entry.expiresAt === 'number' && entry.expiresAt > now) {
+        _homeFeedCache.set(mode as HomeFeedMode, {
+          page: entry.page,
+          expiresAt: entry.expiresAt,
+        });
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function persistHomeFeedCache(): void {
+  try {
+    const now = Date.now();
+    const out: Record<string, { page: HomeFeedPage; expiresAt: number }> = {};
+    for (const [mode, entry] of _homeFeedCache.entries()) {
+      if (entry.expiresAt > now) {
+        out[mode] = entry;
+      }
+    }
+    localStorage.setItem(CLIENT_HOME_CACHE_KEY, JSON.stringify(out));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export function invalidateClientHomeCache(): void {
   _homeFeedCache.clear();
+  try {
+    localStorage.removeItem(CLIENT_HOME_CACHE_KEY);
+  } catch {
+    // ignore
+  }
 }
 
 export function getCachedHomeFeed(mode: HomeFeedMode): HomeFeedPage | null {
+  hydrateHomeFeedCache();
   const entry = _homeFeedCache.get(mode);
   if (!entry) return null;
   if (entry.expiresAt <= Date.now()) {
     _homeFeedCache.delete(mode);
+    persistHomeFeedCache();
     return null;
   }
   return entry.page;
@@ -834,6 +882,7 @@ export async function fetchHomeFeed(
   }
   if (!continuation) {
     _homeFeedCache.set(mode, { page, expiresAt: Date.now() + CLIENT_HOME_CACHE_TTL_MS });
+    persistHomeFeedCache();
   }
   return page;
 }
@@ -848,13 +897,42 @@ export async function fetchRemotePlaylistTracks(playlist: RemotePlaylist): Promi
   return data.tracks ?? [];
 }
 
-const CLIENT_COLLECTIONS_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const CLIENT_COLLECTIONS_KEY = 'binmusic_collections_cache_v1';
+const CLIENT_COLLECTIONS_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const CLIENT_COLLECTION_DETAIL_KEY = 'binmusic_collection_detail_v1';
+const CLIENT_COLLECTION_DETAIL_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const CLIENT_COLLECTION_DETAIL_MAX = 20;
+
 let _collectionsClientCache: { items: RemotePlaylist[]; expiresAt: number } | null = null;
+let _collectionsHydrated = false;
+const _collectionDetailCache = new Map<string, { detail: CollectionDetail; expiresAt: number }>();
+let _collectionDetailHydrated = false;
+
+function hydrateCollectionsCache(): void {
+  if (_collectionsHydrated) return;
+  _collectionsHydrated = true;
+  try {
+    const raw = localStorage.getItem(CLIENT_COLLECTIONS_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as { items?: RemotePlaylist[]; expiresAt?: number };
+    if (Array.isArray(parsed?.items) && typeof parsed.expiresAt === 'number' && parsed.expiresAt > Date.now()) {
+      _collectionsClientCache = { items: parsed.items, expiresAt: parsed.expiresAt };
+    }
+  } catch {
+    // ignore
+  }
+}
 
 export function getCachedHomeCollections(): RemotePlaylist[] | null {
+  hydrateCollectionsCache();
   if (!_collectionsClientCache) return null;
   if (_collectionsClientCache.expiresAt <= Date.now()) {
     _collectionsClientCache = null;
+    try {
+      localStorage.removeItem(CLIENT_COLLECTIONS_KEY);
+    } catch {
+      // ignore
+    }
     return null;
   }
   return _collectionsClientCache.items;
@@ -877,12 +955,67 @@ export async function fetchHomeCollections(
       items,
       expiresAt: Date.now() + CLIENT_COLLECTIONS_TTL_MS,
     };
+    try {
+      localStorage.setItem(CLIENT_COLLECTIONS_KEY, JSON.stringify(_collectionsClientCache));
+    } catch {
+      // ignore quota errors
+    }
   }
   return items;
 }
 
+function hydrateCollectionDetailCache(): void {
+  if (_collectionDetailHydrated) return;
+  _collectionDetailHydrated = true;
+  try {
+    const raw = localStorage.getItem(CLIENT_COLLECTION_DETAIL_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<
+      string,
+      { detail?: CollectionDetail; expiresAt?: number }
+    >;
+    const now = Date.now();
+    for (const [k, v] of Object.entries(parsed || {})) {
+      if (v?.detail && typeof v.expiresAt === 'number' && v.expiresAt > now) {
+        _collectionDetailCache.set(k, { detail: v.detail, expiresAt: v.expiresAt });
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function persistCollectionDetailCache(): void {
+  try {
+    const now = Date.now();
+    const entries = Array.from(_collectionDetailCache.entries())
+      .filter(([, v]) => v.expiresAt > now)
+      .slice(-CLIENT_COLLECTION_DETAIL_MAX);
+    const out: Record<string, { detail: CollectionDetail; expiresAt: number }> = {};
+    for (const [k, v] of entries) {
+      out[k] = v;
+    }
+    localStorage.setItem(CLIENT_COLLECTION_DETAIL_KEY, JSON.stringify(out));
+  } catch {
+    // ignore
+  }
+}
+
 export async function fetchCollectionDetail(playlistId: string): Promise<CollectionDetail> {
-  return fetchJson<CollectionDetail>(`/collections/${encodeURIComponent(playlistId)}`);
+  hydrateCollectionDetailCache();
+  const cached = _collectionDetailCache.get(playlistId);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.detail;
+  }
+  const detail = await fetchJson<CollectionDetail>(`/collections/${encodeURIComponent(playlistId)}`);
+  if (detail?.tracks?.length) {
+    _collectionDetailCache.set(playlistId, {
+      detail,
+      expiresAt: Date.now() + CLIENT_COLLECTION_DETAIL_TTL_MS,
+    });
+    persistCollectionDetailCache();
+  }
+  return detail;
 }
 
 export async function fetchRadioTracks(
@@ -902,10 +1035,58 @@ export async function fetchRadioTracks(
   return data.tracks ?? [];
 }
 
+const CLIENT_LYRICS_CACHE_KEY = 'binmusic_lyrics_cache_v1';
+const CLIENT_LYRICS_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const CLIENT_LYRICS_MAX = 60;
+const _clientLyricsCache = new Map<string, { lyrics: TrackLyrics | null; expiresAt: number }>();
+let _clientLyricsHydrated = false;
+
+function hydrateClientLyricsCache(): void {
+  if (_clientLyricsHydrated) return;
+  _clientLyricsHydrated = true;
+  try {
+    const raw = localStorage.getItem(CLIENT_LYRICS_CACHE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<
+      string,
+      { lyrics: TrackLyrics | null; expiresAt?: number }
+    >;
+    const now = Date.now();
+    for (const [vid, entry] of Object.entries(parsed || {})) {
+      if (entry && typeof entry.expiresAt === 'number' && entry.expiresAt > now) {
+        _clientLyricsCache.set(vid, { lyrics: entry.lyrics ?? null, expiresAt: entry.expiresAt });
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function persistClientLyricsCache(): void {
+  try {
+    const now = Date.now();
+    const entries = Array.from(_clientLyricsCache.entries())
+      .filter(([, v]) => v.expiresAt > now)
+      .slice(-CLIENT_LYRICS_MAX);
+    const out: Record<string, { lyrics: TrackLyrics | null; expiresAt: number }> = {};
+    for (const [k, v] of entries) {
+      out[k] = v;
+    }
+    localStorage.setItem(CLIENT_LYRICS_CACHE_KEY, JSON.stringify(out));
+  } catch {
+    // ignore quota errors
+  }
+}
+
 export async function fetchTrackLyrics(
   track: Track,
   signal?: AbortSignal
 ): Promise<TrackLyrics | null> {
+  hydrateClientLyricsCache();
+  const cached = _clientLyricsCache.get(track.videoID);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.lyrics;
+  }
   const params = new URLSearchParams({
     title: track.title,
     artist: track.channelName,
@@ -915,7 +1096,13 @@ export async function fetchTrackLyrics(
     `/lyrics/${encodeURIComponent(track.videoID)}?${params.toString()}`,
     { signal }
   );
-  return data.lyrics ?? null;
+  const lyrics = data.lyrics ?? null;
+  _clientLyricsCache.set(track.videoID, {
+    lyrics,
+    expiresAt: Date.now() + CLIENT_LYRICS_TTL_MS,
+  });
+  persistClientLyricsCache();
+  return lyrics;
 }
 
 export interface SponsorBlockSegment {

@@ -25,7 +25,7 @@ _BACKEND_DIR = Path(__file__).resolve().parent.parent
 USERS_DB_PATH = _BACKEND_DIR / "data" / "binmusic_users.db"
 
 ENTITLEMENT_CACHE_TTL = 20.0  # seconds
-ONLINE_TTL_SECONDS = 45.0  # Device considered Online if pinged within last 45s
+ONLINE_TTL_SECONDS = 95.0  # Device considered Online if pinged within last 95s (matches 60s client heartbeat)
 FREE_MAX_CROSSFADE_SECONDS = 3
 PRO_MAX_CROSSFADE_SECONDS = 12
 FREE_MAX_QUEUE_LENGTH = 25

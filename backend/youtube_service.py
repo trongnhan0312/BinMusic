@@ -53,10 +53,11 @@ COLLECTION_DETAIL_TTL = 30 * 60  # 30 minutes in RAM
 LYRICS_CACHE_VERSION = "v3"
 _stream_cache: Dict[str, Tuple[dict, float]] = {}
 _home_cache: Dict[str, Tuple[dict, float]] = {}
-_search_cache: TTLCache[List[dict]] = TTLCache(max_entries=500)
-_suggestions_cache: TTLCache[List[str]] = TTLCache(max_entries=400)
-_lyrics_cache: TTLCache[dict] = TTLCache(max_entries=400)
-_sponsorblock_cache: TTLCache[dict] = TTLCache(max_entries=1000)
+_HOME_CACHE_MAX_ENTRIES = 100
+_search_cache: TTLCache[List[dict]] = TTLCache(max_entries=300)
+_suggestions_cache: TTLCache[List[str]] = TTLCache(max_entries=300)
+_lyrics_cache: TTLCache[dict] = TTLCache(max_entries=500)
+_sponsorblock_cache: TTLCache[dict] = TTLCache(max_entries=500)
 _radio_cache: TTLCache[List[dict]] = TTLCache(max_entries=300)
 _collections_cache: TTLCache[List[dict]] = TTLCache(max_entries=10)
 _collection_detail_cache: TTLCache[dict] = TTLCache(max_entries=200)
@@ -2359,6 +2360,10 @@ async def _fetch_initial_home_uncached(
         result["newAccessToken"] = refreshed_oauth["access_token"]
         result["expiresIn"] = refreshed_oauth.get("expires_in", 3600)
     if merged:
+        if len(_home_cache) >= _HOME_CACHE_MAX_ENTRIES:
+            oldest_key = next(iter(_home_cache), None)
+            if oldest_key is not None:
+                _home_cache.pop(oldest_key, None)
         _home_cache[cache_key] = (result, time.time() + HOME_CACHE_TTL)
     return result
 

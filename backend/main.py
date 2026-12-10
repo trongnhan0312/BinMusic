@@ -269,14 +269,28 @@ async def lifespan(application: FastAPI):
                 logger.debug("Periodic activity flush failed: %s", exc)
 
     flush_task = asyncio.create_task(_periodic_activity_flush())
+
+    async def _periodic_sqlite_cleanup() -> None:
+        while True:
+            try:
+                await asyncio.sleep(6 * 3600.0)
+                await asyncio.to_thread(persistent_cache.cleanup_expired)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug("Periodic SQLite cleanup failed: %s", exc)
+
+    cleanup_task = asyncio.create_task(_periodic_sqlite_cleanup())
     try:
         yield
     finally:
         flush_task.cancel()
-        try:
-            await flush_task
-        except asyncio.CancelledError:
-            pass
+        cleanup_task.cancel()
+        for t in (flush_task, cleanup_task):
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
         try:
             await asyncio.to_thread(licensing_store.flush_pending_activity_sync)
         except Exception:
@@ -382,12 +396,23 @@ async def cache_control_headers_middleware(request: Request, call_next):
     response = await call_next(request)
     if "cache-control" in response.headers:
         return response
-    norm = _normalize_api_path(request.url.path)
+    raw_path = request.url.path
+    norm = _normalize_api_path(raw_path)
+
+    if raw_path.startswith("/assets/") or (raw_path.startswith("/ads/") and raw_path.endswith(".mp3")):
+        if request.method == "GET" and response.status_code < 400:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
     if norm.startswith(("/license", "/admin", "/billing", "/device")):
         response.headers["Cache-Control"] = "no-store"
     elif request.method == "GET" and response.status_code < 400:
-        if norm.startswith(("/lyrics", "/cover", "/sponsorblock")):
-            response.headers["Cache-Control"] = "public, max-age=86400, stale-while-revalidate=3600"
+        if norm.startswith(("/lyrics", "/radio", "/sponsorblock")):
+            response.headers["Cache-Control"] = (
+                "public, max-age=1800, s-maxage=86400, stale-while-revalidate=86400"
+            )
+        elif norm.startswith("/cover"):
+            response.headers["Cache-Control"] = "public, max-age=604800, immutable"
         elif norm.startswith(("/home", "/trending", "/recommendations", "/collections")):
             has_user_auth = bool(
                 request.headers.get("authorization") or request.headers.get("x-youtube-oauth")
@@ -395,7 +420,9 @@ async def cache_control_headers_middleware(request: Request, call_next):
             if has_user_auth:
                 response.headers["Cache-Control"] = "private, max-age=60"
             else:
-                response.headers["Cache-Control"] = "public, max-age=300, stale-while-revalidate=600"
+                response.headers["Cache-Control"] = (
+                    "public, max-age=300, s-maxage=1800, stale-while-revalidate=3600"
+                )
     return response
 
 

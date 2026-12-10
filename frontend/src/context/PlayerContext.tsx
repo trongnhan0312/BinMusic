@@ -774,7 +774,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     (list: Track[], activeIdx: number) => {
       cancelScheduledPrefetch();
       const upcomingIds: string[] = [];
-      for (let offset = 1; offset <= 3; offset++) {
+      for (let offset = 1; offset <= 2; offset++) {
         const item = list[activeIdx + offset];
         if (item?.videoID && !upcomingIds.includes(item.videoID)) {
           upcomingIds.push(item.videoID);
@@ -782,12 +782,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       if (!upcomingIds.length) return;
       const activeQuality = audioQualityRef.current;
-      // Wait 3s of stable playback, then batch-prefetch the next 3 tracks into RAM + localStorage + SQLite
+      // Wait 5s of stable playback before prefetching the next 2 tracks (prevents wasted work while browsing)
       nextPrefetchTimerRef.current = window.setTimeout(() => {
         nextPrefetchTimerRef.current = null;
         if (!shouldPlayRef.current || isPlayingAdRef.current) return;
         void prefetchBatchDirectStreams(upcomingIds, activeQuality);
-      }, 3000);
+      }, 5000);
     },
     [cancelScheduledPrefetch]
   );
@@ -2753,7 +2753,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     pingNow();
-    const timer = window.setInterval(pingNow, 25_000);
+    const timer = window.setInterval(pingNow, 60_000);
     const onOffline = () => sendDeviceOfflineBeacon();
     const onVisible = () => {
       if (!document.hidden) pingNow();
