@@ -5,6 +5,7 @@ export interface Track {
   channelName: string;
   duration: number;
   thumbnailURL: string;
+  viewCountText?: string;
 }
 
 export interface Playlist {
@@ -54,6 +55,7 @@ export interface HomeFeedPage {
   sections: HomeSection[];
   continuationToken: string | null;
   personalized?: boolean;
+  recommendation_source?: string;
   cookieExpired?: boolean;
   newAccessToken?: string;
   expiresIn?: number;

@@ -422,7 +422,9 @@ async def cache_control_headers_middleware(request: Request, call_next):
             has_user_auth = bool(
                 request.headers.get("authorization") or request.headers.get("x-youtube-oauth")
             )
-            if is_explicit_refresh:
+            if has_user_auth and norm.startswith(("/home", "/recommendations")):
+                response.headers["Cache-Control"] = "private, no-store"
+            elif is_explicit_refresh:
                 response.headers["Cache-Control"] = "no-store"
             elif has_user_auth:
                 response.headers["Cache-Control"] = "private, max-age=60"

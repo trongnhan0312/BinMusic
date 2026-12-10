@@ -189,7 +189,19 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
   void pullDistanceRef;
   void setPullDistance;
 
+  const prevAuthRevisionRef = useRef<number>(authRevision);
+
   useEffect(() => {
+    const authJustChanged = prevAuthRevisionRef.current !== authRevision;
+    prevAuthRevisionRef.current = authRevision;
+
+    if (authJustChanged) {
+      // Immediately clear localStorage Home cache after Google login/logout and fetch fresh ?refresh=1
+      invalidateClientHomeCache();
+      loadInitial(true, true);
+      return;
+    }
+
     const cached = getCachedHomeFeed(feedMode);
     if (cached) {
       setSections(cached.sections ?? []);
@@ -670,7 +682,10 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                             <div className={`home-card-title ${isCurrent ? 'accent-text' : ''}`}>
                               {tr.title}
                             </div>
-                            <div className="home-card-sub">{tr.channelName}</div>
+                            <div className="home-card-sub">
+                              {tr.channelName}
+                              {tr.viewCountText ? ` • ${tr.viewCountText}` : ''}
+                            </div>
                           </div>
                           <button
                             type="button"

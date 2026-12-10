@@ -1764,6 +1764,367 @@ def _merge_sections(existing: List[dict], incoming: List[dict]) -> List[dict]:
     return result
 
 
+_yt_user_music_feed_cache: TTLCache[dict] = TTLCache(max_entries=200)
+USER_MUSIC_FEED_TTL = 15 * 60  # 15 minutes per user
+
+
+def _format_vn_view_count(raw_views: Any) -> str:
+    try:
+        v = int(raw_views)
+    except (TypeError, ValueError):
+        return ""
+    if v <= 0:
+        return ""
+    if v >= 1_000_000_000:
+        s = f"{v / 1_000_000_000:.1f}".rstrip("0").rstrip(".").replace(".", ",")
+        return f"{s} T lượt xem"
+    if v >= 1_000_000:
+        s = f"{v / 1_000_000:.1f}".rstrip("0").rstrip(".").replace(".", ",")
+        return f"{s} Tr lượt xem"
+    if v >= 1_000:
+        return f"{v // 1_000} N lượt xem"
+    return f"{v} lượt xem"
+
+
+def _parse_web_rd_mix_videos(data: Any) -> List[dict]:
+    """Parses playlistPanelVideoRenderer items from www.youtube.com/youtubei/v1/next (RD{videoId})."""
+    out: List[dict] = []
+    seen: Set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, list):
+            for it in node:
+                _walk(it)
+            return
+        if not isinstance(node, dict):
+            return
+        panel_item = node.get("playlistPanelVideoRenderer")
+        if isinstance(panel_item, dict):
+            vid = validate_video_id(panel_item.get("videoId"))
+            if vid and vid not in seen:
+                # Skip live badges
+                badges = panel_item.get("badges") or []
+                is_live = any(
+                    "LIVE" in str(b).upper() or "TRỰC TIẾP" in str(b).upper()
+                    for b in badges
+                )
+                len_text = _runs_text(panel_item.get("lengthText"))
+                dur = _parse_duration_text(len_text) if len_text else 0
+                if not is_live and (dur == 0 or dur >= 60):
+                    title = _runs_text(panel_item.get("title")).strip()
+                    channel = (
+                        _runs_text(panel_item.get("shortBylineText")).strip()
+                        or _runs_text(panel_item.get("longBylineText")).strip()
+                        or "YouTube"
+                    )
+                    if title:
+                        seen.add(vid)
+                        out.append(
+                            {
+                                "videoID": vid,
+                                "title": title,
+                                "channelName": channel,
+                                "duration": dur,
+                                "thumbnailURL": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                            }
+                        )
+            return
+        for val in node.values():
+            if isinstance(val, (dict, list)):
+                _walk(val)
+
+    _walk(data)
+    return out
+
+
+async def build_youtube_user_music_feed(
+    access_token: str,
+    user_cache_key: Optional[str] = None,
+    force_refresh: bool = False,
+) -> Optional[dict]:
+    """
+    Builds a personalized YouTube Home -> Music feed strictly from the signed-in user's YouTube account:
+      1. Liked Music (YouTube Data API v3 myRating=like)
+      2. New Music Uploads from Subscribed Channels (subscriptions -> UU... uploads playlist -> videos)
+      3. YouTube Web Mix (www.youtube.com/youtubei/v1/next RD{seed}, client WEB — NO music.youtube.com)
+    Interleaves 40% Web Mix, 35% Subscriptions, 25% Liked Music (16-20 videos), cached 15m per user.
+    """
+    if not access_token:
+        return None
+    cache_id = user_cache_key or hashlib.sha256(access_token.encode()).hexdigest()[:20]
+    if not force_refresh:
+        cached = _yt_user_music_feed_cache.get(cache_id)
+        if cached is not None:
+            return cached
+
+    headers = {"Authorization": f"Bearer {access_token}"}
+    client = _get_yt_http_client()
+
+    async def _yt_api(url: str, params: dict) -> Optional[dict]:
+        try:
+            r = await client.get(url, params=params, headers=headers, timeout=8.0)
+            return r.json() if r.status_code == 200 else None
+        except Exception:
+            return None
+
+    def _video_item_to_track(item: dict) -> Optional[Tuple[dict, str, bool]]:
+        vid = validate_video_id(item.get("id"))
+        if not vid:
+            return None
+        snip = item.get("snippet") or {}
+        if str(snip.get("liveBroadcastContent") or "none").lower() == "live":
+            return None
+        dur = _parse_iso8601_duration((item.get("contentDetails") or {}).get("duration"))
+        if 0 < dur < 60:
+            return None
+        cat_id = str(snip.get("categoryId") or "")
+        is_music_cat = cat_id == "10"
+        thumbs = snip.get("thumbnails") or {}
+        thumb = (
+            (thumbs.get("high") or thumbs.get("medium") or thumbs.get("standard") or {}).get("url")
+            or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+        )
+        stats = item.get("statistics") or {}
+        view_text = _format_vn_view_count(stats.get("viewCount"))
+        track = {
+            "videoID": vid,
+            "title": snip.get("title") or "Không có tiêu đề",
+            "channelName": snip.get("channelTitle") or "YouTube",
+            "duration": dur,
+            "thumbnailURL": thumb,
+            "viewCountText": view_text,
+        }
+        return track, cat_id, is_music_cat
+
+    # Step 1 & Step 2a in parallel: Liked videos + Subscriptions
+    likes_data, subs_data = await asyncio.gather(
+        _yt_api(
+            "https://www.googleapis.com/youtube/v3/videos",
+            {
+                "part": "snippet,contentDetails,statistics",
+                "myRating": "like",
+                "maxResults": 30,
+            },
+        ),
+        _yt_api(
+            "https://www.googleapis.com/youtube/v3/subscriptions",
+            {
+                "part": "snippet",
+                "mine": "true",
+                "maxResults": 30,
+                "order": "relevance",
+            },
+        ),
+    )
+
+    liked_tracks: List[dict] = []
+    liked_channels: Set[str] = set()
+    for item in (likes_data or {}).get("items") or []:
+        parsed = _video_item_to_track(item)
+        if not parsed:
+            continue
+        track, _, is_music_cat = parsed
+        dur = track["duration"]
+        # Keep categoryId == "10" (Music) or music-length 90s-900s videos
+        if is_music_cat or (90 <= dur <= 900):
+            liked_tracks.append(track)
+            if track["channelName"]:
+                liked_channels.add(track["channelName"].lower())
+
+    # Step 2b: Pick 6-8 subscribed channels (preferring music/liked channels) and fetch UU... uploads
+    sub_channel_ids: List[str] = []
+    sub_items = (subs_data or {}).get("items") or []
+    music_hint_re = re.compile(
+        r"(?:music|official|vevo|records|entertainment|audio|band|singer|rap|dj|remix|vpop|m-tp|prod)",
+        re.IGNORECASE,
+    )
+    scored_subs: List[Tuple[int, str]] = []
+    for sub in sub_items:
+        snip = sub.get("snippet") or {}
+        cid = str((snip.get("resourceId") or {}).get("channelId") or "")
+        if not cid.startswith("UC"):
+            continue
+        title = str(snip.get("title") or "")
+        desc = str(snip.get("description") or "")
+        score = 0
+        if title.lower() in liked_channels:
+            score += 3
+        if music_hint_re.search(title) or music_hint_re.search(desc[:160]):
+            score += 2
+        scored_subs.append((score, cid))
+    scored_subs.sort(key=lambda x: x[0], reverse=True)
+    sub_channel_ids = [cid for _, cid in scored_subs[:8]]
+
+    async def _fetch_uploads_ids(channel_id: str) -> List[str]:
+        uploads_pl = "UU" + channel_id[2:]
+        data = await _yt_api(
+            "https://www.googleapis.com/youtube/v3/playlistItems",
+            {"part": "contentDetails", "playlistId": uploads_pl, "maxResults": 6},
+        )
+        vids: List[str] = []
+        for it in (data or {}).get("items") or []:
+            vid = validate_video_id((it.get("contentDetails") or {}).get("videoId"))
+            if vid:
+                vids.append(vid)
+        return vids
+
+    async def _fetch_web_rd_mix(seed_vid: str) -> List[dict]:
+        try:
+            data = await post_innertube(
+                "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
+                "https://www.youtube.com",
+                "WEB",
+                "2.20250602.01.00",
+                {"videoId": seed_vid, "playlistId": f"RD{seed_vid}"},
+            )
+            return [t for t in _parse_web_rd_mix_videos(data) if t["videoID"] != seed_vid]
+        except Exception:
+            return []
+
+    seed_ids = [t["videoID"] for t in liked_tracks[:4]]
+    uploads_tasks = [_fetch_uploads_ids(cid) for cid in sub_channel_ids]
+    mix_tasks = [_fetch_web_rd_mix(sid) for sid in seed_ids]
+
+    uploads_results, mix_results = await asyncio.gather(
+        asyncio.gather(*uploads_tasks, return_exceptions=True),
+        asyncio.gather(*mix_tasks, return_exceptions=True),
+    )
+
+    # Batch-fetch metadata for subscription upload videos to filter strictly categoryId == "10" & duration >= 60s
+    raw_sub_vids: List[str] = []
+    seen_sub_vids: Set[str] = set()
+    for res in uploads_results:
+        if isinstance(res, list):
+            for v in res:
+                if v not in seen_sub_vids:
+                    seen_sub_vids.add(v)
+                    raw_sub_vids.append(v)
+
+    sub_tracks: List[dict] = []
+    if raw_sub_vids:
+        sub_meta = await _yt_api(
+            "https://www.googleapis.com/youtube/v3/videos",
+            {
+                "part": "snippet,contentDetails,statistics",
+                "id": ",".join(raw_sub_vids[:45]),
+            },
+        )
+        for item in (sub_meta or {}).get("items") or []:
+            parsed = _video_item_to_track(item)
+            if not parsed:
+                continue
+            track, _, is_music_cat = parsed
+            if is_music_cat:
+                sub_tracks.append(track)
+
+    # Collect Web Mix tracks (and if user had no liked seeds, expand from top subscription music videos!)
+    mix_tracks: List[dict] = []
+    for res in mix_results:
+        if isinstance(res, list):
+            mix_tracks.extend(res)
+    if not mix_tracks and sub_tracks:
+        fallback_mix_results = await asyncio.gather(
+            *(_fetch_web_rd_mix(t["videoID"]) for t in sub_tracks[:3]),
+            return_exceptions=True,
+        )
+        for res in fallback_mix_results:
+            if isinstance(res, list):
+                mix_tracks.extend(res)
+
+    # Enrich Web Mix tracks with viewCountText in 1 single batch call
+    if mix_tracks:
+        mix_vids = list(dict.fromkeys(t["videoID"] for t in mix_tracks[:30]))
+        mix_stats = await _yt_api(
+            "https://www.googleapis.com/youtube/v3/videos",
+            {"part": "statistics,contentDetails", "id": ",".join(mix_vids)},
+        )
+        stats_by_id: Dict[str, Tuple[str, int]] = {}
+        for item in (mix_stats or {}).get("items") or []:
+            vid = validate_video_id(item.get("id"))
+            if not vid:
+                continue
+            vt = _format_vn_view_count((item.get("statistics") or {}).get("viewCount"))
+            dur = _parse_iso8601_duration((item.get("contentDetails") or {}).get("duration"))
+            stats_by_id[vid] = (vt, dur)
+        enriched_mix: List[dict] = []
+        for t in mix_tracks:
+            vt, real_dur = stats_by_id.get(t["videoID"], ("", t["duration"]))
+            if 0 < real_dur < 60:
+                continue
+            enriched_mix.append(
+                {
+                    **t,
+                    "duration": real_dur or t["duration"],
+                    "viewCountText": vt,
+                }
+            )
+        mix_tracks = enriched_mix
+
+    if not liked_tracks and not sub_tracks and not mix_tracks:
+        return None
+
+    # Step 4: Weighted interleaving — 40% Web Mix (8), 35% Subscriptions (7), 25% Liked (5) -> 16-20 videos
+    target_total = 20
+    pattern = ["mix", "sub", "mix", "like", "sub", "mix", "sub", "like", "mix", "sub"]
+    buckets: Dict[str, List[dict]] = {
+        "mix": list(mix_tracks),
+        "sub": list(sub_tracks),
+        "like": list(liked_tracks),
+    }
+    cursors = {"mix": 0, "sub": 0, "like": 0}
+    seen_vids: Set[str] = set()
+    seen_titles: Set[str] = set()
+    final_tracks: List[dict] = []
+
+    def _pop_next(bucket_name: str) -> Optional[dict]:
+        arr = buckets[bucket_name]
+        idx = cursors[bucket_name]
+        while idx < len(arr):
+            cand = arr[idx]
+            idx += 1
+            vid = cand["videoID"]
+            tnorm = _clean_radio_title(cand.get("title", ""))
+            if vid in seen_vids or (tnorm and tnorm in seen_titles):
+                continue
+            seen_vids.add(vid)
+            if tnorm:
+                seen_titles.add(tnorm)
+            cursors[bucket_name] = idx
+            return cand
+        cursors[bucket_name] = idx
+        return None
+
+    for step in range(target_total * 2):
+        if len(final_tracks) >= target_total:
+            break
+        bname = pattern[step % len(pattern)]
+        picked = _pop_next(bname)
+        if picked is None:
+            for alt in ("mix", "sub", "like"):
+                if alt != bname:
+                    picked = _pop_next(alt)
+                    if picked is not None:
+                        break
+        if picked is None:
+            break
+        final_tracks.append(picked)
+
+    if not final_tracks:
+        return None
+
+    payload = {
+        "section": {
+            "id": "video-youtube-account-music",
+            "title": "Đề xuất cho bạn",
+            "items": [_make_track_item(t) for t in final_tracks],
+        },
+        "recommendation_source": "youtube_account_music",
+        "tracks": final_tracks,
+    }
+    _yt_user_music_feed_cache.set(cache_id, payload, USER_MUSIC_FEED_TTL)
+    return payload
+
+
 async def fetch_oauth_user_sections(oauth_token: str) -> List[dict]:
     """Fetches the signed-in Google/YouTube user's liked music, personal playlists, and subscribed channels."""
     headers = {"Authorization": f"Bearer {oauth_token}"}
@@ -2211,6 +2572,7 @@ async def fetch_initial_home(
             active_oauth=active_oauth,
             refreshed_oauth=refreshed_oauth,
             cache_key=cache_key,
+            force_refresh=force_refresh,
         )
 
     if force_refresh:
@@ -2224,71 +2586,63 @@ async def _fetch_initial_home_uncached(
     active_oauth: Optional[str],
     refreshed_oauth: Optional[dict],
     cache_key: str,
+    force_refresh: bool = False,
 ) -> dict:
     merged: List[dict] = []
     token: Optional[str] = None
     personalized = False
     cookie_expired = False
+    recommendation_source = "youtube_vn_popular"
 
     if active_oauth:
-        # 1. Fetch YouTube Home -> Music tab personalized feed (My Mix, Mix - ..., Artist mixes for you)
-        if mode == "music":
-            try:
-                yt_music_chip_secs = await fetch_youtube_music_chip_home(
-                    oauth_token=active_oauth,
-                    cookie_header=norm_cookie,
+        # 1. Build personalized YouTube Home -> Music feed directly from user's YouTube account
+        #    (Likes + Subscriptions + www.youtube.com RD Mix — NEVER music.youtube.com)
+        try:
+            yt_user_feed = await build_youtube_user_music_feed(
+                access_token=active_oauth,
+                user_cache_key=cache_key,
+                force_refresh=force_refresh,
+            )
+            if yt_user_feed and yt_user_feed.get("section"):
+                personalized = True
+                recommendation_source = yt_user_feed.get(
+                    "recommendation_source", "youtube_account_music"
                 )
-                if yt_music_chip_secs:
-                    personalized = True
-                    merged = _merge_sections(merged, yt_music_chip_secs)
-            except Exception:
-                pass
+                merged = _merge_sections(merged, [yt_user_feed["section"]])
+        except Exception:
+            pass
 
-        # 2. Supplement with liked music, personal playlists & subscribed channels
+        # 2. Supplement with user's personal YouTube playlists (if any)
         try:
             user_sections = await fetch_oauth_user_sections(active_oauth)
             personalized = True
             if user_sections:
-                merged = _merge_sections(merged, user_sections)
+                pl_only = [s for s in user_sections if s.get("id") == "oauth-playlists"]
+                if pl_only:
+                    merged = _merge_sections(merged, pl_only)
         except Exception:
             pass
 
-    # For authenticated Music home, try ytmusicapi browser auth first for rich personalized shelves
-    ytm_loaded = False
-    if mode == "music" and norm_cookie and _YTMusic is not None:
-        try:
-            ytm_sections = await asyncio.wait_for(
-                asyncio.to_thread(_fetch_ytmusicapi_home_sync, norm_cookie, 8),
-                timeout=12.0,
-            )
-            if ytm_sections:
-                merged = _merge_sections(merged, ytm_sections)
-                personalized = True
-                ytm_loaded = True
-        except Exception:
-            pass
-
-    max_pages = 1 if (ytm_loaded and len(merged) >= 6) else 3
-    for page_idx in range(max_pages):
-        try:
-            page = await fetch_home_page(
-                mode=mode,
-                continuation=None if page_idx == 0 else token,
-                cookie_header=norm_cookie,
-                oauth_token=active_oauth,
-            )
-        except Exception:
-            break
-        if page_idx == 0:
-            if page.get("cookieExpired"):
+    # If not logged in or brand-new YouTube account with no personalized recommendations yet,
+    # fall back to clean Vietnamese YouTube Music videos (never mixed Top 100/Top 20 charts)
+    if not personalized or len(merged) < 2:
+        max_pages = 2 if not personalized else 1
+        for page_idx in range(max_pages):
+            try:
+                page = await fetch_home_page(
+                    mode="video" if personalized else mode,
+                    continuation=None if page_idx == 0 else token,
+                    cookie_header=norm_cookie,
+                    oauth_token=active_oauth,
+                )
+            except Exception:
+                break
+            if page_idx == 0 and page.get("cookieExpired"):
                 cookie_expired = True
-                personalized = False
-            else:
-                personalized = personalized or bool(page.get("personalized"))
-        merged = _merge_sections(merged, page["sections"])
-        token = page.get("continuationToken")
-        if not token or len(merged) >= 10:
-            break
+            merged = _merge_sections(merged, page["sections"])
+            token = page.get("continuationToken")
+            if not token or len(merged) >= 6:
+                break
 
     # Guest / sparse fallback
     if len(merged) < 3:
@@ -2376,6 +2730,7 @@ async def _fetch_initial_home_uncached(
         "sections": merged,
         "continuationToken": token,
         "personalized": personalized,
+        "recommendation_source": recommendation_source,
         "cookieExpired": cookie_expired,
     }
     if refreshed_oauth and refreshed_oauth.get("access_token"):
