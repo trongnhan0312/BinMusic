@@ -7,7 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { AD_FREQUENCY_SONGS, AudioAd, pickRandomAudioAd } from '../config/ads';
+import { AD_FREQUENCY_SONGS, AD_SKIP_FREQUENCY, AudioAd, pickRandomAudioAd } from '../config/ads';
 import {
   abortPendingPrefetches,
   fetchRadioTracks,
@@ -38,6 +38,7 @@ import {
   getStoredAudioQuality,
   getStoredAudioQualityMode,
   getStoredCrossfadeSeconds,
+  getStoredSkipsSinceLastAd,
   getStoredSongsSinceLastAd,
   getStoredSponsorBlockEnabled,
   getStoredTransitionMode,
@@ -50,6 +51,7 @@ import {
   setStoredAudioQuality,
   setStoredAudioQualityMode,
   setStoredCrossfadeSeconds,
+  setStoredSkipsSinceLastAd,
   setStoredSongsSinceLastAd,
   setStoredSponsorBlockEnabled,
   setStoredTransitionMode,
@@ -132,12 +134,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     maxQueueLength,
     openUpgradeModal,
   } = useEntitlement();
+  const entitlementPlanRef = useRef(entitlement.plan);
   const isFreePlanRef = useRef(
     entitlement.plan === 'FREE' || Boolean(entitlement.hasAds ?? entitlement.has_ads)
   );
   const canUseAutoMixRef = useRef(canUseAutoMix);
   const maxCrossfadeRef = useRef(maxCrossfadeSeconds);
   const maxQueueLengthRef = useRef(maxQueueLength);
+  entitlementPlanRef.current = entitlement.plan;
   isFreePlanRef.current =
     entitlement.plan === 'FREE' || Boolean(entitlement.hasAds ?? entitlement.has_ads);
   canUseAutoMixRef.current = canUseAutoMix;
@@ -200,6 +204,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const isPlayingAdRef = useRef<boolean>(false);
   const currentAdRef = useRef<AudioAd | null>(null);
   const songsSinceLastAdRef = useRef<number>(songsSinceLastAd);
+  const skipsSinceLastAdRef = useRef<number>(getStoredSkipsSinceLastAd());
   const lastAdIdRef = useRef<string | null>(null);
   const pendingAfterAdRef = useRef<{ idx: number; queue?: Track[] } | null>(null);
   const songCountedForCurrentRef = useRef<boolean>(false);
@@ -210,6 +215,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     songsSinceLastAdRef.current = safe;
     setSongsSinceLastAdState(safe);
     setStoredSongsSinceLastAd(safe);
+  }, []);
+
+  const updateSkipsSinceLastAd = useCallback((next: number) => {
+    const safe = Math.max(0, Math.floor(next));
+    skipsSinceLastAdRef.current = safe;
+    setStoredSkipsSinceLastAd(safe);
   }, []);
 
   const setSponsorBlockEnabled = useCallback((enabled: boolean) => {
@@ -455,6 +466,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const errorGuardRef = useRef(new AudioErrorGuard());
   const historyRef = useRef<number[]>([]);
   const radioAbortRef = useRef<AbortController | null>(null);
+  const activeStreamAbortRef = useRef<AbortController | null>(null);
+  const activeSponsorAbortRef = useRef<AbortController | null>(null);
+  const nextPrefetchTimerRef = useRef<number | null>(null);
   const playRequestIdRef = useRef(0);
   const activeBlobUrlRef = useRef<string | null>(null);
   const mediaActionsRef = useRef<{
@@ -635,12 +649,35 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   // -------------------------------------------------------------------------
-  // Prefetching next 2 tracks (single non-blocking backend request)
+  // Prefetching next track (client localStorage + RAM cache after 6s of stable playback)
   // -------------------------------------------------------------------------
 
-  const prefetchUpcoming = useCallback((list: Track[], activeIdx: number) => {
-    prefetchUpcomingQueueTracks(list, activeIdx, audioQualityRef.current);
+  const cancelScheduledPrefetch = useCallback(() => {
+    if (nextPrefetchTimerRef.current !== null) {
+      window.clearTimeout(nextPrefetchTimerRef.current);
+      nextPrefetchTimerRef.current = null;
+    }
   }, []);
+
+  const prefetchUpcoming = useCallback(
+    (list: Track[], activeIdx: number) => {
+      cancelScheduledPrefetch();
+      const nextTrackItem = list[activeIdx + 1];
+      const activeQuality = audioQualityRef.current;
+      // Wait 6s of stable playback before silently resolving next track URL into client + backend cache
+      nextPrefetchTimerRef.current = window.setTimeout(() => {
+        nextPrefetchTimerRef.current = null;
+        if (!shouldPlayRef.current || isPlayingAdRef.current) return;
+        if (nextTrackItem?.videoID) {
+          resolveDirectAudioStream(nextTrackItem.videoID, { quality: activeQuality }).catch(
+            () => {}
+          );
+        }
+        prefetchUpcomingQueueTracks(list, activeIdx, activeQuality);
+      }, 6000);
+    },
+    [cancelScheduledPrefetch]
+  );
 
   // -------------------------------------------------------------------------
   // Core Playback Engine
@@ -697,37 +734,53 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       forceCacheBust = false,
       resumeSeconds = 0,
       debounceMs = 0,
-      skipAdCheck = false
+      skipAdCheck = false,
+      userSkipped = false
     ) => {
       const activeQueue = targetQueue ?? queueRef.current;
       if (idx < 0 || idx >= activeQueue.length) return;
 
-      // Count previous song if user listened > 30s before switching
+      // Immediately abort any in-flight stream / sponsorblock requests from previous track
+      activeStreamAbortRef.current?.abort();
+      activeStreamAbortRef.current = null;
+      activeSponsorAbortRef.current?.abort();
+      activeSponsorAbortRef.current = null;
+      cancelScheduledPrefetch();
+
+      // Count previous song (>30s listen) and rapid skips for FREE plan ad insertion
       if (
         !skipAdCheck &&
         !forceCacheBust &&
         resumeSeconds <= 0 &&
-        !isPlayingAdRef.current &&
-        !songCountedForCurrentRef.current &&
-        savedTimeRef.current > 30
+        !isPlayingAdRef.current
       ) {
-        songCountedForCurrentRef.current = true;
-        updateSongsSinceLastAd(songsSinceLastAdRef.current + 1);
+        if (!songCountedForCurrentRef.current && savedTimeRef.current > 30) {
+          songCountedForCurrentRef.current = true;
+          updateSongsSinceLastAd(songsSinceLastAdRef.current + 1);
+        }
+        if (userSkipped && isFreePlanRef.current) {
+          updateSkipsSinceLastAd(skipsSinceLastAdRef.current + 1);
+        }
+        console.debug(
+          `[AdEngine] plan=${entitlementPlanRef.current}, hasAds=${isFreePlanRef.current}, songsSinceLastAd=${songsSinceLastAdRef.current}/${AD_FREQUENCY_SONGS}, skipsSinceLastAd=${skipsSinceLastAdRef.current}/${AD_SKIP_FREQUENCY}`
+        );
       }
 
-      // Spotify-style Audio Ad insertion for FREE plan after every AD_FREQUENCY_SONGS tracks
+      // Spotify-style Audio Ad insertion for FREE plan after every AD_FREQUENCY_SONGS tracks or AD_SKIP_FREQUENCY skips
       if (
         !skipAdCheck &&
         !forceCacheBust &&
         resumeSeconds <= 0 &&
         isFreePlanRef.current &&
         !isPlayingAdRef.current &&
-        songsSinceLastAdRef.current >= AD_FREQUENCY_SONGS
+        (songsSinceLastAdRef.current >= AD_FREQUENCY_SONGS ||
+          skipsSinceLastAdRef.current >= AD_SKIP_FREQUENCY)
       ) {
         const ad = pickRandomAudioAd(lastAdIdRef.current);
         lastAdIdRef.current = ad.id;
         pendingAfterAdRef.current = { idx, queue: activeQueue };
         updateSongsSinceLastAd(0);
+        updateSkipsSinceLastAd(0);
 
         const reqId = ++playRequestIdRef.current;
         clearSkipDebounceTimer();
@@ -833,40 +886,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       shouldPlayRef.current = true;
       sponsorOutroAtRef.current = null;
       sponsorIntroSkippedRef.current = resumeSeconds > 0;
-
-      // Non-blocking SponsorBlock lookup (1.5s timeout, cached): auto-skip talking intro & trigger AutoMix before outro
-      if (sponsorBlockEnabledRef.current && track?.videoID) {
-        fetchSponsorBlockSegments(track.videoID)
-          .then((sb) => {
-            if (playRequestIdRef.current !== reqId || !sponsorBlockEnabledRef.current) return;
-            if (sb.outroStartAt && sb.outroStartAt > 20) {
-              sponsorOutroAtRef.current = sb.outroStartAt;
-            }
-            if (
-              !sponsorIntroSkippedRef.current &&
-              sb.introSkipTo &&
-              sb.introSkipTo >= 4 &&
-              resumeSeconds <= 0
-            ) {
-              sponsorIntroSkippedRef.current = true;
-              const curAudio = audioRef.current;
-              if (curAudio && curAudio.readyState >= 1) {
-                if (curAudio.currentTime < sb.introSkipTo - 1) {
-                  try {
-                    curAudio.currentTime = sb.introSkipTo;
-                    savedTimeRef.current = sb.introSkipTo;
-                    setCurrentTime(sb.introSkipTo);
-                  } catch {
-                    pendingSeekRef.current = sb.introSkipTo;
-                  }
-                }
-              } else {
-                pendingSeekRef.current = sb.introSkipTo;
-              }
-            }
-          })
-          .catch(() => {});
-      }
 
       if (!forceCacheBust && resumeSeconds <= 0) {
         errorGuardRef.current.reset();
@@ -1013,12 +1032,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           return;
         }
 
+        const streamController = new AbortController();
+        activeStreamAbortRef.current = streamController;
+
         resolveDirectAudioStream(track.videoID, {
           quality: activeQuality,
           refresh: forceCacheBust,
+          signal: streamController.signal,
         })
           .then((info) => {
-            if (playRequestIdRef.current !== reqId) return;
+            if (playRequestIdRef.current !== reqId || streamController.signal.aborted) return;
             if (info?.stream_url) {
               if (track.duration <= 0 && info.duration > 0) {
                 authoritativeDurationRef.current = info.duration;
@@ -1035,8 +1058,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             });
             startAudioSrc(proxyUrl, 'proxy');
           })
-          .catch(() => {
-            if (playRequestIdRef.current !== reqId) return;
+          .catch((err) => {
+            if (
+              playRequestIdRef.current !== reqId ||
+              streamController.signal.aborted ||
+              err?.name === 'AbortError'
+            ) {
+              return;
+            }
             directFailedKeysRef.current.add(streamKey);
             const proxyUrl = getAudioStreamProxyUrl(track.videoID, {
               retry: forceCacheBust,
@@ -1070,6 +1099,48 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           startDirectOrProxyFallback();
         }
 
+        // Non-blocking SponsorBlock lookup AFTER stream load is dispatched (aborted on next skip)
+        if (sponsorBlockEnabledRef.current && track?.videoID) {
+          const sponsorController = new AbortController();
+          activeSponsorAbortRef.current = sponsorController;
+          fetchSponsorBlockSegments(track.videoID, sponsorController.signal)
+            .then((sb) => {
+              if (
+                playRequestIdRef.current !== reqId ||
+                sponsorController.signal.aborted ||
+                !sponsorBlockEnabledRef.current
+              ) {
+                return;
+              }
+              if (sb.outroStartAt && sb.outroStartAt > 20) {
+                sponsorOutroAtRef.current = sb.outroStartAt;
+              }
+              if (
+                !sponsorIntroSkippedRef.current &&
+                sb.introSkipTo &&
+                sb.introSkipTo >= 4 &&
+                resumeSeconds <= 0
+              ) {
+                sponsorIntroSkippedRef.current = true;
+                const curAudio = audioRef.current;
+                if (curAudio && curAudio.readyState >= 1) {
+                  if (curAudio.currentTime < sb.introSkipTo - 1) {
+                    try {
+                      curAudio.currentTime = sb.introSkipTo;
+                      savedTimeRef.current = sb.introSkipTo;
+                      setCurrentTime(sb.introSkipTo);
+                    } catch {
+                      pendingSeekRef.current = sb.introSkipTo;
+                    }
+                  }
+                } else {
+                  pendingSeekRef.current = sb.introSkipTo;
+                }
+              }
+            })
+            .catch(() => {});
+        }
+
         extendAutoplayIfNeeded(activeQueue, idx);
       };
 
@@ -1084,6 +1155,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     },
     [
       bindMediaSessionHandlers,
+      cancelScheduledPrefetch,
       clearSkipDebounceTimer,
       clearStallAndRetryTimers,
       extendAutoplayIfNeeded,
@@ -1091,6 +1163,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       syncMediaSessionMetadata,
       syncMediaSessionPlaybackState,
       syncMediaSessionPosition,
+      updateSkipsSinceLastAd,
+      updateSongsSinceLastAd,
     ]
   );
 
@@ -1286,7 +1360,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const stopAndClear = useCallback(() => {
     clearSkipDebounceTimer();
     clearStallAndRetryTimers();
+    cancelScheduledPrefetch();
     abortPendingPrefetches();
+    activeStreamAbortRef.current?.abort();
+    activeStreamAbortRef.current = null;
+    activeSponsorAbortRef.current?.abort();
+    activeSponsorAbortRef.current = null;
     radioAbortRef.current?.abort();
     shouldPlayRef.current = false;
     isPlayingAdRef.current = false;
@@ -1426,6 +1505,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     shouldPlayRef.current = false;
     clearSkipDebounceTimer();
     clearStallAndRetryTimers();
+    cancelScheduledPrefetch();
     isBufferingRef.current = false;
     setIsBuffering(false);
     setIsLoading(false);
@@ -1500,16 +1580,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const candidates = list.map((_, i) => i).filter((i) => i !== indexRef.current);
         if (candidates.length) {
           const pick = candidates[Math.floor(Math.random() * candidates.length)];
-          playTrackAt(pick, undefined, false, 0, skipDebounce);
+          playTrackAt(pick, undefined, false, 0, skipDebounce, false, userInitiated);
           return;
         }
       }
 
       const nextIdx = (indexRef.current ?? -1) + 1;
       if (nextIdx < list.length) {
-        playTrackAt(nextIdx, undefined, false, 0, skipDebounce);
+        playTrackAt(nextIdx, undefined, false, 0, skipDebounce, false, userInitiated);
       } else if (repeatRef.current === 'all') {
-        playTrackAt(0, undefined, false, 0, skipDebounce);
+        playTrackAt(0, undefined, false, 0, skipDebounce, false, userInitiated);
       } else {
         // Always auto-append similar tracks when reaching end of queue
         const seed = list[list.length - 1];
@@ -1567,14 +1647,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
     const last = historyRef.current.pop();
     if (last !== undefined && last >= 0 && last < list.length) {
-      playTrackAt(last, undefined, false, 0, SKIP_DEBOUNCE_MS);
+      playTrackAt(last, undefined, false, 0, SKIP_DEBOUNCE_MS, false, true);
       return;
     }
     const prevIdx = (indexRef.current ?? 0) - 1;
     if (prevIdx >= 0) {
-      playTrackAt(prevIdx, undefined, false, 0, SKIP_DEBOUNCE_MS);
+      playTrackAt(prevIdx, undefined, false, 0, SKIP_DEBOUNCE_MS, false, true);
     } else if (repeatRef.current === 'all') {
-      playTrackAt(list.length - 1, undefined, false, 0, SKIP_DEBOUNCE_MS);
+      playTrackAt(list.length - 1, undefined, false, 0, SKIP_DEBOUNCE_MS, false, true);
     } else {
       seek(0);
     }

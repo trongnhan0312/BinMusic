@@ -7,6 +7,7 @@ export interface AudioAd {
 }
 
 export const AD_FREQUENCY_SONGS = 3;
+export const AD_SKIP_FREQUENCY = 4;
 
 export const AUDIO_ADS: AudioAd[] = [
   {

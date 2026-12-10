@@ -27,7 +27,8 @@ if not logger.handlers:
     logger.addHandler(_handler)
 logger.setLevel(logging.INFO)
 
-STREAM_CACHE_TTL = 20 * 60  # 20 minutes
+STREAM_CACHE_TTL = 3 * 60 * 60  # 3 hours (capped by YouTube URL expire param)
+STREAM_CACHE_MAX_ENTRIES = 500
 MAX_CONCURRENT_STREAMS = max(1, int(os.getenv("MAX_CONCURRENT_STREAMS", "10")))
 YTDLP_CACHE_DIR = Path(os.path.join(tempfile.gettempdir(), "binmusic_ytdlp_cache"))
 INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
@@ -111,7 +112,7 @@ _INNERTUBE_PROFILES = [
     },
 ]
 
-_stream_cache: Dict[str, Tuple[dict, float]] = {}
+_stream_cache: "OrderedDict[str, Tuple[dict, float]]" = OrderedDict()
 _head_cache: "OrderedDict[str, bytes]" = OrderedDict()
 _disk_downloads: Dict[str, asyncio.Task] = {}
 _in_flight: Dict[str, asyncio.Future] = {}
@@ -305,6 +306,9 @@ def _store_cache(video_id: str, payload: dict, quality: str = "high") -> None:
     key = make_cache_key(video_id, quality)
     expiry = _compute_cache_expiry(payload["stream_url"])
     _stream_cache[key] = (payload, expiry)
+    _stream_cache.move_to_end(key)
+    while len(_stream_cache) > STREAM_CACHE_MAX_ENTRIES:
+        _stream_cache.popitem(last=False)
     if payload.get("title"):
         persistent_cache.set_track_metadata(
             video_id,
@@ -648,6 +652,7 @@ async def resolve_audio_info_async(
     if not force_refresh:
         cached = _stream_cache.get(cache_key)
         if cached and cached[1] > now:
+            _stream_cache.move_to_end(cache_key)
             return {**cached[0], "cached": True}
 
     if force_refresh:
@@ -682,6 +687,7 @@ async def resolve_audio_info_async(
     except Exception as exc:
         if not future.done():
             future.set_exception(exc)
+            future.exception()  # Mark retrieved so asyncio never warns if no other waiters exist
         raise
     finally:
         if _in_flight.get(cache_key) is future:

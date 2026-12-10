@@ -5,7 +5,7 @@ export const AUDIO_QUALITY_KEY = 'binmusic_audio_quality';
 export const AUDIO_QUALITY_MODE_KEY = 'binmusic_audio_quality_mode';
 export const PLAYBACK_STATE_KEY = 'binmusic_last_playback_state';
 
-export const SKIP_DEBOUNCE_MS = 350;
+export const SKIP_DEBOUNCE_MS = 250;
 export const AUTO_DOWNGRADE_STALL_MS = 3500;
 export const STALL_RECOVERY_DELAY_MS = 5000;
 export const PERSIST_INTERVAL_MS = 3000;
@@ -327,6 +327,7 @@ export function setStoredSponsorBlockEnabled(enabled: boolean): void {
 }
 
 const SONGS_SINCE_LAST_AD_KEY = 'binmusic_songs_since_last_ad';
+const SKIPS_SINCE_LAST_AD_KEY = 'binmusic_skips_since_last_ad';
 
 export function getStoredSongsSinceLastAd(): number {
   try {
@@ -343,7 +344,26 @@ export function setStoredSongsSinceLastAd(count: number): void {
     const safe = Number.isFinite(count) && count >= 0 ? Math.floor(count) : 0;
     localStorage.setItem(SONGS_SINCE_LAST_AD_KEY, String(safe));
   } catch {
-    // ignore storage errors
+    // ignore storage quota errors
+  }
+}
+
+export function getStoredSkipsSinceLastAd(): number {
+  try {
+    const raw = localStorage.getItem(SKIPS_SINCE_LAST_AD_KEY);
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function setStoredSkipsSinceLastAd(count: number): void {
+  try {
+    const safe = Number.isFinite(count) && count >= 0 ? Math.floor(count) : 0;
+    localStorage.setItem(SKIPS_SINCE_LAST_AD_KEY, String(safe));
+  } catch {
+    // ignore storage quota errors
   }
 }
 

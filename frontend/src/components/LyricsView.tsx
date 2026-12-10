@@ -115,21 +115,26 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
 
     useEffect(() => {
       let active = true;
+      const controller = new AbortController();
       userScrollPauseUntilRef.current = 0;
       setIsLoading(true);
       setLyrics(null);
-      fetchTrackLyrics({ ...track, duration: queryDuration })
-        .then((res) => {
-          if (active) setLyrics(res);
-        })
-        .catch(() => {
-          if (active) setLyrics(null);
-        })
-        .finally(() => {
-          if (active) setIsLoading(false);
-        });
+      const timerId = window.setTimeout(() => {
+        fetchTrackLyrics({ ...track, duration: queryDuration }, controller.signal)
+          .then((res) => {
+            if (active && !controller.signal.aborted) setLyrics(res);
+          })
+          .catch(() => {
+            if (active && !controller.signal.aborted) setLyrics(null);
+          })
+          .finally(() => {
+            if (active && !controller.signal.aborted) setIsLoading(false);
+          });
+      }, 280);
       return () => {
         active = false;
+        window.clearTimeout(timerId);
+        controller.abort();
       };
     }, [track.videoID, track.title, track.channelName, queryDuration]);
 

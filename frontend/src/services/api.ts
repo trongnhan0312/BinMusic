@@ -258,10 +258,73 @@ export interface DirectAudioInfo {
   ext?: string;
 }
 
+const DIRECT_STREAM_STORAGE_KEY = 'binmusic_stream_url_cache_v1';
+const DIRECT_STREAM_MAX_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours (capped by YouTube expire param)
+const DIRECT_STREAM_CACHE_MAX = 120;
+const DIRECT_STREAM_PERSIST_MAX = 50;
+
 const _directStreamCache = new Map<string, { info: DirectAudioInfo; expiresAt: number }>();
 const _directStreamInFlight = new Map<string, Promise<DirectAudioInfo>>();
-const DIRECT_STREAM_MAX_TTL_MS = 15 * 60 * 1000;
-const DIRECT_STREAM_CACHE_MAX = 120;
+let _directStreamHydrated = false;
+
+function hydrateDirectStreamCache(): void {
+  if (_directStreamHydrated) return;
+  _directStreamHydrated = true;
+  try {
+    const raw = localStorage.getItem(DIRECT_STREAM_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<
+      string,
+      { info?: DirectAudioInfo; expiresAt?: number }
+    >;
+    if (!parsed || typeof parsed !== 'object') return;
+    const now = Date.now();
+    let pruned = false;
+    for (const [key, entry] of Object.entries(parsed)) {
+      if (
+        entry &&
+        entry.info?.stream_url &&
+        typeof entry.expiresAt === 'number' &&
+        entry.expiresAt > now
+      ) {
+        _directStreamCache.set(key, {
+          info: entry.info,
+          expiresAt: entry.expiresAt,
+        });
+      } else {
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      persistDirectStreamCache();
+    }
+  } catch {
+    // ignore corrupted storage
+  }
+}
+
+function persistDirectStreamCache(): void {
+  try {
+    const now = Date.now();
+    const validEntries: Array<[string, { info: DirectAudioInfo; expiresAt: number }]> = [];
+    for (const [key, entry] of _directStreamCache.entries()) {
+      if (entry.expiresAt > now && entry.info?.stream_url) {
+        validEntries.push([key, entry]);
+      } else {
+        _directStreamCache.delete(key);
+      }
+    }
+    // Keep the 50 most recently added/accessed entries
+    const trimmed = validEntries.slice(-DIRECT_STREAM_PERSIST_MAX);
+    const serialized: Record<string, { info: DirectAudioInfo; expiresAt: number }> = {};
+    for (const [key, entry] of trimmed) {
+      serialized[key] = entry;
+    }
+    localStorage.setItem(DIRECT_STREAM_STORAGE_KEY, JSON.stringify(serialized));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function computeDirectExpiryMs(streamUrl: string): number {
   const now = Date.now();
@@ -288,47 +351,81 @@ export function getCachedDirectAudioInfo(
   videoID: string,
   quality: AudioQuality = readActiveAudioQuality()
 ): DirectAudioInfo | null {
+  hydrateDirectStreamCache();
   const key = `${videoID}_${quality}`;
   const entry = _directStreamCache.get(key);
   if (!entry) return null;
   if (entry.expiresAt <= Date.now()) {
     _directStreamCache.delete(key);
+    persistDirectStreamCache();
     return null;
   }
+  // Touch LRU order
+  _directStreamCache.delete(key);
+  _directStreamCache.set(key, entry);
   return entry.info;
 }
 
 export function invalidateDirectAudioCache(videoID: string, quality?: AudioQuality): void {
+  hydrateDirectStreamCache();
+  let changed = false;
   if (quality) {
-    _directStreamCache.delete(`${videoID}_${quality}`);
-    return;
+    changed = _directStreamCache.delete(`${videoID}_${quality}`);
+  } else {
+    const a = _directStreamCache.delete(`${videoID}_high`);
+    const b = _directStreamCache.delete(`${videoID}_saver`);
+    changed = a || b;
   }
-  _directStreamCache.delete(`${videoID}_high`);
-  _directStreamCache.delete(`${videoID}_saver`);
+  if (changed) {
+    persistDirectStreamCache();
+  }
 }
 
 export async function resolveDirectAudioStream(
   videoID: string,
-  options?: { quality?: AudioQuality; refresh?: boolean }
+  options?: { quality?: AudioQuality; refresh?: boolean; signal?: AbortSignal }
 ): Promise<DirectAudioInfo> {
+  hydrateDirectStreamCache();
   const quality = options?.quality ?? readActiveAudioQuality();
   const refresh = Boolean(options?.refresh);
+  const signal = options?.signal;
   const key = `${videoID}_${quality}`;
+
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
 
   if (!refresh) {
     const cached = getCachedDirectAudioInfo(videoID, quality);
     if (cached) return cached;
 
     const existing = _directStreamInFlight.get(key);
-    if (existing) return existing;
+    if (existing) {
+      if (!signal) return existing;
+      return new Promise<DirectAudioInfo>((resolve, reject) => {
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+        signal.addEventListener('abort', onAbort, { once: true });
+        existing.then(
+          (val) => {
+            signal.removeEventListener('abort', onAbort);
+            resolve(val);
+          },
+          (err) => {
+            signal.removeEventListener('abort', onAbort);
+            reject(err);
+          }
+        );
+      });
+    }
   } else {
     _directStreamCache.delete(key);
+    persistDirectStreamCache();
   }
 
   const params = new URLSearchParams({ v: videoID, quality });
   if (refresh) params.set('refresh', '1');
 
-  const promise = fetchJson<DirectAudioInfo>(`/audio?${params.toString()}`)
+  const promise = fetchJson<DirectAudioInfo>(`/audio?${params.toString()}`, { signal })
     .then((info) => {
       if (info?.stream_url) {
         if (_directStreamCache.size >= DIRECT_STREAM_CACHE_MAX) {
@@ -339,6 +436,7 @@ export async function resolveDirectAudioStream(
           info,
           expiresAt: computeDirectExpiryMs(info.stream_url),
         });
+        persistDirectStreamCache();
       }
       return info;
     })
@@ -348,7 +446,10 @@ export async function resolveDirectAudioStream(
       }
     });
 
-  _directStreamInFlight.set(key, promise);
+  // Only register in shared in-flight map when not bound to a caller-specific abort signal
+  if (!signal) {
+    _directStreamInFlight.set(key, promise);
+  }
   return promise;
 }
 
@@ -700,14 +801,18 @@ export async function fetchRadioTracks(
   return data.tracks ?? [];
 }
 
-export async function fetchTrackLyrics(track: Track): Promise<TrackLyrics | null> {
+export async function fetchTrackLyrics(
+  track: Track,
+  signal?: AbortSignal
+): Promise<TrackLyrics | null> {
   const params = new URLSearchParams({
     title: track.title,
     artist: track.channelName,
     duration: String(track.duration || 0),
   });
   const data = await fetchJson<{ lyrics: TrackLyrics | null }>(
-    `/lyrics/${encodeURIComponent(track.videoID)}?${params.toString()}`
+    `/lyrics/${encodeURIComponent(track.videoID)}?${params.toString()}`,
+    { signal }
   );
   return data.lyrics ?? null;
 }
@@ -727,18 +832,23 @@ export interface SponsorBlockResult {
 
 const _sponsorBlockCache = new Map<string, SponsorBlockResult>();
 
-export async function fetchSponsorBlockSegments(videoID: string): Promise<SponsorBlockResult> {
+export async function fetchSponsorBlockSegments(
+  videoID: string,
+  externalSignal?: AbortSignal
+): Promise<SponsorBlockResult> {
   const empty: SponsorBlockResult = {
     videoID,
     segments: [],
     introSkipTo: null,
     outroStartAt: null,
   };
-  if (!videoID) return empty;
+  if (!videoID || externalSignal?.aborted) return empty;
   const cached = _sponsorBlockCache.get(videoID);
   if (cached) return cached;
 
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
   const timeoutId = window.setTimeout(() => controller.abort(), 1600);
   try {
     const data = await fetchJson<SponsorBlockResult>(
@@ -761,6 +871,7 @@ export async function fetchSponsorBlockSegments(videoID: string): Promise<Sponso
     return empty;
   } finally {
     window.clearTimeout(timeoutId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
