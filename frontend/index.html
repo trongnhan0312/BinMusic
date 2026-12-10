@@ -16,7 +16,20 @@
     <link rel="apple-touch-icon-precomposed" sizes="180x180" href="/apple-touch-icon-precomposed.png?v=2" />
     <title>BinMusic</title>
   </head>
-  <body class="bg-[#0A0B0C] text-white antialiased selection:bg-[#00E5A3] selection:text-[#061310]">
+  <body class="bg-[#090b0f] text-white antialiased selection:bg-[#00E5A3] selection:text-[#061310]">
+    <div
+      id="initial-splash"
+      style="position:fixed;inset:0;z-index:10001;background:radial-gradient(circle at 50% 45%,rgba(0,229,163,0.14) 0%,rgba(9,11,15,0) 58%),#090b0f;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;"
+    >
+      <img
+        src="/icons/icon-192.png"
+        alt="BinMusic"
+        style="width:76px;height:76px;border-radius:20px;box-shadow:0 12px 32px rgba(0,229,163,0.2);"
+      />
+      <div style="font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display',sans-serif;font-size:22px;font-weight:800;letter-spacing:-0.02em;color:#ffffff;">
+        BinMusic
+      </div>
+    </div>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

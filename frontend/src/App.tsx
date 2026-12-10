@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Home, ListMusic, Loader2, Lock, RefreshCw, Search, Settings } from 'lucide-react';
 import { AddToPlaylistModal } from './components/AddToPlaylistModal';
 import { MiniPlayerBar } from './components/MiniPlayerBar';
+import { SplashScreen } from './components/SplashScreen';
 import { TrackActionSheet } from './components/TrackActionSheet';
 import { EntitlementProvider, useEntitlement } from './context/EntitlementContext';
 import { LibraryProvider } from './context/LibraryContext';
@@ -220,10 +221,7 @@ const AppShell: React.FC = () => {
   if (checkingAccess) {
     return (
       <div className="app-shell">
-        <div className="center-state" style={{ flex: 1 }}>
-          <img src="/icons/icon-192.png" alt="BinMusic" className="brand-hero-logo" />
-          <Loader2 size={24} className="spin accent-text" />
-        </div>
+        <SplashScreen ready={false} />
       </div>
     );
   }
@@ -341,6 +339,7 @@ const AppShell: React.FC = () => {
 
   return (
     <div className="app-shell">
+      <SplashScreen ready={!checkingAccess} />
       {hasUpdateAvailable && (
         <button
           type="button"
@@ -504,6 +503,9 @@ export const App: React.FC = () => {
     typeof window !== 'undefined' && /^\/admin\/?$/.test(window.location.pathname);
 
   if (isAdminRoute) {
+    if (typeof document !== 'undefined') {
+      document.getElementById('initial-splash')?.remove();
+    }
     return (
       <Suspense
         fallback={

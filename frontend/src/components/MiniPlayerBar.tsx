@@ -1,11 +1,14 @@
-import React, { useRef } from 'react';
-import { Loader2, Pause, Play, SkipForward } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Loader2, Pause, Play, SkipForward, Trash2 } from 'lucide-react';
 import { usePlayer, usePlayerProgress } from '../context/PlayerContext';
 import { getThumbnailFallback } from '../utils/time';
 
 interface MiniPlayerBarProps {
   onOpenFullPlayer: () => void;
 }
+
+const DISMISS_THRESHOLD_PX = -90;
+const FAST_FLICK_VELOCITY = -0.55; // px/ms
 
 const MiniProgressBar: React.FC<{ fallbackDuration: number }> = React.memo(({ fallbackDuration }) => {
   const { currentTime, duration } = usePlayerProgress();
@@ -30,42 +33,161 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
     currentAd,
     togglePlayPause,
     nextTrack,
-    previousTrack,
+    stopAndClear,
   } = usePlayer();
 
-  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
-  const swipedRef = useRef(false);
+  const [dragX, setDragX] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isDismissing, setIsDismissing] = useState(false);
 
-  if (!currentTrack) return null;
+  const gestureRef = useRef<{
+    startX: number;
+    startY: number;
+    startTime: number;
+    axis: 'none' | 'x' | 'y';
+    lastDx: number;
+  } | null>(null);
+  const suppressClickRef = useRef(false);
+  const dismissTimerRef = useRef<number | null>(null);
 
+  useEffect(() => {
+    // Reset visual state whenever a new track mounts
+    setDragX(0);
+    setIsDragging(false);
+    setIsDismissing(false);
+    return () => {
+      if (dismissTimerRef.current !== null) {
+        window.clearTimeout(dismissTimerRef.current);
+        dismissTimerRef.current = null;
+      }
+    };
+  }, [currentTrack?.videoID]);
+
+  const finishDrag = useCallback(
+    (finalDx: number, startTime: number) => {
+      const elapsed = Math.max(1, performance.now() - startTime);
+      const velocity = finalDx / elapsed; // negative when swiping left
+      const shouldDismiss =
+        finalDx < DISMISS_THRESHOLD_PX ||
+        (finalDx < -45 && velocity < FAST_FLICK_VELOCITY);
+
+      setIsDragging(false);
+      if (shouldDismiss) {
+        suppressClickRef.current = true;
+        setIsDismissing(true);
+        setDragX(-420);
+        dismissTimerRef.current = window.setTimeout(() => {
+          dismissTimerRef.current = null;
+          stopAndClear();
+          setDragX(0);
+          setIsDismissing(false);
+        }, 200);
+      } else {
+        setDragX(0);
+        if (Math.abs(finalDx) > 8) {
+          suppressClickRef.current = true;
+          window.setTimeout(() => {
+            suppressClickRef.current = false;
+          }, 220);
+        }
+      }
+    },
+    [stopAndClear]
+  );
+
+  // Touch handlers (mobile iOS / Android)
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (isPlayingAd) return;
+    if (isDismissing) return;
     const t = e.touches[0];
     if (!t) return;
-    touchStartRef.current = { x: t.clientX, y: t.clientY };
-    swipedRef.current = false;
+    gestureRef.current = {
+      startX: t.clientX,
+      startY: t.clientY,
+      startTime: performance.now(),
+      axis: 'none',
+      lastDx: 0,
+    };
+    suppressClickRef.current = false;
   };
 
-  const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
-    const start = touchStartRef.current;
-    touchStartRef.current = null;
-    if (isPlayingAd || !start) return;
-    const t = e.changedTouches[0];
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const g = gestureRef.current;
+    if (!g || isDismissing) return;
+    const t = e.touches[0];
     if (!t) return;
-    const dx = t.clientX - start.x;
-    const dy = t.clientY - start.y;
-    if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.3) {
-      swipedRef.current = true;
-      if (dx < 0) {
-        nextTrack(true);
+    const dx = t.clientX - g.startX;
+    const dy = t.clientY - g.startY;
+
+    if (g.axis === 'none') {
+      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+      if (Math.abs(dx) > Math.abs(dy) && dx < 0) {
+        g.axis = 'x';
+        setIsDragging(true);
       } else {
-        previousTrack();
+        g.axis = 'y';
+        return;
       }
-      window.setTimeout(() => {
-        swipedRef.current = false;
-      }, 260);
+    }
+
+    if (g.axis === 'x') {
+      const clampedLeft = Math.min(0, dx);
+      g.lastDx = clampedLeft;
+      setDragX(clampedLeft);
     }
   };
+
+  const handleTouchEnd = () => {
+    const g = gestureRef.current;
+    gestureRef.current = null;
+    if (!g || g.axis !== 'x') return;
+    finishDrag(g.lastDx, g.startTime);
+  };
+
+  // Mouse drag handlers (desktop convenience)
+  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || isDismissing) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button')) return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startTime = performance.now();
+    let axis: 'none' | 'x' | 'y' = 'none';
+    let lastDx = 0;
+    suppressClickRef.current = false;
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (axis === 'none') {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        if (Math.abs(dx) > Math.abs(dy) && dx < 0) {
+          axis = 'x';
+          setIsDragging(true);
+        } else {
+          axis = 'y';
+          return;
+        }
+      }
+      if (axis === 'x') {
+        lastDx = Math.min(0, dx);
+        setDragX(lastDx);
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (axis === 'x') {
+        finishDrag(lastDx, startTime);
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  if (!currentTrack) return null;
 
   const displayCover =
     isPlayingAd && currentAd
@@ -74,69 +196,97 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
   const displayTitle = isPlayingAd && currentAd ? currentAd.title : currentTrack.title;
   const displayArtist = isPlayingAd && currentAd ? currentAd.subtitle : currentTrack.channelName;
 
+  const dragProgress = Math.min(1, Math.abs(Math.min(0, dragX)) / 120);
+  const cardOpacity = isDismissing ? 0 : Math.max(0.25, 1 - dragProgress * 0.65);
+
   return (
-    <div
-      className="mini-player"
-      onTouchStart={handleTouchStart}
-      onTouchEnd={handleTouchEnd}
-      onClick={() => {
-        if (swipedRef.current) return;
-        onOpenFullPlayer();
-      }}
-      role="button"
-      tabIndex={0}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') onOpenFullPlayer();
-      }}
-    >
-      <div className="mini-player-inner">
-        <img
-          src={displayCover}
-          alt={displayTitle}
-          className="mini-player-thumb"
-          decoding="async"
-        />
+    <div className="mini-player-swipe-wrap">
+      {/* Coral-red dismiss cue revealed on the right as user swipes left */}
+      {(isDragging || isDismissing || dragX < -4) && (
+        <div
+          className="mini-player-dismiss-cue"
+          style={{ opacity: Math.min(1, dragProgress * 1.15) }}
+          aria-hidden="true"
+        >
+          <Trash2 size={17} />
+          <span>Tắt nhạc</span>
+        </div>
+      )}
 
-        <div className="mini-player-info">
-          <div className="mini-player-title">{displayTitle}</div>
-          <div className="mini-player-artist">{displayArtist}</div>
+      <div
+        className={`mini-player ${isDragging ? 'is-dragging' : ''} ${isDismissing ? 'is-dismissing' : ''}`}
+        style={{
+          transform: isDismissing
+            ? 'translate3d(-120%, 0, 0)'
+            : dragX !== 0
+              ? `translate3d(${dragX}px, 0, 0)`
+              : undefined,
+          opacity: cardOpacity,
+        }}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchEnd}
+        onMouseDown={handleMouseDown}
+        onClick={() => {
+          if (suppressClickRef.current || isDragging || isDismissing) return;
+          onOpenFullPlayer();
+        }}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') onOpenFullPlayer();
+        }}
+      >
+        <div className="mini-player-inner">
+          <img
+            src={displayCover}
+            alt={displayTitle}
+            className="mini-player-thumb"
+            decoding="async"
+          />
+
+          <div className="mini-player-info">
+            <div className="mini-player-title">{displayTitle}</div>
+            <div className="mini-player-artist">{displayArtist}</div>
+          </div>
+
+          <div className="mini-player-controls">
+            <button
+              type="button"
+              className="mini-ctrl-btn"
+              aria-label={isPlaying ? 'Tạm dừng' : 'Phát'}
+              onClick={(e) => {
+                e.stopPropagation();
+                togglePlayPause();
+              }}
+            >
+              {isLoading || isBuffering ? (
+                <Loader2 size={20} className="spin accent-text" />
+              ) : isPlaying ? (
+                <Pause size={20} fill="currentColor" />
+              ) : (
+                <Play size={20} fill="currentColor" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              className="mini-ctrl-btn"
+              aria-label="Bài tiếp theo"
+              disabled={isPlayingAd}
+              onClick={(e) => {
+                e.stopPropagation();
+                nextTrack(true);
+              }}
+            >
+              <SkipForward size={19} fill="currentColor" />
+            </button>
+          </div>
         </div>
 
-        <div className="mini-player-controls">
-          <button
-            type="button"
-            className="mini-ctrl-btn"
-            aria-label={isPlaying ? 'Tạm dừng' : 'Phát'}
-            onClick={(e) => {
-              e.stopPropagation();
-              togglePlayPause();
-            }}
-          >
-            {isLoading || isBuffering ? (
-              <Loader2 size={20} className="spin accent-text" />
-            ) : isPlaying ? (
-              <Pause size={20} fill="currentColor" />
-            ) : (
-              <Play size={20} fill="currentColor" />
-            )}
-          </button>
-
-          <button
-            type="button"
-            className="mini-ctrl-btn"
-            aria-label="Bài tiếp theo"
-            disabled={isPlayingAd}
-            onClick={(e) => {
-              e.stopPropagation();
-              nextTrack(true);
-            }}
-          >
-            <SkipForward size={19} fill="currentColor" />
-          </button>
-        </div>
+        <MiniProgressBar fallbackDuration={isPlayingAd ? 0 : currentTrack.duration} />
       </div>
-
-      <MiniProgressBar fallbackDuration={isPlayingAd ? 0 : currentTrack.duration} />
     </div>
   );
 });

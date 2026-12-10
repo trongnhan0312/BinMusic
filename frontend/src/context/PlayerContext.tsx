@@ -1574,6 +1574,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setIsRadioMode(false);
     setIsFetchingRadio(false);
     syncMediaSessionPlaybackState(false);
+    if ('mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.playbackState = 'none';
+      } catch {
+        // ignore
+      }
+    }
   }, [clearSkipDebounceTimer, clearStallAndRetryTimers, syncMediaSessionPlaybackState]);
 
   const removeQueueItem = useCallback(

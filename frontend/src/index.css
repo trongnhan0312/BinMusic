@@ -4052,3 +4052,162 @@ button:disabled {
     opacity: 0.85;
   }
 }
+
+/* ============================================================================
+   App Launch Splash Screen & MiniPlayer Swipe-Left Dismiss
+   ============================================================================ */
+
+.bin-splash-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  background: #090b0f;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 1;
+  transition: opacity 350ms ease-out;
+  pointer-events: auto;
+}
+
+.bin-splash-overlay.is-hiding {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.bin-splash-glow {
+  position: absolute;
+  width: 300px;
+  height: 300px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    rgba(0, 229, 163, 0.2) 0%,
+    rgba(0, 229, 163, 0.06) 45%,
+    transparent 72%
+  );
+  transform: translate3d(0, -14px, 0);
+  pointer-events: none;
+}
+
+.bin-splash-center {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  animation: splashPopIn 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.bin-splash-logo {
+  width: 76px;
+  height: 76px;
+  border-radius: 20px;
+  box-shadow: 0 12px 32px rgba(0, 229, 163, 0.22);
+}
+
+.bin-splash-brand {
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+}
+
+.bin-splash-wave {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 4px;
+  height: 16px;
+  margin-top: 2px;
+}
+
+.bin-splash-wave span {
+  width: 3px;
+  border-radius: 9999px;
+  background: var(--accent);
+  animation: splashWave 900ms ease-in-out infinite;
+}
+
+.bin-splash-wave span:nth-child(1) {
+  height: 7px;
+  animation-delay: 0ms;
+}
+
+.bin-splash-wave span:nth-child(2) {
+  height: 14px;
+  animation-delay: 140ms;
+}
+
+.bin-splash-wave span:nth-child(3) {
+  height: 10px;
+  animation-delay: 280ms;
+}
+
+.bin-splash-wave span:nth-child(4) {
+  height: 15px;
+  animation-delay: 420ms;
+}
+
+@keyframes splashPopIn {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes splashWave {
+  0%,
+  100% {
+    transform: scaleY(0.45);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+/* MiniPlayer Swipe-Left Dismiss */
+.mini-player-swipe-wrap {
+  position: relative;
+  width: 100%;
+  overflow: visible;
+}
+
+.mini-player-dismiss-cue {
+  position: absolute;
+  top: 0;
+  bottom: 7px;
+  right: 12px;
+  left: 12px;
+  border-radius: 26px;
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+  background: linear-gradient(90deg, transparent 35%, rgba(244, 63, 94, 0.24) 100%);
+  border: 1px solid rgba(244, 63, 94, 0.34);
+  color: #fb7185;
+  font-size: 12.5px;
+  font-weight: 700;
+  pointer-events: none;
+}
+
+.mini-player {
+  will-change: transform, opacity;
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease, background 200ms ease;
+}
+
+.mini-player.is-dragging {
+  transition: none !important;
+}
+
+.mini-player.is-dismissing {
+  transition: transform 200ms ease-out, opacity 200ms ease-out !important;
+}
