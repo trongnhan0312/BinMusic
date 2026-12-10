@@ -499,7 +499,27 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="settings-modern-row">
                 <SkipForward size={17} className="accent-text shrink-0" />
                 <div className="settings-modern-row-body">
-                  <div className="settings-modern-row-title">Bỏ qua đoạn không có nhạc</div>
+                  <div
+                    className="settings-modern-row-title"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                  >
+                    <span>Bỏ qua đoạn không có nhạc</span>
+                    {!isPro && (
+                      <span
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 700,
+                          padding: '1px 6px',
+                          borderRadius: 9999,
+                          background: 'rgba(0, 229, 163, 0.16)',
+                          color: 'var(--accent)',
+                          border: '1px solid rgba(0, 229, 163, 0.35)',
+                        }}
+                      >
+                        PRO
+                      </span>
+                    )}
+                  </div>
                   <div className="settings-modern-row-sub">
                     SponsorBlock · cắt intro nói chuyện &amp; nối trước outro
                   </div>
@@ -507,9 +527,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <button
                   type="button"
                   role="switch"
-                  aria-checked={sponsorBlockEnabled}
-                  className={`bin-toggle-switch ${sponsorBlockEnabled ? 'is-on' : ''}`}
+                  aria-checked={isPro && sponsorBlockEnabled}
+                  className={`bin-toggle-switch ${isPro && sponsorBlockEnabled ? 'is-on' : ''}`}
                   onClick={() => {
+                    if (!isPro) {
+                      setSponsorBlockEnabled(true);
+                      return;
+                    }
                     const next = !sponsorBlockEnabled;
                     setSponsorBlockEnabled(next);
                     onShowToast(

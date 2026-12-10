@@ -293,14 +293,23 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setStoredSkipsSinceLastAd(safe);
   }, []);
 
-  const setSponsorBlockEnabled = useCallback((enabled: boolean) => {
-    sponsorBlockEnabledRef.current = enabled;
-    setSponsorBlockEnabledState(enabled);
-    setStoredSponsorBlockEnabled(enabled);
-    if (!enabled) {
-      sponsorOutroAtRef.current = null;
-    }
-  }, []);
+  const setSponsorBlockEnabled = useCallback(
+    (enabled: boolean) => {
+      if (enabled && !canUseAutoMixRef.current) {
+        openUpgradeModal(
+          'Tự bỏ qua đoạn không có nhạc (SponsorBlock) là tính năng dành cho BinMusic Pro. Nâng cấp Pro hoặc nhập License Key để mở khóa.'
+        );
+        return;
+      }
+      sponsorBlockEnabledRef.current = enabled;
+      setSponsorBlockEnabledState(enabled);
+      setStoredSponsorBlockEnabled(enabled);
+      if (!enabled) {
+        sponsorOutroAtRef.current = null;
+      }
+    },
+    [openUpgradeModal]
+  );
 
   // Persistent Dual-Deck HTMLAudioElements (deckA <-> deckB) for zero-stutter AutoMix/Crossfade handoff
   const deckARef = useRef<HTMLAudioElement | null>(null);
@@ -1235,8 +1244,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           startDirectOrProxyFallback();
         }
 
-        // Non-blocking SponsorBlock lookup AFTER stream load is dispatched (aborted on next skip)
-        if (sponsorBlockEnabledRef.current && track?.videoID) {
+        // Non-blocking SponsorBlock lookup AFTER stream load is dispatched (Pro-only, aborted on next skip)
+        if (sponsorBlockEnabledRef.current && canUseAutoMixRef.current && track?.videoID) {
           const sponsorController = new AbortController();
           activeSponsorAbortRef.current = sponsorController;
           fetchSponsorBlockSegments(track.videoID, sponsorController.signal)
@@ -2134,6 +2143,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const baseDur = authDur > 1 && (rawDur <= 0 || rawDur > authDur + 5) ? authDur : rawDur;
         const sbOutro =
           sponsorBlockEnabledRef.current &&
+          canUseAutoMixRef.current &&
           sponsorOutroAtRef.current !== null &&
           sponsorOutroAtRef.current > 20 &&
           (baseDur <= 0 || sponsorOutroAtRef.current < baseDur - 1.5)
@@ -2748,7 +2758,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audioQuality,
       transitionMode,
       crossfadeSeconds,
-      sponsorBlockEnabled,
+      sponsorBlockEnabled: canUseAutoMix && sponsorBlockEnabled,
       isPlayingAd,
       currentAd,
       songsSinceLastAd,
@@ -2805,6 +2815,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audioQuality,
       transitionMode,
       crossfadeSeconds,
+      canUseAutoMix,
       sponsorBlockEnabled,
       isPlayingAd,
       currentAd,
