@@ -1296,7 +1296,7 @@ async def api_billing_webhook(
 
 @admin_router.get("/stats")
 async def api_admin_stats() -> dict:
-    return await asyncio.to_thread(licensing_store.admin_stats_sync)
+    return await asyncio.to_thread(licensing_store.admin_stats_sync, time.time() - _START_TIME)
 
 
 @admin_router.get("/devices")

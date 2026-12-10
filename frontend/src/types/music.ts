@@ -150,17 +150,54 @@ export interface BillingOrder {
   entitlement?: DeviceEntitlement | null;
 }
 
+export interface AdminDailyPoint {
+  date: string;
+  revenue: number;
+  orders: number;
+  devices: number;
+}
+
 export interface AdminStats {
   totalDevices: number;
   onlineNow?: number;
   online_now?: number;
+  playingNow?: number;
+  playing_now?: number;
+  playingDevices?: Array<{
+    deviceId: string;
+    deviceModel: string;
+    currentTrack: string;
+  }>;
   activeDevices24h: number;
+  totalPlays?: number;
+  total_plays?: number;
+  retentionPct?: number;
   proDevices: number;
   blockedDevices: number;
+  blocked_count?: number;
+  expiringSoonCount?: number;
+  expiring_soon_count?: number;
+  planBreakdown?: {
+    free: number;
+    trial: number;
+    pro: number;
+    vip: number;
+  };
+  plan_breakdown?: {
+    free: number;
+    trial: number;
+    pro: number;
+    vip: number;
+  };
   totalKeys: number;
   activeKeys: number;
   paidOrders: number;
   totalRevenue: number;
+  total_revenue_vnd?: number;
+  serverUptimeSeconds?: number;
+  server_uptime_seconds?: number;
+  dailySeries?: AdminDailyPoint[];
+  daily_series?: AdminDailyPoint[];
 }
 
 export interface AdminDeviceRecord {

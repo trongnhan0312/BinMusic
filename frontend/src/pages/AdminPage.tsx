@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertCircle,
   Ban,
   CheckCircle2,
   Copy,
-  Crown,
   KeyRound,
   Loader2,
   Lock,
@@ -12,8 +12,6 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
-  Smartphone,
-  Users,
 } from 'lucide-react';
 import {
   adminCreateKeys,
@@ -55,6 +53,20 @@ function formatDate(ts: number | null | undefined): string {
   }
 }
 
+function formatUptime(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m ${s % 60}s`;
+}
+
+function formatVnd(amount: number): string {
+  return `${Math.max(0, Math.round(amount || 0)).toLocaleString('vi-VN')}đ`;
+}
+
 export const AdminPage: React.FC = () => {
   const [token, setToken] = useState<string>(
     () => sessionStorage.getItem(ADMIN_TOKEN_SESSION_KEY) ?? ''
@@ -64,6 +76,10 @@ export const AdminPage: React.FC = () => {
   const [authError, setAuthError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [apiLatencyMs, setApiLatencyMs] = useState<number>(0);
+  const [clockText, setClockText] = useState<string>(() =>
+    new Date().toLocaleTimeString('vi-VN', { hour12: false })
+  );
 
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [devices, setDevices] = useState<AdminDeviceRecord[]>([]);
@@ -107,11 +123,13 @@ export const AdminPage: React.FC = () => {
         setAuthError(null);
       }
       try {
+        const t0 = performance.now();
         const [st, devs, kList] = await Promise.all([
           adminFetchStats(activeToken),
           adminFetchDevices(activeToken, devQ),
           adminFetchKeys(activeToken, kQ, kSt),
         ]);
+        setApiLatencyMs(Math.max(1, Math.round(performance.now() - t0)));
         setStats(st);
         setDevices(devs);
         setKeys(kList);
@@ -147,6 +165,14 @@ export const AdminPage: React.FC = () => {
     }, 5000);
     return () => window.clearInterval(timer);
   }, [authed, livePolling, token, deviceQuery, keyQuery, keyStatusFilter, loadAll]);
+
+  // Real-time footer clock (HH:mm:ss)
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setClockText(new Date().toLocaleTimeString('vi-VN', { hour12: false }));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -301,37 +327,218 @@ export const AdminPage: React.FC = () => {
         </div>
       </header>
 
-      {/* 1. Quick Stats */}
-      {stats && (
-        <section className="admin-stats-grid">
-          <div className="admin-stat-card admin-stat-online">
-            <div className="admin-stat-label">
-              <span className="live-dot is-online live-dot-pulse" /> Đang Online
+      {/* 1. Bento Operations Dashboard Grid (Geckoboard Dark Theme) */}
+      {stats && (() => {
+        const onlineNow = stats.onlineNow ?? stats.online_now ?? 0;
+        const playingNow = stats.playingNow ?? stats.playing_now ?? 0;
+        const playingList = stats.playingDevices ?? [];
+        const totalDevices = stats.totalDevices || 0;
+        const totalPlays = stats.totalPlays ?? stats.total_plays ?? 0;
+        const retentionPct =
+          stats.retentionPct ??
+          (totalDevices > 0 ? Math.min(100, Math.round((stats.activeDevices24h / totalDevices) * 100)) : 0);
+        const breakdown = stats.planBreakdown ?? stats.plan_breakdown ?? {
+          free: Math.max(0, totalDevices - stats.proDevices),
+          trial: 0,
+          pro: stats.proDevices,
+          vip: 0,
+        };
+        const breakdownRows = [
+          { label: 'Free', count: breakdown.free },
+          { label: 'Trial (7d)', count: breakdown.trial },
+          { label: 'Pro Tháng/Năm', count: breakdown.pro },
+          { label: 'VIP Free', count: breakdown.vip },
+        ];
+        const maxBreakdown = Math.max(1, ...breakdownRows.map((r) => r.count));
+        const alertCount =
+          (stats.blocked_count ?? stats.blockedDevices ?? 0) +
+          (stats.expiringSoonCount ?? stats.expiring_soon_count ?? 0);
+        const totalRevenue = stats.totalRevenue ?? stats.total_revenue_vnd ?? 0;
+        const series = stats.dailySeries ?? stats.daily_series ?? [];
+        const hasRevenueData = series.some((pt) => pt.revenue > 0);
+        const maxSeriesVal = Math.max(
+          1,
+          ...series.map((pt) => (hasRevenueData ? pt.revenue : pt.devices))
+        );
+        const uptimeSec = stats.serverUptimeSeconds ?? stats.server_uptime_seconds ?? 0;
+
+        return (
+          <section className="bento-grid">
+            {/* Col 1 Top: Đang Online + Coral Alert Sub-tile */}
+            <div className="bento-card bento-col1-top">
+              <div className="bento-head">
+                <span className="bento-title">Đang Online</span>
+                <span className="live-dot is-online live-dot-pulse" />
+              </div>
+              <div className="bento-hero-num">{onlineNow}</div>
+              <div className="bento-alert-sub">
+                <div>
+                  <div className="bento-alert-num">{alertCount}</div>
+                  <div className="bento-sub-label">Bị khóa / Sắp hết hạn (7d)</div>
+                </div>
+                <AlertCircle size={18} className="bento-alert-icon" />
+              </div>
             </div>
-            <div className="admin-stat-val accent-text">
-              {stats.onlineNow ?? stats.online_now ?? 0}
+
+            {/* Col 2 Top: Đang nghe Live */}
+            <div className="bento-card bento-col2-top">
+              <div className="bento-head">
+                <span className="bento-title">Đang nghe Live</span>
+                <span className="bento-cyan-pill">{playingNow} luồng</span>
+              </div>
+              <div className="bento-hero-num" style={{ color: '#00c2f3' }}>
+                {playingNow}
+              </div>
+              <div className="bento-live-list">
+                {playingList.length > 0 ? (
+                  playingList.slice(0, 4).map((item) => (
+                    <div key={item.deviceId} className="bento-live-row" title={`${item.deviceModel}: ${item.currentTrack}`}>
+                      <span className="bento-live-dev">{item.deviceModel}:</span>{' '}
+                      <span className="bento-live-track">{item.currentTrack}</span>
+                    </div>
+                  ))
+                ) : (
+                  <div className="bento-sub-label">Chưa có thiết bị nào đang phát nhạc</div>
+                )}
+              </div>
             </div>
-          </div>
-          <div className="admin-stat-card">
-            <div className="admin-stat-label"><Users size={14} /> Tổng thiết bị</div>
-            <div className="admin-stat-val">{stats.totalDevices}</div>
-          </div>
-          <div className="admin-stat-card">
-            <div className="admin-stat-label"><Smartphone size={14} /> Hoạt động 24h</div>
-            <div className="admin-stat-val">{stats.activeDevices24h}</div>
-          </div>
-          <div className="admin-stat-card">
-            <div className="admin-stat-label"><Crown size={14} /> Đang Pro / VIP</div>
-            <div className="admin-stat-val accent-text">{stats.proDevices}</div>
-          </div>
-          <div className="admin-stat-card">
-            <div className="admin-stat-label"><KeyRound size={14} /> License Key (Active / Tổng)</div>
-            <div className="admin-stat-val">
-              {stats.activeKeys} / {stats.totalKeys}
+
+            {/* Col 3 Top: Phân bổ Thiết bị / Gói */}
+            <div className="bento-card bento-col3-top">
+              <div className="bento-head">
+                <span className="bento-title">Phân bổ Thiết bị / Gói</span>
+              </div>
+              <div className="bento-hero-num">{totalDevices}</div>
+              <div className="bento-bars-list">
+                {breakdownRows.map((row) => {
+                  const pct = Math.max(row.count > 0 ? 8 : 0, Math.round((row.count / maxBreakdown) * 100));
+                  return (
+                    <div key={row.label} className="bento-bar-row">
+                      <div className="bento-bar-meta">
+                        <span>{row.label}</span>
+                        <strong>{row.count}</strong>
+                      </div>
+                      <div className="bento-bar-track">
+                        <div className="bento-bar-fill" style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        </section>
-      )}
+
+            {/* Col 4 Top: Trạng thái Hệ thống */}
+            <div className="bento-card bento-col4-top">
+              <div className="bento-head">
+                <span className="bento-title">Trạng thái Hệ thống</span>
+              </div>
+              <div className="bento-health-body">
+                <div className="bento-health-left">
+                  <div className="bento-up-badge">▲ Up</div>
+                  <div className="bento-kv">
+                    <span>Uptime</span>
+                    <strong>{formatUptime(uptimeSec)}</strong>
+                  </div>
+                  <div className="bento-kv">
+                    <span>Response time</span>
+                    <strong>{apiLatencyMs > 0 ? `${apiLatencyMs} ms` : '—'}</strong>
+                  </div>
+                </div>
+                <div className="bento-health-right">
+                  <div className="bento-service-pill">
+                    <span className="bento-service-bar" />
+                    <span>API</span>
+                  </div>
+                  <div className="bento-service-pill">
+                    <span className="bento-service-bar" />
+                    <span>SQLite</span>
+                  </div>
+                  <div className="bento-service-pill">
+                    <span className="bento-service-bar" />
+                    <span>Audio Cache</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Col 1 Bottom: Hoạt động 24h */}
+            <div className="bento-card bento-col1-bot">
+              <div className="bento-head">
+                <span className="bento-title">Hoạt động 24h</span>
+              </div>
+              <div className="bento-dual-metrics">
+                <div>
+                  <div className="bento-hero-num">{totalPlays.toLocaleString('vi-VN')}</div>
+                  <div className="bento-sub-label">Tổng lượt phát</div>
+                </div>
+                <div>
+                  <div className="bento-hero-num" style={{ color: '#00c2f3' }}>
+                    {retentionPct}%
+                  </div>
+                  <div className="bento-sub-label">Hoạt động / 24h</div>
+                </div>
+              </div>
+            </div>
+
+            {/* Col 2 Bottom: Đang dùng Pro / VIP (Emerald Border + Check) */}
+            <div className="bento-card bento-col2-bot bento-pro-card">
+              <div className="bento-head">
+                <span className="bento-title">Đang dùng Pro / VIP</span>
+              </div>
+              <div className="bento-hero-num" style={{ color: '#22c55e' }}>
+                {stats.proDevices}
+              </div>
+              <div className="bento-sub-label">
+                Key hoạt động: {stats.activeKeys} / {stats.totalKeys}
+              </div>
+              <CheckCircle2 size={22} className="bento-pro-check" />
+            </div>
+
+            {/* Col 3 + Col 4 Bottom (span 2): Doanh thu & Biểu đồ 12 ngày */}
+            <div className="bento-card bento-wide-card">
+              <div className="bento-wide-left">
+                <div className="bento-title">Doanh thu &amp; Lượt hoạt động</div>
+                <div className="bento-hero-num" style={{ fontSize: 28, marginTop: 6 }}>
+                  {formatVnd(totalRevenue)}
+                </div>
+                <div className="bento-sub-label" style={{ marginBottom: 10 }}>
+                  {stats.paidOrders} đơn đã thanh toán · {hasRevenueData ? 'Biểu đồ doanh thu 12 ngày' : 'Biểu đồ thiết bị 12 ngày'}
+                </div>
+                <div className="bento-bar-track" style={{ height: 6 }}>
+                  <div
+                    className="bento-bar-fill"
+                    style={{
+                      width: `${Math.min(100, Math.max(12, totalDevices > 0 ? Math.round((stats.proDevices / totalDevices) * 100) : 12))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="bento-chart-wrap">
+                {series.map((pt) => {
+                  const val = hasRevenueData ? pt.revenue : pt.devices;
+                  const hPct = Math.max(val > 0 ? 12 : 4, Math.round((val / maxSeriesVal) * 100));
+                  return (
+                    <div
+                      key={pt.date}
+                      className="bento-chart-col"
+                      title={`${pt.date}: ${hasRevenueData ? formatVnd(pt.revenue) : `${pt.devices} thiết bị`}`}
+                    >
+                      <div className="bento-chart-bar-area">
+                        <div
+                          className={`bento-chart-bar ${val > 0 ? 'has-val' : ''}`}
+                          style={{ height: `${hPct}%` }}
+                        />
+                      </div>
+                      <span className="bento-chart-label">{pt.date.slice(0, 5)}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </section>
+        );
+      })()}
 
       {/* 2. Manual Key Creation Form */}
       <section className="admin-panel">
@@ -827,6 +1034,11 @@ export const AdminPage: React.FC = () => {
           </div>
         </section>
       )}
+
+      <footer className="admin-footer-bar">
+        <span>BinMusic Admin Dashboard</span>
+        <span className="admin-footer-clock">{clockText}</span>
+      </footer>
 
       {toast && <div className="toast-pill">{toast}</div>}
     </div>

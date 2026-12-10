@@ -3234,3 +3234,357 @@ button:disabled {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* =========================================================================
+   Geckoboard Dark Theme — Bento Operations Dashboard (/admin)
+   ========================================================================= */
+
+.admin-login-shell,
+.admin-page {
+  background: #121324;
+  color: #f8fafc;
+}
+
+.admin-page {
+  max-width: 1360px;
+  padding: 18px 20px 44px;
+}
+
+.admin-login-card,
+.admin-panel {
+  background: #1b1d33;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 12px;
+}
+
+.bento-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+
+@media (min-width: 768px) {
+  .bento-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .bento-wide-card {
+    grid-column: span 2;
+  }
+}
+
+@media (min-width: 1200px) {
+  .bento-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .bento-wide-card {
+    grid-column: span 2;
+  }
+}
+
+.bento-card {
+  position: relative;
+  background: #1b1d33;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 12px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.bento-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bento-title {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #94a3b8;
+}
+
+.bento-hero-num {
+  font-size: 36px;
+  font-weight: 800;
+  line-height: 1.05;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  color: #ffffff;
+}
+
+.bento-sub-label {
+  font-size: 11.5px;
+  color: #94a3b8;
+}
+
+.bento-alert-sub {
+  margin-top: auto;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(244, 63, 94, 0.08);
+  border: 1px solid rgba(244, 63, 94, 0.6);
+}
+
+.bento-alert-num {
+  font-size: 20px;
+  font-weight: 800;
+  line-height: 1.1;
+  color: #f43f5e;
+  font-variant-numeric: tabular-nums;
+}
+
+.bento-alert-icon {
+  color: #f43f5e;
+  flex-shrink: 0;
+}
+
+.bento-cyan-pill {
+  font-size: 11px;
+  font-weight: 700;
+  color: #00c2f3;
+  background: rgba(0, 194, 243, 0.12);
+  border: 1px solid rgba(0, 194, 243, 0.25);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.bento-live-list {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.bento-live-row {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.bento-live-dev {
+  font-weight: 700;
+  color: #e2e8f0;
+}
+
+.bento-live-track {
+  color: #00c2f3;
+}
+
+.bento-bars-list {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.bento-bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.bento-bar-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: #cbd5e1;
+}
+
+.bento-bar-meta strong {
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+}
+
+.bento-bar-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.bento-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #00c2f3;
+  transition: width 350ms ease;
+}
+
+.bento-health-body {
+  flex: 1;
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bento-health-left {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bento-up-badge {
+  font-size: 26px;
+  font-weight: 800;
+  color: #22c55e;
+  line-height: 1.1;
+}
+
+.bento-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.bento-kv strong {
+  font-size: 14px;
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+}
+
+.bento-health-right {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 7px;
+  padding-left: 12px;
+  border-left: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.bento-service-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.bento-service-bar {
+  width: 4px;
+  height: 16px;
+  border-radius: 999px;
+  background: #22c55e;
+  box-shadow: 0 0 8px rgba(34, 197, 94, 0.45);
+}
+
+.bento-dual-metrics {
+  margin-top: auto;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  align-items: end;
+}
+
+.bento-pro-card {
+  border-color: rgba(34, 197, 94, 0.7);
+  background: linear-gradient(150deg, rgba(34, 197, 94, 0.08) 0%, #1b1d33 65%);
+}
+
+.bento-pro-check {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  color: #22c55e;
+}
+
+.bento-wide-card {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+  align-items: stretch;
+}
+
+@media (min-width: 640px) {
+  .bento-wide-card {
+    grid-template-columns: 210px 1fr;
+  }
+}
+
+.bento-wide-left {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.bento-chart-wrap {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 6px;
+  align-items: end;
+  min-height: 108px;
+  padding-top: 6px;
+}
+
+.bento-chart-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+}
+
+.bento-chart-bar-area {
+  flex: 1;
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  min-height: 78px;
+}
+
+.bento-chart-bar {
+  width: 100%;
+  max-width: 18px;
+  border-radius: 4px 4px 2px 2px;
+  background: rgba(0, 194, 243, 0.22);
+  transition: height 350ms ease;
+}
+
+.bento-chart-bar.has-val {
+  background: #00c2f3;
+}
+
+.bento-chart-label {
+  font-size: 9.5px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.admin-footer-bar {
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #64748b;
+}
+
+.admin-footer-clock {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 700;
+  color: #cbd5e1;
+  font-variant-numeric: tabular-nums;
+}

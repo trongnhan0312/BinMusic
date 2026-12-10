@@ -913,48 +913,189 @@ class LicensingStore:
             "expiresAt": exp,
         }
 
-    def admin_stats_sync(self) -> dict:
+    def admin_stats_sync(self, server_uptime_seconds: float = 0.0) -> dict:
         now = time.time()
         self._prune_stale_online(now)
         online_now = len(self.online_devices)
+        playing_devices: List[dict] = []
+        for did, info in self.online_devices.items():
+            if info.get("is_playing"):
+                playing_devices.append(
+                    {
+                        "deviceId": did,
+                        "deviceModel": info.get("device_model") or "Web",
+                        "currentTrack": info.get("current_track") or "Đang phát nhạc",
+                    }
+                )
+        playing_now = len(playing_devices)
         day_ago = now - 86400
+        trial_cutoff = now - TRIAL_DAYS * 86400
+        expiring_cutoff = now + 7 * 86400
+
         with self._lock:
             conn = self._get_conn()
-            total_devices = conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
-            active_24h = conn.execute(
-                "SELECT COUNT(*) FROM devices WHERE last_seen_at >= ?", (day_ago,)
-            ).fetchone()[0]
-            paid_devices = conn.execute(
-                """
-                SELECT COUNT(*) FROM devices
-                WHERE plan IN ('PRO_MONTHLY', 'PRO_YEARLY', 'VIP_FREE')
-                  AND (expires_at IS NULL OR expires_at > ?)
-                  AND is_blocked = 0
-                """,
-                (now,),
-            ).fetchone()[0]
-            blocked_devices = conn.execute(
-                "SELECT COUNT(*) FROM devices WHERE is_blocked = 1"
-            ).fetchone()[0]
-            total_keys = conn.execute("SELECT COUNT(*) FROM license_keys").fetchone()[0]
-            active_keys = conn.execute(
-                "SELECT COUNT(*) FROM license_keys WHERE status = 'ACTIVE' AND (expires_at IS NULL OR expires_at > ?)",
-                (now,),
-            ).fetchone()[0]
-            paid_orders = conn.execute(
+            total_devices = int(conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] or 0)
+            active_24h = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM devices WHERE last_seen_at >= ?", (day_ago,)
+                ).fetchone()[0]
+                or 0
+            )
+            total_plays = int(
+                conn.execute("SELECT COALESCE(SUM(total_plays), 0) FROM devices").fetchone()[0] or 0
+            )
+
+            pro_paid = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM devices
+                    WHERE plan IN ('PRO_MONTHLY', 'PRO_YEARLY')
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND is_blocked = 0
+                    """,
+                    (now,),
+                ).fetchone()[0]
+                or 0
+            )
+            vip_free = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM devices
+                    WHERE plan = 'VIP_FREE'
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND is_blocked = 0
+                    """,
+                    (now,),
+                ).fetchone()[0]
+                or 0
+            )
+            paid_devices = pro_paid + vip_free
+
+            trial_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM devices
+                    WHERE (plan = 'FREE' OR (expires_at IS NOT NULL AND expires_at <= ?))
+                      AND created_at > ?
+                      AND is_blocked = 0
+                    """,
+                    (now, trial_cutoff),
+                ).fetchone()[0]
+                or 0
+            )
+            blocked_devices = int(
+                conn.execute("SELECT COUNT(*) FROM devices WHERE is_blocked = 1").fetchone()[0] or 0
+            )
+            free_count = max(0, total_devices - pro_paid - vip_free - trial_count)
+
+            expiring_soon = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM devices
+                    WHERE plan IN ('PRO_MONTHLY', 'PRO_YEARLY', 'VIP_FREE')
+                      AND expires_at IS NOT NULL
+                      AND expires_at > ?
+                      AND expires_at <= ?
+                    """,
+                    (now, expiring_cutoff),
+                ).fetchone()[0]
+                or 0
+            )
+
+            total_keys = int(conn.execute("SELECT COUNT(*) FROM license_keys").fetchone()[0] or 0)
+            active_keys = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM license_keys WHERE status = 'ACTIVE' AND (expires_at IS NULL OR expires_at > ?)",
+                    (now,),
+                ).fetchone()[0]
+                or 0
+            )
+            paid_orders_row = conn.execute(
                 "SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM orders WHERE status = 'PAID'"
             ).fetchone()
+            paid_orders_count = int(paid_orders_row[0] or 0)
+            total_revenue = int(paid_orders_row[1] or 0)
+
+            # Build 12-day daily_series (revenue & new/active devices per day)
+            from datetime import datetime, timedelta
+
+            today = datetime.now().date()
+            day_keys = [(today - timedelta(days=offset)) for offset in range(11, -1, -1)]
+            series_map: Dict[str, dict] = {
+                d.strftime("%Y-%m-%d"): {
+                    "date": d.strftime("%d/%m"),
+                    "revenue": 0,
+                    "orders": 0,
+                    "devices": 0,
+                }
+                for d in day_keys
+            }
+            window_start = time.mktime(day_keys[0].timetuple())
+
+            for row in conn.execute(
+                "SELECT amount, paid_at FROM orders WHERE status = 'PAID' AND paid_at >= ?",
+                (window_start,),
+            ).fetchall():
+                if row["paid_at"]:
+                    dk = datetime.fromtimestamp(float(row["paid_at"])).strftime("%Y-%m-%d")
+                    if dk in series_map:
+                        series_map[dk]["revenue"] += int(row["amount"] or 0)
+                        series_map[dk]["orders"] += 1
+
+            for row in conn.execute(
+                "SELECT last_seen_at FROM devices WHERE last_seen_at >= ?",
+                (window_start,),
+            ).fetchall():
+                if row["last_seen_at"]:
+                    dk = datetime.fromtimestamp(float(row["last_seen_at"])).strftime("%Y-%m-%d")
+                    if dk in series_map:
+                        series_map[dk]["devices"] += 1
+
+            daily_series = [series_map[d.strftime("%Y-%m-%d")] for d in day_keys]
+            effective_active_24h = max(active_24h, online_now)
+            retention_pct = (
+                min(100, int(round((effective_active_24h / total_devices) * 100)))
+                if total_devices > 0
+                else 0
+            )
+
             return {
-                "totalDevices": int(total_devices),
-                "onlineNow": int(online_now),
-                "online_now": int(online_now),
-                "activeDevices24h": int(max(active_24h, online_now)),
-                "proDevices": int(paid_devices),
-                "blockedDevices": int(blocked_devices),
-                "totalKeys": int(total_keys),
-                "activeKeys": int(active_keys),
-                "paidOrders": int(paid_orders[0] or 0),
-                "totalRevenue": int(paid_orders[1] or 0),
+                "totalDevices": total_devices,
+                "onlineNow": online_now,
+                "online_now": online_now,
+                "playingNow": playing_now,
+                "playing_now": playing_now,
+                "playingDevices": playing_devices[:6],
+                "activeDevices24h": effective_active_24h,
+                "totalPlays": total_plays,
+                "total_plays": total_plays,
+                "retentionPct": retention_pct,
+                "proDevices": paid_devices,
+                "blockedDevices": blocked_devices,
+                "blocked_count": blocked_devices,
+                "expiringSoonCount": expiring_soon,
+                "expiring_soon_count": expiring_soon,
+                "planBreakdown": {
+                    "free": free_count,
+                    "trial": trial_count,
+                    "pro": pro_paid,
+                    "vip": vip_free,
+                },
+                "plan_breakdown": {
+                    "free": free_count,
+                    "trial": trial_count,
+                    "pro": pro_paid,
+                    "vip": vip_free,
+                },
+                "totalKeys": total_keys,
+                "activeKeys": active_keys,
+                "paidOrders": paid_orders_count,
+                "totalRevenue": total_revenue,
+                "total_revenue_vnd": total_revenue,
+                "serverUptimeSeconds": round(max(0.0, float(server_uptime_seconds)), 1),
+                "server_uptime_seconds": round(max(0.0, float(server_uptime_seconds)), 1),
+                "dailySeries": daily_series,
+                "daily_series": daily_series,
             }
 
     def admin_list_devices_sync(self, query: str = "", limit: int = 100) -> List[dict]:
