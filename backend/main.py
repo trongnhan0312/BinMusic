@@ -291,7 +291,6 @@ async def verify_admin(
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    _run_boot_version_bump()
     licensing_store.init_db()
     http_client = httpx.AsyncClient(
         http2=True,
