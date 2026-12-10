@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { AD_FREQUENCY_SONGS, AudioAd, pickRandomAudioAd } from '../config/ads';
 import {
   abortPendingPrefetches,
   fetchRadioTracks,
@@ -35,6 +36,7 @@ import {
   getStoredAudioQuality,
   getStoredAudioQualityMode,
   getStoredCrossfadeSeconds,
+  getStoredSongsSinceLastAd,
   getStoredSponsorBlockEnabled,
   getStoredTransitionMode,
   isIOSHardwareVolumeLocked,
@@ -46,6 +48,7 @@ import {
   setStoredAudioQuality,
   setStoredAudioQualityMode,
   setStoredCrossfadeSeconds,
+  setStoredSongsSinceLastAd,
   setStoredSponsorBlockEnabled,
   setStoredTransitionMode,
   shouldUseFastStartSaverQuality,
@@ -74,6 +77,9 @@ interface PlayerContextValue {
   transitionMode: TransitionMode;
   crossfadeSeconds: number;
   sponsorBlockEnabled: boolean;
+  isPlayingAd: boolean;
+  currentAd: AudioAd | null;
+  songsSinceLastAd: number;
   isRadioMode: boolean;
   isFetchingRadio: boolean;
   sleepTimerRemaining: number | null;
@@ -118,14 +124,17 @@ const PlayerProgressContext = createContext<PlayerProgressValue>({ currentTime: 
 
 export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
+    entitlement,
     canUseAutoMix,
     maxCrossfadeSeconds,
     maxQueueLength,
     openUpgradeModal,
   } = useEntitlement();
+  const isFreePlanRef = useRef(entitlement.plan === 'FREE');
   const canUseAutoMixRef = useRef(canUseAutoMix);
   const maxCrossfadeRef = useRef(maxCrossfadeSeconds);
   const maxQueueLengthRef = useRef(maxQueueLength);
+  isFreePlanRef.current = entitlement.plan === 'FREE';
   canUseAutoMixRef.current = canUseAutoMix;
   maxCrossfadeRef.current = maxCrossfadeSeconds;
   maxQueueLengthRef.current = maxQueueLength;
@@ -175,10 +184,28 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [sponsorBlockEnabled, setSponsorBlockEnabledState] = useState<boolean>(() =>
     getStoredSponsorBlockEnabled()
   );
+  const [isPlayingAd, setIsPlayingAd] = useState(false);
+  const [currentAd, setCurrentAd] = useState<AudioAd | null>(null);
+  const [songsSinceLastAd, setSongsSinceLastAdState] = useState<number>(() =>
+    getStoredSongsSinceLastAd()
+  );
   const sponsorBlockEnabledRef = useRef<boolean>(sponsorBlockEnabled);
   const sponsorOutroAtRef = useRef<number | null>(null);
   const sponsorIntroSkippedRef = useRef<boolean>(false);
+  const isPlayingAdRef = useRef<boolean>(false);
+  const currentAdRef = useRef<AudioAd | null>(null);
+  const songsSinceLastAdRef = useRef<number>(songsSinceLastAd);
+  const lastAdIdRef = useRef<string | null>(null);
+  const pendingAfterAdRef = useRef<{ idx: number; queue?: Track[] } | null>(null);
+  const songCountedForCurrentRef = useRef<boolean>(false);
   sponsorBlockEnabledRef.current = sponsorBlockEnabled;
+
+  const updateSongsSinceLastAd = useCallback((next: number) => {
+    const safe = Math.max(0, Math.floor(next));
+    songsSinceLastAdRef.current = safe;
+    setSongsSinceLastAdState(safe);
+    setStoredSongsSinceLastAd(safe);
+  }, []);
 
   const setSponsorBlockEnabled = useCallback((enabled: boolean) => {
     sponsorBlockEnabledRef.current = enabled;
@@ -551,20 +578,43 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, []);
 
+  const syncAdMediaSessionMetadata = useCallback((ad: AudioAd) => {
+    if (!('mediaSession' in navigator)) return;
+    const artworkSrc = ad.cover.startsWith('http')
+      ? ad.cover
+      : `${window.location.origin}${ad.cover.startsWith('/') ? ad.cover : `/${ad.cover}`}`;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: ad.title,
+        artist: ad.subtitle,
+        album: 'BinMusic',
+        artwork: [
+          { src: artworkSrc, sizes: '192x192', type: 'image/png' },
+          { src: artworkSrc, sizes: '512x512', type: 'image/png' },
+        ],
+      });
+    } catch {
+      // ignore on unsupported browsers
+    }
+  }, []);
+
   const bindMediaSessionHandlers = useCallback(() => {
     if (!('mediaSession' in navigator)) return;
+    const adLocked = isPlayingAdRef.current;
     const handlers: Array<[MediaSessionAction, MediaSessionActionHandler | null]> = [
       ['play', () => mediaActionsRef.current.resume()],
       ['pause', () => mediaActionsRef.current.pause()],
-      ['previoustrack', () => mediaActionsRef.current.previousTrack()],
-      ['nexttrack', () => mediaActionsRef.current.nextTrack(true)],
+      ['previoustrack', adLocked ? null : () => mediaActionsRef.current.previousTrack()],
+      ['nexttrack', adLocked ? null : () => mediaActionsRef.current.nextTrack(true)],
       [
         'seekto',
-        (details) => {
-          if (typeof details.seekTime === 'number') {
-            mediaActionsRef.current.seek(details.seekTime);
-          }
-        },
+        adLocked
+          ? null
+          : (details) => {
+              if (typeof details.seekTime === 'number') {
+                mediaActionsRef.current.seek(details.seekTime);
+              }
+            },
       ],
       // Explicitly clear seekbackward/seekforward so iOS Lock Screen & CarPlay show Previous (⏮) and Next (⏭) instead of ±10s
       ['seekbackward', null],
@@ -641,10 +691,126 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       targetQueue?: Track[],
       forceCacheBust = false,
       resumeSeconds = 0,
-      debounceMs = 0
+      debounceMs = 0,
+      skipAdCheck = false
     ) => {
       const activeQueue = targetQueue ?? queueRef.current;
       if (idx < 0 || idx >= activeQueue.length) return;
+
+      // Count previous song if user listened > 30s before switching
+      if (
+        !skipAdCheck &&
+        !forceCacheBust &&
+        resumeSeconds <= 0 &&
+        !isPlayingAdRef.current &&
+        !songCountedForCurrentRef.current &&
+        savedTimeRef.current > 30
+      ) {
+        songCountedForCurrentRef.current = true;
+        updateSongsSinceLastAd(songsSinceLastAdRef.current + 1);
+      }
+
+      // Spotify-style Audio Ad insertion for FREE plan after every AD_FREQUENCY_SONGS tracks
+      if (
+        !skipAdCheck &&
+        !forceCacheBust &&
+        resumeSeconds <= 0 &&
+        isFreePlanRef.current &&
+        !isPlayingAdRef.current &&
+        songsSinceLastAdRef.current >= AD_FREQUENCY_SONGS
+      ) {
+        const ad = pickRandomAudioAd(lastAdIdRef.current);
+        lastAdIdRef.current = ad.id;
+        pendingAfterAdRef.current = { idx, queue: activeQueue };
+        updateSongsSinceLastAd(0);
+
+        const reqId = ++playRequestIdRef.current;
+        clearSkipDebounceTimer();
+        clearStallAndRetryTimers();
+        abortPendingPrefetches();
+        stopAndResetNextDeck();
+
+        isPlayingAdRef.current = true;
+        currentAdRef.current = ad;
+        setIsPlayingAd(true);
+        setCurrentAd(ad);
+        finishHandledRef.current = false;
+        shouldPlayRef.current = true;
+        savedTimeRef.current = 0;
+        setCurrentTime(0);
+        setDuration(0);
+        authoritativeDurationRef.current = 0;
+        indexRef.current = idx;
+        setCurrentIndex(idx);
+        isBufferingRef.current = true;
+        setIsBuffering(true);
+        setIsLoading(true);
+        setErrorMessage(null);
+        syncAdMediaSessionMetadata(ad);
+        bindMediaSessionHandlers();
+
+        const audio = audioRef.current;
+        if (activeBlobUrlRef.current) {
+          URL.revokeObjectURL(activeBlobUrlRef.current);
+          activeBlobUrlRef.current = null;
+        }
+        resetAudioElement(audio, 'auto');
+
+        if (!audio) {
+          isPlayingAdRef.current = false;
+          currentAdRef.current = null;
+          setIsPlayingAd(false);
+          setCurrentAd(null);
+          pendingAfterAdRef.current = null;
+          playTrackAt(idx, activeQueue, false, 0, 0, true);
+          return;
+        }
+
+        activeStreamModeRef.current = 'proxy';
+        audio.removeAttribute('crossorigin');
+        audio.muted = false;
+        audio.volume = 1.0;
+        audio.preload = 'auto';
+        audio.playbackRate = 1.0;
+        audio.src = ad.src;
+        audio
+          .play()
+          .then(() => {
+            if (playRequestIdRef.current !== reqId) return;
+            setIsPlaying(true);
+            isBufferingRef.current = false;
+            setIsBuffering(false);
+            setIsLoading(false);
+            syncAdMediaSessionMetadata(ad);
+            bindMediaSessionHandlers();
+            syncMediaSessionPlaybackState(true);
+          })
+          .catch((err) => {
+            if (playRequestIdRef.current !== reqId) return;
+            if (err?.name === 'AbortError') return;
+            // Safe fallback: if ad fails to load/play, skip cleanly into pending track
+            isPlayingAdRef.current = false;
+            currentAdRef.current = null;
+            setIsPlayingAd(false);
+            setCurrentAd(null);
+            const pending = pendingAfterAdRef.current;
+            pendingAfterAdRef.current = null;
+            if (pending) {
+              playTrackAt(pending.idx, pending.queue, false, 0, 0, true);
+            }
+          });
+        return;
+      }
+
+      // Leaving ad mode if a track is explicitly started
+      if (isPlayingAdRef.current) {
+        isPlayingAdRef.current = false;
+        currentAdRef.current = null;
+        setIsPlayingAd(false);
+        setCurrentAd(null);
+        pendingAfterAdRef.current = null;
+      }
+      songCountedForCurrentRef.current = false;
 
       const track = activeQueue[idx];
       if (track?.videoID) {
@@ -1002,6 +1168,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const selectTrackAt = useCallback(
     (index: number) => {
+      if (isPlayingAdRef.current) return;
       if (index < 0 || index >= queueRef.current.length) return;
       if (indexRef.current !== null && indexRef.current !== index) {
         historyRef.current.push(indexRef.current);
@@ -1117,6 +1284,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     abortPendingPrefetches();
     radioAbortRef.current?.abort();
     shouldPlayRef.current = false;
+    isPlayingAdRef.current = false;
+    currentAdRef.current = null;
+    pendingAfterAdRef.current = null;
+    setIsPlayingAd(false);
+    setCurrentAd(null);
     isBufferingRef.current = false;
     savedTimeRef.current = 0;
     pendingSeekRef.current = null;
@@ -1272,6 +1444,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const seek = useCallback(
     (seconds: number) => {
+      if (isPlayingAdRef.current) return;
       const audio = audioRef.current;
       const activeDur =
         authoritativeDurationRef.current > 0
@@ -1302,6 +1475,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const nextTrack = useCallback(
     (userInitiated = true) => {
+      if (isPlayingAdRef.current) return;
       const list = queueRef.current;
       if (!list.length) return;
       const skipDebounce = userInitiated ? SKIP_DEBOUNCE_MS : 0;
@@ -1379,6 +1553,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   );
 
   const previousTrack = useCallback(() => {
+    if (isPlayingAdRef.current) return;
     const list = queueRef.current;
     if (!list.length) return;
     if ((audioRef.current?.currentTime ?? 0) > 3.0 && skipDebounceTimerRef.current === null) {
@@ -1559,6 +1734,28 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const handleTrackFinish = () => {
       if (finishHandledRef.current) return;
       finishHandledRef.current = true;
+
+      // Audio Ad finished -> exit ad mode and play the pending next track seamlessly
+      if (isPlayingAdRef.current) {
+        isPlayingAdRef.current = false;
+        currentAdRef.current = null;
+        setIsPlayingAd(false);
+        setCurrentAd(null);
+        const pending = pendingAfterAdRef.current;
+        pendingAfterAdRef.current = null;
+        if (pending) {
+          playTrackAt(pending.idx, pending.queue, false, 0, 0, true);
+        } else if (indexRef.current !== null) {
+          playTrackAt(indexRef.current, queueRef.current, false, 0, 0, true);
+        }
+        return;
+      }
+
+      if (!songCountedForCurrentRef.current) {
+        songCountedForCurrentRef.current = true;
+        updateSongsSinceLastAd(songsSinceLastAdRef.current + 1);
+      }
+
       if (qualityModeRef.current === 'auto' && autoDowngradedRef.current) {
         smoothTracksSinceDowngradeRef.current += 1;
       }
@@ -1694,6 +1891,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (Number.isFinite(t) && t >= 0) {
         savedTimeRef.current = t;
         setCurrentTime(t);
+
+        if (isPlayingAdRef.current) {
+          if (Number.isFinite(audio.duration) && audio.duration > 0) {
+            setDuration(audio.duration);
+          }
+          return;
+        }
 
         if (Date.now() - lastPersistStampRef.current >= PERSIST_INTERVAL_MS) {
           persistPlaybackSnapshot(true);
@@ -1978,7 +2182,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         audioCtxRef.current.resume().catch(() => {});
       }
       const idx = indexRef.current;
-      if (idx !== null && queueRef.current[idx]) {
+      if (isPlayingAdRef.current && currentAdRef.current) {
+        syncAdMediaSessionMetadata(currentAdRef.current);
+      } else if (idx !== null && queueRef.current[idx]) {
         syncMediaSessionMetadata(queueRef.current[idx]);
       }
       bindMediaSessionHandlers();
@@ -2014,7 +2220,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         audioCtxRef.current.resume().catch(() => {});
       }
       const idx = indexRef.current;
-      if (idx !== null && queueRef.current[idx]) {
+      if (isPlayingAdRef.current && currentAdRef.current) {
+        syncAdMediaSessionMetadata(currentAdRef.current);
+      } else if (idx !== null && queueRef.current[idx]) {
         syncMediaSessionMetadata(queueRef.current[idx]);
       }
       bindMediaSessionHandlers();
@@ -2080,6 +2288,19 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const onError = () => {
       // Ignore errors triggered while intentionally clearing <audio src>
       if (!audio.getAttribute('src')) return;
+      // Safe fallback: if an audio ad fails to load, skip immediately into the pending track
+      if (isPlayingAdRef.current) {
+        isPlayingAdRef.current = false;
+        currentAdRef.current = null;
+        setIsPlayingAd(false);
+        setCurrentAd(null);
+        const pending = pendingAfterAdRef.current;
+        pendingAfterAdRef.current = null;
+        if (pending) {
+          playTrackAt(pending.idx, pending.queue, false, 0, 0, true);
+        }
+        return;
+      }
       scheduleNetworkRetry();
     };
 
@@ -2246,6 +2467,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       transitionMode,
       crossfadeSeconds,
       sponsorBlockEnabled,
+      isPlayingAd,
+      currentAd,
+      songsSinceLastAd,
       isRadioMode,
       isFetchingRadio,
       sleepTimerRemaining,
@@ -2300,6 +2524,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       transitionMode,
       crossfadeSeconds,
       sponsorBlockEnabled,
+      isPlayingAd,
+      currentAd,
+      songsSinceLastAd,
       isRadioMode,
       isFetchingRadio,
       sleepTimerRemaining,

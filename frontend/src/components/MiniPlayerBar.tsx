@@ -26,6 +26,8 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
     isPlaying,
     isLoading,
     isBuffering,
+    isPlayingAd,
+    currentAd,
     togglePlayPause,
     nextTrack,
     previousTrack,
@@ -37,6 +39,7 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
   if (!currentTrack) return null;
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (isPlayingAd) return;
     const t = e.touches[0];
     if (!t) return;
     touchStartRef.current = { x: t.clientX, y: t.clientY };
@@ -46,7 +49,7 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
   const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
     const start = touchStartRef.current;
     touchStartRef.current = null;
-    if (!start) return;
+    if (isPlayingAd || !start) return;
     const t = e.changedTouches[0];
     if (!t) return;
     const dx = t.clientX - start.x;
@@ -63,6 +66,13 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
       }, 260);
     }
   };
+
+  const displayCover =
+    isPlayingAd && currentAd
+      ? currentAd.cover
+      : getThumbnailFallback(currentTrack.videoID, currentTrack.thumbnailURL, 'small');
+  const displayTitle = isPlayingAd && currentAd ? currentAd.title : currentTrack.title;
+  const displayArtist = isPlayingAd && currentAd ? currentAd.subtitle : currentTrack.channelName;
 
   return (
     <div
@@ -81,15 +91,15 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
     >
       <div className="mini-player-inner">
         <img
-          src={getThumbnailFallback(currentTrack.videoID, currentTrack.thumbnailURL, 'small')}
-          alt={currentTrack.title}
+          src={displayCover}
+          alt={displayTitle}
           className="mini-player-thumb"
           decoding="async"
         />
 
         <div className="mini-player-info">
-          <div className="mini-player-title">{currentTrack.title}</div>
-          <div className="mini-player-artist">{currentTrack.channelName}</div>
+          <div className="mini-player-title">{displayTitle}</div>
+          <div className="mini-player-artist">{displayArtist}</div>
         </div>
 
         <div className="mini-player-controls">
@@ -115,6 +125,7 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
             type="button"
             className="mini-ctrl-btn"
             aria-label="Bài tiếp theo"
+            disabled={isPlayingAd}
             onClick={(e) => {
               e.stopPropagation();
               nextTrack(true);
@@ -125,7 +136,7 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
         </div>
       </div>
 
-      <MiniProgressBar fallbackDuration={currentTrack.duration} />
+      <MiniProgressBar fallbackDuration={isPlayingAd ? 0 : currentTrack.duration} />
     </div>
   );
 });

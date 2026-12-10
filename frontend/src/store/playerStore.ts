@@ -326,6 +326,27 @@ export function setStoredSponsorBlockEnabled(enabled: boolean): void {
   }
 }
 
+const SONGS_SINCE_LAST_AD_KEY = 'binmusic_songs_since_last_ad';
+
+export function getStoredSongsSinceLastAd(): number {
+  try {
+    const raw = localStorage.getItem(SONGS_SINCE_LAST_AD_KEY);
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function setStoredSongsSinceLastAd(count: number): void {
+  try {
+    const safe = Number.isFinite(count) && count >= 0 ? Math.floor(count) : 0;
+    localStorage.setItem(SONGS_SINCE_LAST_AD_KEY, String(safe));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 /**
  * Detects iOS / iPadOS devices where HTMLAudioElement.volume is hardware-locked to 1.0.
  */

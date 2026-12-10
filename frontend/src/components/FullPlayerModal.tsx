@@ -5,6 +5,7 @@ import {
   AudioWaveform,
   CheckCircle2,
   ChevronDown,
+  Crown,
   Gauge,
   ListMusic,
   Loader2,
@@ -20,6 +21,7 @@ import {
   SkipBack,
   SkipForward,
 } from 'lucide-react';
+import { useEntitlement } from '../context/EntitlementContext';
 import { useOffline } from '../context/OfflineContext';
 import { usePlayer, usePlayerProgress } from '../context/PlayerContext';
 import { Track } from '../types/music';
@@ -45,8 +47,9 @@ const SPEEDS = [0.75, 1.0, 1.25, 1.5, 2.0];
 
 const FullPlayerSeekSection: React.FC<{
   fallbackDuration: number;
+  disabled?: boolean;
   onSeek: (seconds: number) => void;
-}> = React.memo(({ fallbackDuration, onSeek }) => {
+}> = React.memo(({ fallbackDuration, disabled = false, onSeek }) => {
   const { currentTime, duration } = usePlayerProgress();
   const [isDragging, setIsDragging] = useState(false);
   const [dragTime, setDragTime] = useState(0);
@@ -72,30 +75,33 @@ const FullPlayerSeekSection: React.FC<{
   };
 
   const handleSeekPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (effDuration <= 0) return;
+    if (disabled || effDuration <= 0) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     setIsDragging(true);
     setDragTime(computeSeekTime(e.clientX));
   };
 
   const handleSeekPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isDragging || effDuration <= 0) return;
+    if (disabled || !isDragging || effDuration <= 0) return;
     setDragTime(computeSeekTime(e.clientX));
   };
 
   const handleSeekPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isDragging) return;
-    const target = computeSeekTime(e.clientX);
-    setDragTime(target);
-    onSeek(target);
+    if (!disabled) {
+      const target = computeSeekTime(e.clientX);
+      setDragTime(target);
+      onSeek(target);
+    }
     setIsDragging(false);
   };
 
   return (
-    <div className="fp-seek-section">
+    <div className={`fp-seek-section ${disabled ? 'is-disabled' : ''}`}>
       <div
         ref={seekTrackRef}
         className={`fp-seek-hit ${isDragging ? 'is-dragging' : ''}`}
+        style={disabled ? { pointerEvents: 'none', opacity: 0.55 } : undefined}
         onPointerDown={handleSeekPointerDown}
         onPointerMove={handleSeekPointerMove}
         onPointerUp={handleSeekPointerUp}
@@ -161,6 +167,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
     audioQuality,
     transitionMode,
     crossfadeSeconds,
+    isPlayingAd,
+    currentAd,
     sleepTimerRemaining,
     stopAfterCurrentTrack,
     togglePlayPause,
@@ -181,6 +189,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
   } = usePlayer();
 
   const { isDownloaded, isDownloading, downloadTrack, removeDownload } = useOffline();
+  const { openUpgradeModal } = useEntitlement();
 
   const [centerPage, setCenterPage] = useState<0 | 1>(0);
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
@@ -614,6 +623,10 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
         : 'Tắt mix';
 
   const formatSpeed = (rate: number) => `${Number.isInteger(rate) ? rate.toFixed(0) : rate}x`;
+  const activeCoverUrl = isPlayingAd && currentAd ? currentAd.cover : thumbUrl;
+  const activeSmallCoverUrl = isPlayingAd && currentAd ? currentAd.cover : thumbSmallUrl;
+  const activeTitle = isPlayingAd && currentAd ? currentAd.title : currentTrack.title;
+  const activeArtist = isPlayingAd && currentAd ? currentAd.subtitle : currentTrack.channelName;
 
   return (
     <div
@@ -653,7 +666,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
 
           <div className="fp-header-center">
             <span className="fp-header-kicker">
-              {centerPage === 1 ? 'LỜI BÀI HÁT' : 'ĐANG PHÁT'}
+              {isPlayingAd ? 'QUẢNG CÁO' : centerPage === 1 ? 'LỜI BÀI HÁT' : 'ĐANG PHÁT'}
             </span>
             {isBuffering && <span className="fp-status-pill">Đang đệm mạng...</span>}
             {!isBuffering && sleepTimerRemaining !== null && (
@@ -716,7 +729,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
                       <div className="vinyl-sheen" />
                       <div className="vinyl-label">
                         <img
-                          src={thumbSmallUrl}
+                          src={activeSmallCoverUrl}
                           alt=""
                           className="vinyl-label-img"
                           decoding="async"
@@ -726,12 +739,12 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
                     </div>
                   </div>
                   <img
-                    src={thumbUrl}
-                    alt={currentTrack.title}
+                    src={activeCoverUrl}
+                    alt={activeTitle}
                     className="fp-artwork"
                     decoding="async"
                     onError={(e) => {
-                      if (e.currentTarget.src !== thumbFallbackUrl) {
+                      if (!isPlayingAd && e.currentTarget.src !== thumbFallbackUrl) {
                         e.currentTarget.src = thumbFallbackUrl;
                       }
                     }}
@@ -769,16 +782,37 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
           </div>
         </div>
 
-        {/* Track Title & Channel */}
+        {/* Track Title & Channel (or Audio Ad Banner with Upgrade CTA) */}
         <div className="fp-track-info">
+          {isPlayingAd && (
+            <div className="fp-ad-cta-row">
+              <span className="fp-ad-tag">Quảng cáo</span>
+              <button
+                type="button"
+                className="fp-ad-upgrade-btn"
+                onClick={() =>
+                  openUpgradeModal(
+                    'Nâng cấp lên BinMusic Pro để tắt hoàn toàn quảng cáo âm thanh và mở khóa toàn bộ tính năng cao cấp.'
+                  )
+                }
+              >
+                <Crown size={13} />
+                <span>Bỏ quảng cáo (Pro)</span>
+              </button>
+            </div>
+          )}
           <h2 className={`fp-track-title ${centerPage === 1 ? 'is-compact' : ''}`}>
-            {currentTrack.title}
+            {activeTitle}
           </h2>
-          <p className="fp-track-artist">{currentTrack.channelName}</p>
+          <p className="fp-track-artist">{activeArtist}</p>
         </div>
 
-        {/* Spotify Interactive Seek Bar (isolated high-frequency progress subscriber) */}
-        <FullPlayerSeekSection fallbackDuration={currentTrack.duration} onSeek={seek} />
+        {/* Spotify Interactive Seek Bar (isolated high-frequency progress subscriber; disabled during Ad) */}
+        <FullPlayerSeekSection
+          fallbackDuration={isPlayingAd ? 0 : currentTrack.duration}
+          disabled={isPlayingAd}
+          onSeek={seek}
+        />
 
         {/* Transport Controls: Prev / -15s / Play-Pause / +15s / Next */}
         <div className="fp-transport">
@@ -786,6 +820,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             type="button"
             className="fp-transport-btn"
             onClick={previousTrack}
+            disabled={isPlayingAd}
             aria-label="Bài trước"
           >
             <SkipBack size={26} fill="currentColor" />
@@ -795,7 +830,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             type="button"
             className="fp-transport-btn fp-skip15-btn"
             onClick={() => seek((getAudioElement()?.currentTime ?? 0) - 15)}
-            disabled={effDuration <= 0}
+            disabled={isPlayingAd || effDuration <= 0}
             aria-label="Lùi 15 giây"
           >
             <RotateCcw size={22} />
@@ -806,7 +841,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             type="button"
             className="fp-play-circle"
             onClick={togglePlayPause}
-            aria-label={isPlaying ? 'Tạm dừng' : 'Phát'}
+            aria-label={isPlayingAd ? (isPlaying ? 'Tạm dừng quảng cáo' : 'Tiếp tục quảng cáo') : isPlaying ? 'Tạm dừng' : 'Phát'}
           >
             {isLoading || isBuffering ? (
               <Loader2 size={28} className="spin" />
@@ -821,7 +856,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             type="button"
             className="fp-transport-btn fp-skip15-btn"
             onClick={() => seek((getAudioElement()?.currentTime ?? 0) + 15)}
-            disabled={effDuration <= 0}
+            disabled={isPlayingAd || effDuration <= 0}
             aria-label="Tua tới 15 giây"
           >
             <RotateCw size={22} />
@@ -832,6 +867,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             type="button"
             className="fp-transport-btn"
             onClick={() => nextTrack(true)}
+            disabled={isPlayingAd}
             aria-label="Bài tiếp theo"
           >
             <SkipForward size={26} fill="currentColor" />
