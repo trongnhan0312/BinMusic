@@ -1,6 +1,7 @@
 export interface Track {
   uid?: string;
   videoID: string;
+  sourceTrackId?: string;
   spotifyTrackId?: string;
   needsResolve?: boolean;
   album?: string;

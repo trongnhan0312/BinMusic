@@ -990,7 +990,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const targetIdx = activeIdx + offset;
         const item = list[targetIdx];
         if (!item?.videoID) continue;
-        if (item.videoID.startsWith('sp_') || item.needsResolve) {
+        if (
+          item.videoID.startsWith('dz_track_') ||
+          item.videoID.startsWith('sp_') ||
+          item.needsResolve
+        ) {
           upcomingSpotifyTracks.push({ index: targetIdx, track: item });
         } else if (!upcomingYtIds.includes(item.videoID)) {
           upcomingYtIds.push(item.videoID);
@@ -1503,8 +1507,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const executeStreamLoad = () => {
         if (playRequestIdRef.current !== reqId) return;
 
-        // If this is an unresolved Spotify track (sp_...), transparently map it to YouTube first
-        if (track.videoID.startsWith('sp_') || track.needsResolve) {
+        // If this is an unresolved Deezer (dz_track_...) or Spotify (sp_...) track, transparently map it to YouTube first
+        if (
+          track.videoID.startsWith('dz_track_') ||
+          track.videoID.startsWith('sp_') ||
+          track.needsResolve
+        ) {
           const resolveController = new AbortController();
           activeStreamAbortRef.current = resolveController;
           resolveSpotifyTrackToYouTube(track, audioQualityRef.current, resolveController.signal)

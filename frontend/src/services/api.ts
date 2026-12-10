@@ -1121,7 +1121,8 @@ export async function fetchTrackLyrics(
 }
 
 export interface SpotifyResolveResult {
-  spotify_track_id: string;
+  source_id?: string;
+  spotify_track_id?: string;
   youtube_video_id: string;
   videoID: string;
   stream_url?: string | null;
@@ -1129,26 +1130,28 @@ export interface SpotifyResolveResult {
   expires_at?: number | null;
 }
 
-const _spotifyResolveMem = new Map<string, string>();
+const _externalResolveMem = new Map<string, string>();
 
 /**
- * Resolves a Spotify track (sp_...) to its matched YouTube video_id via POST /api/stream/resolve.
- * Automatically warms _directStreamCache if the backend returns stream_url in the same round-trip.
+ * Resolves a Deezer (dz_track_...) or Spotify (sp_...) track to its matched YouTube video_id
+ * via POST /api/stream/resolve. Automatically warms _directStreamCache if stream_url is returned.
  */
 export async function resolveSpotifyTrackToYouTube(
   track: Track,
   quality: AudioQuality = 'high',
   signal?: AbortSignal
 ): Promise<SpotifyResolveResult | null> {
-  const spId =
-    track.spotifyTrackId ||
-    (track.videoID.startsWith('sp_') ? track.videoID.slice(3) : '');
-  if (!spId) return null;
+  const sourceId =
+    track.sourceTrackId ||
+    (track.videoID.startsWith('dz_track_') ? track.videoID : '') ||
+    (track.spotifyTrackId ? `sp_${track.spotifyTrackId}` : '') ||
+    (track.videoID.startsWith('sp_') ? track.videoID : '');
+  if (!sourceId) return null;
 
-  const memYtId = _spotifyResolveMem.get(spId);
+  const memYtId = _externalResolveMem.get(sourceId);
   if (memYtId) {
     return {
-      spotify_track_id: spId,
+      source_id: sourceId,
       youtube_video_id: memYtId,
       videoID: memYtId,
     };
@@ -1159,7 +1162,7 @@ export async function resolveSpotifyTrackToYouTube(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        spotify_track_id: spId,
+        source_id: sourceId,
         title: track.title,
         artist: track.channelName,
         duration: track.duration || 0,
@@ -1168,7 +1171,7 @@ export async function resolveSpotifyTrackToYouTube(
       signal,
     });
     if (res?.youtube_video_id) {
-      _spotifyResolveMem.set(spId, res.youtube_video_id);
+      _externalResolveMem.set(sourceId, res.youtube_video_id);
       if (res.stream_url) {
         const expMs = res.expires_at ? res.expires_at * 1000 : Date.now() + 90 * 60 * 1000;
         _directStreamCache.set(`${res.youtube_video_id}_${quality}`, {

@@ -55,9 +55,9 @@ try:
         update_cached_filesize,
         warm_innertube_visitor_data,
     )
-    from backend.services.spotify import (
-        fetch_spotify_collection_detail,
-        fetch_spotify_featured_collections,
+    from backend.services.collections import (
+        fetch_featured_collection_detail,
+        fetch_featured_collections,
     )
     from backend.youtube_service import (
         clear_all_caches as clear_youtube_caches,
@@ -74,7 +74,7 @@ try:
         normalize_cookie_header,
         poll_youtube_device_login,
         refresh_youtube_oauth_token,
-        resolve_spotify_track_to_youtube,
+        resolve_external_track_to_youtube,
         search_youtube,
         set_yt_shared_http_client,
         start_youtube_device_login,
@@ -111,9 +111,9 @@ except ImportError:
         update_cached_filesize,
         warm_innertube_visitor_data,
     )
-    from services.spotify import (
-        fetch_spotify_collection_detail,
-        fetch_spotify_featured_collections,
+    from services.collections import (
+        fetch_featured_collection_detail,
+        fetch_featured_collections,
     )
     from youtube_service import (
         clear_all_caches as clear_youtube_caches,
@@ -130,7 +130,7 @@ except ImportError:
         normalize_cookie_header,
         poll_youtube_device_login,
         refresh_youtube_oauth_token,
-        resolve_spotify_track_to_youtube,
+        resolve_external_track_to_youtube,
         search_youtube,
         set_yt_shared_http_client,
         start_youtube_device_login,
@@ -1316,8 +1316,9 @@ async def api_playlist(
         raise HTTPException(status_code=502, detail=f"Playlist load failed: {exc}") from exc
 
 
-class ResolveSpotifyTrackBody(BaseModel):
-    spotify_track_id: str
+class ResolveExternalTrackBody(BaseModel):
+    source_id: Optional[str] = None
+    spotify_track_id: Optional[str] = None
     title: str
     artist: str = ""
     duration: float = 0.0
@@ -1332,14 +1333,11 @@ async def api_home_collections(
 ) -> dict:
     effective_refresh = bool(refresh and _allow_force_refresh(request, "collections"))
     try:
-        sp_collections = await fetch_spotify_featured_collections(
+        collections = await fetch_featured_collections(
             limit=limit,
             force_refresh=effective_refresh,
         )
-        if sp_collections:
-            return {"collections": sp_collections, "source": "spotify"}
-        collections = await fetch_home_collections(limit=limit, force_refresh=effective_refresh)
-        return {"collections": collections, "source": "youtube_fallback"}
+        return {"collections": collections, "source": "deezer_ytm"}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Collections failed: {exc}") from exc
 
@@ -1347,9 +1345,7 @@ async def api_home_collections(
 @protected_router.get("/collections/{playlist_id}")
 async def api_collection_detail(playlist_id: str) -> dict:
     try:
-        if playlist_id.startswith("sp_"):
-            return await fetch_spotify_collection_detail(playlist_id)
-        return await fetch_collection_detail(playlist_id)
+        return await fetch_featured_collection_detail(playlist_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -1359,11 +1355,15 @@ async def api_collection_detail(playlist_id: str) -> dict:
 @protected_router.post("/stream/resolve")
 async def api_stream_resolve(
     request: Request,
-    body: ResolveSpotifyTrackBody,
+    body: ResolveExternalTrackBody,
 ) -> dict:
-    """Maps a Spotify track to YouTube video_id (permanent SQLite cache) and optionally returns direct stream info."""
-    yt_vid = await resolve_spotify_track_to_youtube(
-        spotify_track_id=body.spotify_track_id,
+    """Maps a Deezer (dz_track_...) or external track to YouTube video_id (permanent SQLite track_mappings) and returns stream info."""
+    src_id = (body.source_id or body.spotify_track_id or "").strip()
+    if not src_id:
+        raise HTTPException(status_code=400, detail="Thiếu source_id")
+
+    yt_vid = await resolve_external_track_to_youtube(
+        source_id=src_id,
         title=body.title,
         artist=body.artist,
         duration=body.duration,
@@ -1385,7 +1385,7 @@ async def api_stream_resolve(
         pass
 
     return {
-        "spotify_track_id": body.spotify_track_id,
+        "source_id": src_id,
         "youtube_video_id": yt_vid,
         "videoID": yt_vid,
         "stream_url": stream_url,

@@ -3896,39 +3896,38 @@ async def fetch_home_collections(limit: int = 12, force_refresh: bool = False) -
     return result[:limit]
 
 
-_spotify_resolve_cache: TTLCache[str] = TTLCache(max_entries=1000)
-_spotify_resolve_sf = SingleFlight()
+_external_resolve_cache: TTLCache[str] = TTLCache(max_entries=1000)
+_external_resolve_sf = SingleFlight()
 
 
-async def resolve_spotify_track_to_youtube(
-    spotify_track_id: str,
+async def resolve_external_track_to_youtube(
+    source_id: str,
     title: str,
     artist: str = "",
     duration: float = 0.0,
 ) -> Optional[str]:
     """
-    Maps a Spotify track to the closest matching YouTube video_id via InnerTube search.
-    Persists mapping permanently in SQLite so repeat plays resolve in 0ms.
+    Maps an external track (Deezer `dz_track_...` or Spotify `sp_...`) to the closest matching
+    YouTube video_id via InnerTube search (`"{title} {artist} official audio"`), filtering out Shorts (< 60s).
+    Persists mapping permanently in SQLite `track_mappings` so repeat plays resolve in 0ms.
     """
-    sp_id = (spotify_track_id or "").strip()
-    if sp_id.startswith("sp_"):
-        sp_id = sp_id[3:]
-    if not sp_id:
+    clean_source_id = (source_id or "").strip()
+    if not clean_source_id:
         return None
 
     # Layer 1: RAM cache
-    mem = _spotify_resolve_cache.get(sp_id)
+    mem = _external_resolve_cache.get(clean_source_id)
     if mem:
         return mem
 
-    # Layer 2: Permanent SQLite cache
-    persisted = await asyncio.to_thread(persistent_cache.get_spotify_youtube_id, sp_id)
+    # Layer 2: Permanent SQLite `track_mappings` cache
+    persisted = await asyncio.to_thread(persistent_cache.get_track_mapping, clean_source_id)
     if persisted:
-        _spotify_resolve_cache.set(sp_id, persisted, 24 * 60 * 60)
+        _external_resolve_cache.set(clean_source_id, persisted, 24 * 60 * 60)
         return persisted
 
     async def _resolve() -> Optional[str]:
-        query = f"{title} {artist} audio".strip()
+        query = f"{title} {artist} official audio".strip()
         try:
             candidates = await search_youtube(query)
         except Exception:
@@ -3950,7 +3949,8 @@ async def resolve_spotify_track_to_youtube(
             if not vid:
                 continue
             cand_dur = float(cand.get("duration") or 0.0)
-            if 0 < cand_dur < 45:
+            # Filter out YouTube Shorts (< 60s)
+            if 0 < cand_dur < 60:
                 continue
             score = 10.0 - idx * 1.2
             if target_dur > 20 and cand_dur > 20:
@@ -3969,11 +3969,21 @@ async def resolve_spotify_track_to_youtube(
                 best_vid = vid
 
         if best_vid:
-            _spotify_resolve_cache.set(sp_id, best_vid, 24 * 60 * 60)
-            await asyncio.to_thread(persistent_cache.set_spotify_youtube_id, sp_id, best_vid)
+            _external_resolve_cache.set(clean_source_id, best_vid, 24 * 60 * 60)
+            await asyncio.to_thread(persistent_cache.set_track_mapping, clean_source_id, best_vid)
         return best_vid
 
-    return await _spotify_resolve_sf.do(sp_id, _resolve)
+    return await _external_resolve_sf.do(clean_source_id, _resolve)
+
+
+async def resolve_spotify_track_to_youtube(
+    spotify_track_id: str,
+    title: str,
+    artist: str = "",
+    duration: float = 0.0,
+) -> Optional[str]:
+    sp_key = spotify_track_id if spotify_track_id.startswith("sp_") else f"sp_{spotify_track_id}"
+    return await resolve_external_track_to_youtube(sp_key, title, artist, duration)
 
 
 async def fetch_collection_detail(playlist_id: str) -> dict:

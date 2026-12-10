@@ -168,6 +168,15 @@ class PersistentSQLiteCache:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS track_mappings (
+                    source_id TEXT PRIMARY KEY,
+                    youtube_video_id TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                )
+                """
+            )
             conn.commit()
             self._conn = conn
         return self._conn
@@ -355,6 +364,42 @@ class PersistentSQLiteCache:
                 conn.commit()
             except Exception as exc:
                 logger.debug("SQLite delete_stream_cache error: %s", exc)
+
+    def get_track_mapping(self, source_id: str) -> Optional[str]:
+        if not source_id:
+            return None
+        with self._lock:
+            try:
+                conn = self._get_conn()
+                row = conn.execute(
+                    "SELECT youtube_video_id FROM track_mappings WHERE source_id = ?",
+                    (source_id,),
+                ).fetchone()
+                return str(row[0]) if row and row[0] else None
+            except Exception as exc:
+                logger.debug("SQLite get_track_mapping error: %s", exc)
+                return None
+
+    def set_track_mapping(self, source_id: str, youtube_video_id: str) -> None:
+        if not source_id or not youtube_video_id:
+            return
+        now_int = int(time.time())
+        with self._lock:
+            try:
+                conn = self._get_conn()
+                conn.execute(
+                    """
+                    INSERT INTO track_mappings (source_id, youtube_video_id, created_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(source_id) DO UPDATE SET
+                        youtube_video_id = excluded.youtube_video_id,
+                        created_at = excluded.created_at
+                    """,
+                    (source_id, youtube_video_id, now_int),
+                )
+                conn.commit()
+            except Exception as exc:
+                logger.debug("SQLite set_track_mapping error: %s", exc)
 
     def get_spotify_youtube_id(self, spotify_track_id: str) -> Optional[str]:
         if not spotify_track_id:
