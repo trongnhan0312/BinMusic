@@ -8,7 +8,7 @@ interface QueueDrawerProps {
   onClose: () => void;
 }
 
-export const QueueDrawer: React.FC<QueueDrawerProps> = ({ isOpen, onClose }) => {
+export const QueueDrawer: React.FC<QueueDrawerProps> = React.memo(({ isOpen, onClose }) => {
   const {
     queue,
     currentIndex,
@@ -216,4 +216,4 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = ({ isOpen, onClose }) => 
       </div>
     </div>
   );
-};
+});

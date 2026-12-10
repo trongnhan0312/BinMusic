@@ -37,10 +37,16 @@ export function detectNetworkQuality(): AudioQuality {
   if (eff === 'slow-2g' || eff === '2g' || eff === '3g') {
     return 'saver';
   }
-  if (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.5) {
+  if (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 2.0) {
     return 'saver';
   }
   return 'high';
+}
+
+export function shouldUseFastStartSaverQuality(mode: AudioQualityMode): boolean {
+  if (mode === 'saver') return true;
+  if (mode === 'high') return false;
+  return detectNetworkQuality() === 'saver';
 }
 
 export function getStoredAudioQualityMode(): AudioQualityMode {
@@ -150,15 +156,28 @@ export function clearPersistedPlaybackState(): void {
   }
 }
 
-export function resetAudioElement(audio: HTMLAudioElement | null): void {
+export function resetAudioElement(
+  audio: HTMLAudioElement | null,
+  preloadMode: '' | 'none' | 'metadata' | 'auto' = 'metadata'
+): void {
   if (!audio) return;
   try {
     audio.pause();
+    audio.src = '';
     audio.removeAttribute('src');
+    audio.preload = preloadMode;
     audio.load();
   } catch {
     // ignore
   }
+}
+
+/**
+ * Aggressively releases an idle/secondary HTMLAudioElement so iOS Safari frees its
+ * hardware audio decoder immediately before loading the next track.
+ */
+export function releaseInactiveAudioDeck(deck: HTMLAudioElement | null): void {
+  resetAudioElement(deck, 'metadata');
 }
 
 export interface PlaybackErrorState {

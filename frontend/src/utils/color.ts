@@ -17,6 +17,65 @@ const FALLBACK_PALETTES: Array<[[number, number, number], [number, number, numbe
 ];
 
 const _colorCache = new Map<string, ArtworkColorPalette>();
+const COLOR_STORAGE_KEY = 'binmusic_artwork_colors_v1';
+const COLOR_STORAGE_MAX = 200;
+let _storageLoaded = false;
+
+function loadColorCacheFromStorage(): void {
+  if (_storageLoaded || typeof localStorage === 'undefined') return;
+  _storageLoaded = true;
+  try {
+    const raw = localStorage.getItem(COLOR_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<
+      string,
+      [[number, number, number], [number, number, number]]
+    >;
+    if (!parsed || typeof parsed !== 'object') return;
+    for (const [vid, pair] of Object.entries(parsed)) {
+      if (
+        Array.isArray(pair) &&
+        pair.length === 2 &&
+        Array.isArray(pair[0]) &&
+        pair[0].length === 3 &&
+        Array.isArray(pair[1]) &&
+        pair[1].length === 3
+      ) {
+        _colorCache.set(vid, toPalette(pair[0], pair[1]));
+      }
+    }
+  } catch {
+    // ignore storage read errors
+  }
+}
+
+function persistColorToStorage(videoID: string, palette: ArtworkColorPalette): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const entries = Array.from(_colorCache.entries());
+    const trimmed =
+      entries.length > COLOR_STORAGE_MAX
+        ? entries.slice(entries.length - COLOR_STORAGE_MAX)
+        : entries;
+    if (entries.length > COLOR_STORAGE_MAX) {
+      _colorCache.clear();
+      for (const [k, v] of trimmed) _colorCache.set(k, v);
+    }
+    const serialized: Record<string, [[number, number, number], [number, number, number]]> = {};
+    for (const [k, v] of trimmed) {
+      serialized[k] = [v.primary, v.secondary];
+    }
+    serialized[videoID] = [palette.primary, palette.secondary];
+    localStorage.setItem(COLOR_STORAGE_KEY, JSON.stringify(serialized));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function getCachedArtworkPalette(videoID: string): ArtworkColorPalette | null {
+  loadColorCacheFromStorage();
+  return _colorCache.get(videoID) ?? null;
+}
 
 function toPalette(
   primary: [number, number, number],
@@ -97,6 +156,7 @@ export async function extractArtworkColors(
   imageUrl: string,
   videoID: string
 ): Promise<ArtworkColorPalette> {
+  loadColorCacheFromStorage();
   const cached = _colorCache.get(videoID);
   if (cached) return cached;
 
@@ -112,6 +172,7 @@ export async function extractArtworkColors(
 
     const finish = (palette: ArtworkColorPalette) => {
       _colorCache.set(videoID, palette);
+      persistColorToStorage(videoID, palette);
       resolve(palette);
     };
 

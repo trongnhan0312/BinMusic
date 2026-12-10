@@ -1,29 +1,36 @@
 import React from 'react';
 import { Loader2, Pause, Play, SkipForward } from 'lucide-react';
-import { usePlayer } from '../context/PlayerContext';
+import { usePlayer, usePlayerProgress } from '../context/PlayerContext';
 import { getThumbnailFallback } from '../utils/time';
 
 interface MiniPlayerBarProps {
   onOpenFullPlayer: () => void;
 }
 
-export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = ({ onOpenFullPlayer }) => {
+const MiniProgressBar: React.FC<{ fallbackDuration: number }> = React.memo(({ fallbackDuration }) => {
+  const { currentTime, duration } = usePlayerProgress();
+  const effDuration = duration > 0 ? duration : fallbackDuration;
+  const progressPct =
+    effDuration > 0 ? Math.min(100, Math.max(0, (currentTime / effDuration) * 100)) : 0;
+
+  return (
+    <div className="mini-progress-track">
+      <div className="mini-progress-fill" style={{ width: `${progressPct}%` }} />
+    </div>
+  );
+});
+
+export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenFullPlayer }) => {
   const {
     currentTrack,
     isPlaying,
     isLoading,
     isBuffering,
-    currentTime,
-    duration,
     togglePlayPause,
     nextTrack,
   } = usePlayer();
 
   if (!currentTrack) return null;
-
-  const effDuration = duration > 0 ? duration : currentTrack.duration;
-  const progressPct =
-    effDuration > 0 ? Math.min(100, Math.max(0, (currentTime / effDuration) * 100)) : 0;
 
   return (
     <div
@@ -80,9 +87,7 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = ({ onOpenFullPlayer }
         </div>
       </div>
 
-      <div className="mini-progress-track">
-        <div className="mini-progress-fill" style={{ width: `${progressPct}%` }} />
-      </div>
+      <MiniProgressBar fallbackDuration={currentTrack.duration} />
     </div>
   );
-};
+});

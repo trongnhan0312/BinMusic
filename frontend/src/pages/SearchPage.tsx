@@ -83,7 +83,7 @@ function pickedItemToTrack(item: PickedSearchItem): Track {
   };
 }
 
-export const SearchPage: React.FC<SearchPageProps> = ({ onOpenTrackActions }) => {
+export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackActions }) => {
   const { currentTrack, isPlaying, playSingleTrackWithRadio } = usePlayer();
 
   const [query, setQuery] = useState('');
@@ -568,4 +568,4 @@ export const SearchPage: React.FC<SearchPageProps> = ({ onOpenTrackActions }) =>
       )}
     </div>
   );
-};
+});

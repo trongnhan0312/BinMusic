@@ -57,7 +57,7 @@ function rotateSectionsByStep(
   });
 }
 
-export const HomePage: React.FC<HomePageProps> = ({
+export const HomePage: React.FC<HomePageProps> = React.memo(({
   authRevision,
   isYoutubeLoggedIn,
   youtubeAccountName,
@@ -578,4 +578,4 @@ export const HomePage: React.FC<HomePageProps> = ({
       )}
     </div>
   );
-};
+});

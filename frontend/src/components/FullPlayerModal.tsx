@@ -21,11 +21,12 @@ import {
   SkipForward,
 } from 'lucide-react';
 import { useOffline } from '../context/OfflineContext';
-import { usePlayer } from '../context/PlayerContext';
+import { usePlayer, usePlayerProgress } from '../context/PlayerContext';
 import { Track } from '../types/music';
 import {
   ArtworkColorPalette,
   extractArtworkColors,
+  getCachedArtworkPalette,
   getFallbackArtworkPalette,
 } from '../utils/color';
 import { formatTime, getThumbnailFallback } from '../utils/time';
@@ -41,7 +42,105 @@ interface FullPlayerModalProps {
 
 const SPEEDS = [0.75, 1.0, 1.25, 1.5, 2.0];
 
-export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
+const FullPlayerSeekSection: React.FC<{
+  fallbackDuration: number;
+  onSeek: (seconds: number) => void;
+}> = React.memo(({ fallbackDuration, onSeek }) => {
+  const { currentTime, duration } = usePlayerProgress();
+  const [isDragging, setIsDragging] = useState(false);
+  const [dragTime, setDragTime] = useState(0);
+  const seekTrackRef = useRef<HTMLDivElement | null>(null);
+
+  const effDuration = duration > 0 ? duration : fallbackDuration;
+  const displayedTime = isDragging ? dragTime : currentTime;
+  const progressPct =
+    effDuration > 0 ? Math.min(100, Math.max(0, (displayedTime / effDuration) * 100)) : 0;
+
+  useEffect(() => {
+    if (!isDragging) {
+      setDragTime(currentTime);
+    }
+  }, [currentTime, isDragging]);
+
+  const computeSeekTime = (clientX: number) => {
+    const el = seekTrackRef.current;
+    if (!el || effDuration <= 0) return 0;
+    const rect = el.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(rect.width, 1)));
+    return ratio * effDuration;
+  };
+
+  const handleSeekPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (effDuration <= 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setIsDragging(true);
+    setDragTime(computeSeekTime(e.clientX));
+  };
+
+  const handleSeekPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isDragging || effDuration <= 0) return;
+    setDragTime(computeSeekTime(e.clientX));
+  };
+
+  const handleSeekPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isDragging) return;
+    const target = computeSeekTime(e.clientX);
+    setDragTime(target);
+    onSeek(target);
+    setIsDragging(false);
+  };
+
+  return (
+    <div className="fp-seek-section">
+      <div
+        ref={seekTrackRef}
+        className={`fp-seek-hit ${isDragging ? 'is-dragging' : ''}`}
+        onPointerDown={handleSeekPointerDown}
+        onPointerMove={handleSeekPointerMove}
+        onPointerUp={handleSeekPointerUp}
+        onPointerCancel={handleSeekPointerUp}
+      >
+        <div className="fp-seek-rail">
+          <div className="fp-seek-fill" style={{ width: `${progressPct}%` }} />
+        </div>
+        <div className="fp-seek-thumb" style={{ left: `${progressPct}%` }} />
+      </div>
+
+      <div className="fp-time-row">
+        <span>{formatTime(displayedTime)}</span>
+        <span>{effDuration > 0 ? formatTime(effDuration) : '--:--'}</span>
+      </div>
+    </div>
+  );
+});
+
+const FullPlayerLyricsSection: React.FC<{
+  track: Track;
+  isPlaying: boolean;
+  isActivePage: boolean;
+  isAudioLoading: boolean;
+  getAudioElement: () => HTMLAudioElement | null;
+  onSeek: (seconds: number) => void;
+}> = React.memo(({ track, isPlaying, isActivePage, isAudioLoading, getAudioElement, onSeek }) => {
+  const { currentTime, duration } = usePlayerProgress();
+  return (
+    <LyricsPanel
+      track={track}
+      currentTime={currentTime}
+      isPlaying={isPlaying}
+      isActivePage={isActivePage}
+      isAudioLoading={isAudioLoading}
+      audioDuration={duration}
+      getExactCurrentTime={() => {
+        const audio = getAudioElement();
+        return audio && Number.isFinite(audio.currentTime) ? audio.currentTime : currentTime;
+      }}
+      onSeek={onSeek}
+    />
+  );
+});
+
+export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
   isOpen,
   onClose,
   onOpenQueue,
@@ -53,7 +152,6 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     isPlaying,
     isLoading,
     isBuffering,
-    currentTime,
     duration,
     isShuffle,
     repeatMode,
@@ -84,18 +182,16 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   const { isDownloaded, isDownloading, downloadTrack, removeDownload } = useOffline();
 
   const [centerPage, setCenterPage] = useState<0 | 1>(0);
-  const [isDragging, setIsDragging] = useState(false);
-  const [dragTime, setDragTime] = useState(0);
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const [showSleepMenu, setShowSleepMenu] = useState(false);
   const [sheetDragY, setSheetDragY] = useState(0);
-  const [artworkPalette, setArtworkPalette] = useState<ArtworkColorPalette>(() =>
-    getFallbackArtworkPalette(currentTrack?.videoID ?? 'binmusic')
-  );
+  const [artworkPalette, setArtworkPalette] = useState<ArtworkColorPalette>(() => {
+    const vid = currentTrack?.videoID ?? 'binmusic';
+    return getCachedArtworkPalette(vid) ?? getFallbackArtworkPalette(vid);
+  });
   const sheetTouchStartY = useRef<number | null>(null);
 
   const pagerRef = useRef<HTMLDivElement | null>(null);
-  const seekTrackRef = useRef<HTMLDivElement | null>(null);
   const vinylWrapperRef = useRef<HTMLDivElement | null>(null);
   const ambientAuraRef = useRef<HTMLDivElement | null>(null);
   const visualizerCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -103,33 +199,53 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 
   paletteRef.current = artworkPalette;
 
-  // Extract dominant & secondary colors from current track thumbnail (<5ms via 16x16 canvas)
+  // Deferred asynchronous artwork color extraction (150ms delay + idle callback) with RAM/localStorage cache
   useEffect(() => {
     if (!currentTrack) return;
     let active = true;
     const vid = currentTrack.videoID;
+    const cached = getCachedArtworkPalette(vid);
+    if (cached) {
+      setArtworkPalette(cached);
+      return;
+    }
+
     const url = getThumbnailFallback(vid, currentTrack.thumbnailURL);
     setArtworkPalette(getFallbackArtworkPalette(vid));
-    extractArtworkColors(url, vid).then((palette) => {
-      if (active) {
-        setArtworkPalette(palette);
+
+    let idleId: number | null = null;
+    const timerId = window.setTimeout(() => {
+      const runExtract = () => {
+        extractArtworkColors(url, vid).then((palette) => {
+          if (active) {
+            setArtworkPalette(palette);
+          }
+        });
+      };
+      const ric = (
+        window as Window & {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        }
+      ).requestIdleCallback;
+      if (typeof ric === 'function') {
+        idleId = ric(runExtract, { timeout: 400 });
+      } else {
+        runExtract();
       }
-    });
+    }, 150);
+
     return () => {
       active = false;
+      window.clearTimeout(timerId);
+      const cic = (window as Window & { cancelIdleCallback?: (id: number) => void })
+        .cancelIdleCallback;
+      if (idleId !== null && typeof cic === 'function') {
+        cic(idleId);
+      }
     };
   }, [currentTrack?.videoID, currentTrack?.thumbnailURL]);
 
   const effDuration = duration > 0 ? duration : currentTrack?.duration ?? 0;
-  const displayedTime = isDragging ? dragTime : currentTime;
-  const progressPct =
-    effDuration > 0 ? Math.min(100, Math.max(0, (displayedTime / effDuration) * 100)) : 0;
-
-  useEffect(() => {
-    if (!isDragging) {
-      setDragTime(currentTime);
-    }
-  }, [currentTime, isDragging]);
 
   useEffect(() => {
     if (!isOpen) {
@@ -140,11 +256,12 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   }, [isOpen]);
 
   // Real-time Audio Visualizer (Radial Spectrum + Bass Shockwave Rings + True Kick Beat Pulse)
+  // Paused automatically while buffering/loading so iOS Safari devotes 100% CPU/GPU to audio decode & cover render.
   useEffect(() => {
     const wrapper = vinylWrapperRef.current;
     const aura = ambientAuraRef.current;
     const canvas = visualizerCanvasRef.current;
-    const activePlayback = isOpen && isPlaying && !isBuffering;
+    const activePlayback = isOpen && isPlaying && !isBuffering && !isLoading;
 
     const clearCanvas = () => {
       if (!canvas) return;
@@ -153,14 +270,12 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     };
 
     if (!activePlayback) {
-      const [pr, pg, pb] = paletteRef.current.primary;
       if (wrapper) {
-        wrapper.style.transform = 'scale(1)';
-        wrapper.style.filter = `drop-shadow(0 16px 26px rgba(${pr}, ${pg}, ${pb}, 0.22))`;
+        wrapper.style.transform = 'translate3d(0, 0, 0) scale(1)';
       }
       if (aura) {
-        aura.style.opacity = '0.42';
-        aura.style.transform = 'scale(1)';
+        aura.style.opacity = '0.52';
+        aura.style.transform = 'translate3d(0, 0, 0) scale(1)';
       }
       clearCanvas();
       return;
@@ -297,21 +412,18 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
       const [pr, pg, pb] = paletteRef.current.primary;
       const [sr, sg, sb] = paletteRef.current.secondary;
 
-      // Apply beat pulse to the entire Thumbnail + Vinyl wrapper (scale 1.00 -> 1.10)
-      const scale = 1 + pulseIntensity * 0.1;
-      const glowBlur = (20 + pulseIntensity * 32).toFixed(1);
-      const glowAlpha = (0.2 + pulseIntensity * 0.5).toFixed(3);
+      // Apply GPU compositor-only beat pulse (no per-frame drop-shadow filter repaints on iOS Safari)
+      const scale = 1 + pulseIntensity * 0.085;
 
       if (vinylWrapperRef.current) {
-        vinylWrapperRef.current.style.transform = `scale(${scale.toFixed(4)})`;
-        vinylWrapperRef.current.style.filter = `drop-shadow(0 14px ${glowBlur}px rgba(${pr}, ${pg}, ${pb}, ${glowAlpha}))`;
+        vinylWrapperRef.current.style.transform = `translate3d(0, 0, 0) scale(${scale.toFixed(4)})`;
       }
 
       if (ambientAuraRef.current) {
-        const auraOpacity = (0.42 + pulseIntensity * 0.34).toFixed(3);
-        const auraScale = (1 + pulseIntensity * 0.16).toFixed(4);
+        const auraOpacity = (0.52 + pulseIntensity * 0.3).toFixed(3);
+        const auraScale = (1 + pulseIntensity * 0.12).toFixed(4);
         ambientAuraRef.current.style.opacity = auraOpacity;
-        ambientAuraRef.current.style.transform = `scale(${auraScale})`;
+        ambientAuraRef.current.style.transform = `translate3d(0, 0, 0) scale(${auraScale})`;
       }
 
       // Draw live radial frequency spectrum + expanding bass shockwave rings on Canvas
@@ -396,17 +508,15 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
         window.cancelAnimationFrame(rafId);
       }
       clearCanvas();
-      const [pr, pg, pb] = paletteRef.current.primary;
       if (vinylWrapperRef.current) {
-        vinylWrapperRef.current.style.transform = 'scale(1)';
-        vinylWrapperRef.current.style.filter = `drop-shadow(0 16px 26px rgba(${pr}, ${pg}, ${pb}, 0.22))`;
+        vinylWrapperRef.current.style.transform = 'translate3d(0, 0, 0) scale(1)';
       }
       if (ambientAuraRef.current) {
-        ambientAuraRef.current.style.opacity = '0.42';
-        ambientAuraRef.current.style.transform = 'scale(1)';
+        ambientAuraRef.current.style.opacity = '0.52';
+        ambientAuraRef.current.style.transform = 'translate3d(0, 0, 0) scale(1)';
       }
     };
-  }, [isOpen, isPlaying, isBuffering, getAnalyserNode]);
+  }, [isOpen, isPlaying, isBuffering, isLoading, getAnalyserNode]);
 
   if (!isOpen || !currentTrack) return null;
 
@@ -451,34 +561,6 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     }
   };
 
-  const computeSeekTime = (clientX: number) => {
-    const el = seekTrackRef.current;
-    if (!el || effDuration <= 0) return 0;
-    const rect = el.getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(rect.width, 1)));
-    return ratio * effDuration;
-  };
-
-  const handleSeekPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (effDuration <= 0) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setIsDragging(true);
-    setDragTime(computeSeekTime(e.clientX));
-  };
-
-  const handleSeekPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isDragging || effDuration <= 0) return;
-    setDragTime(computeSeekTime(e.clientX));
-  };
-
-  const handleSeekPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isDragging) return;
-    const target = computeSeekTime(e.clientX);
-    setDragTime(target);
-    seek(target);
-    setIsDragging(false);
-  };
-
   const handleDownloadToggle = async () => {
     if (isDownloading(currentTrack.videoID)) return;
     if (isDownloaded(currentTrack.videoID)) {
@@ -517,6 +599,9 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
         : 'Tắt mix';
 
   const formatSpeed = (rate: number) => `${Number.isInteger(rate) ? rate.toFixed(0) : rate}x`;
+  const [pr, pg, pb] = artworkPalette.primary;
+  const [sr, sg, sb] = artworkPalette.secondary;
+  const ambientGlowBackground = `radial-gradient(ellipse 74% 64% at 50% 34%, rgba(${pr}, ${pg}, ${pb}, 0.58) 0%, rgba(${sr}, ${sg}, ${sb}, 0.34) 45%, rgba(${pr}, ${pg}, ${pb}, 0.12) 75%, rgba(10, 11, 12, 0) 100%)`;
 
   return (
     <div
@@ -528,14 +613,13 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
         transition: sheetDragY > 0 ? 'none' : 'transform 0.25s cubic-bezier(0.22, 1, 0.36, 1)',
       }}
     >
-      {/* Full-Screen Ambient Blurred Background + Artwork-Matched Ambient Aura (z-index: 0, no clipping) */}
+      {/* Zero-blur hardware-composited multi-stop radial-gradient Ambient Glow */}
       <div className="full-player-bg" aria-hidden="true">
-        <img src={thumbUrl} alt="" className="full-player-bg-img" />
         <div
           ref={ambientAuraRef}
           className="fp-ambient-aura"
           style={{
-            background: `radial-gradient(ellipse 68% 62% at 50% 42%, ${artworkPalette.primaryRgb} 0%, ${artworkPalette.secondaryRgb} 42%, transparent 78%)`,
+            background: ambientGlowBackground,
           }}
         />
         <div className="full-player-bg-scrim" />
@@ -606,14 +690,15 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               />
               <div
                 ref={vinylWrapperRef}
-                className={`vinyl-artwork-wrapper ${isPlaying && !isBuffering ? 'is-playing' : ''}`}
+                className={`vinyl-artwork-wrapper ${isPlaying && !isBuffering && !isLoading ? 'is-playing' : ''}`}
               >
                 <div className="vinyl-cover-box">
                   <div className="vinyl-disc-slot" aria-hidden="true">
                     <div
                       className="vinyl-disc"
                       style={{
-                        animationPlayState: isPlaying && !isBuffering ? 'running' : 'paused',
+                        animationPlayState:
+                          isPlaying && !isBuffering && !isLoading ? 'running' : 'paused',
                       }}
                     >
                       <div className="vinyl-sheen" />
@@ -629,19 +714,12 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
             </div>
 
             <div className="fp-page fp-page-lyrics">
-              <LyricsPanel
+              <FullPlayerLyricsSection
                 track={currentTrack}
-                currentTime={currentTime}
                 isPlaying={isPlaying}
                 isActivePage={centerPage === 1}
                 isAudioLoading={isLoading || isBuffering}
-                audioDuration={duration}
-                getExactCurrentTime={() => {
-                  const audio = getAudioElement();
-                  return audio && Number.isFinite(audio.currentTime)
-                    ? audio.currentTime
-                    : currentTime;
-                }}
+                getAudioElement={getAudioElement}
                 onSeek={seek}
               />
             </div>
@@ -672,27 +750,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
           <p className="fp-track-artist">{currentTrack.channelName}</p>
         </div>
 
-        {/* Spotify Interactive Seek Bar */}
-        <div className="fp-seek-section">
-          <div
-            ref={seekTrackRef}
-            className={`fp-seek-hit ${isDragging ? 'is-dragging' : ''}`}
-            onPointerDown={handleSeekPointerDown}
-            onPointerMove={handleSeekPointerMove}
-            onPointerUp={handleSeekPointerUp}
-            onPointerCancel={handleSeekPointerUp}
-          >
-            <div className="fp-seek-rail">
-              <div className="fp-seek-fill" style={{ width: `${progressPct}%` }} />
-            </div>
-            <div className="fp-seek-thumb" style={{ left: `${progressPct}%` }} />
-          </div>
-
-          <div className="fp-time-row">
-            <span>{formatTime(displayedTime)}</span>
-            <span>{effDuration > 0 ? formatTime(effDuration) : '--:--'}</span>
-          </div>
-        </div>
+        {/* Spotify Interactive Seek Bar (isolated high-frequency progress subscriber) */}
+        <FullPlayerSeekSection fallbackDuration={currentTrack.duration} onSeek={seek} />
 
         {/* Transport Controls: Prev / -15s / Play-Pause / +15s / Next */}
         <div className="fp-transport">
@@ -708,7 +767,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
           <button
             type="button"
             className="fp-transport-btn fp-skip15-btn"
-            onClick={() => seek(currentTime - 15)}
+            onClick={() => seek((getAudioElement()?.currentTime ?? 0) - 15)}
             disabled={effDuration <= 0}
             aria-label="Lùi 15 giây"
           >
@@ -734,7 +793,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
           <button
             type="button"
             className="fp-transport-btn fp-skip15-btn"
-            onClick={() => seek(currentTime + 15)}
+            onClick={() => seek((getAudioElement()?.currentTime ?? 0) + 15)}
             disabled={effDuration <= 0}
             aria-label="Tua tới 15 giây"
           >
@@ -756,7 +815,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
         <div className="fp-secondary-row">
           <button
             type="button"
-            className={`fp-pill-btn lg-pill ${isShuffle ? 'is-active lg-active' : ''}`}
+            className={`fp-pill-btn ${isShuffle ? 'is-active' : ''}`}
             onClick={toggleShuffle}
           >
             <Shuffle size={13} className="shrink-0" />
@@ -765,7 +824,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 
           <button
             type="button"
-            className={`fp-pill-btn lg-pill ${repeatMode !== 'off' ? 'is-active lg-active' : ''}`}
+            className={`fp-pill-btn ${repeatMode !== 'off' ? 'is-active' : ''}`}
             onClick={cycleRepeatMode}
           >
             {repeatMode === 'one' ? (
@@ -778,7 +837,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 
           <button
             type="button"
-            className={`fp-pill-btn lg-pill ${transitionMode !== 'off' ? 'is-active lg-active' : ''}`}
+            className={`fp-pill-btn ${transitionMode !== 'off' ? 'is-active' : ''}`}
             onClick={() => {
               const nextMode =
                 transitionMode === 'automix'
@@ -803,7 +862,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 
           <button
             type="button"
-            className={`fp-pill-btn lg-pill ${audioQuality === 'saver' ? 'is-active lg-active' : ''}`}
+            className={`fp-pill-btn ${audioQuality === 'saver' ? 'is-active' : ''}`}
             onClick={() => {
               const nextMode =
                 qualityMode === 'auto' ? 'high' : qualityMode === 'high' ? 'saver' : 'auto';
@@ -937,4 +996,4 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
       </div>
     </div>
   );
-};
+});

@@ -13,7 +13,7 @@ interface TrackRowProps {
   trailing?: React.ReactNode;
 }
 
-export const TrackRow: React.FC<TrackRowProps> = ({
+export const TrackRow: React.FC<TrackRowProps> = React.memo(({
   track,
   isCurrentTrack = false,
   isPlaying = false,
@@ -80,4 +80,4 @@ export const TrackRow: React.FC<TrackRowProps> = ({
       )}
     </div>
   );
-};
+});

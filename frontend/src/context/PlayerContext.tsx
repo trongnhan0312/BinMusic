@@ -1,4 +1,12 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   abortPendingPrefetches,
   fetchRadioTracks,
@@ -29,15 +37,22 @@ import {
   isIOSHardwareVolumeLocked,
   loadPersistedPlaybackState,
   prefetchUpcomingQueueTracks,
+  releaseInactiveAudioDeck,
   resetAudioElement,
   savePersistedPlaybackState,
   setStoredAudioQuality,
   setStoredAudioQualityMode,
   setStoredCrossfadeSeconds,
   setStoredTransitionMode,
+  shouldUseFastStartSaverQuality,
 } from '../store/playerStore';
 import { AudioQuality, AudioQualityMode, RepeatMode, Track } from '../types/music';
 import { getThumbnailFallback } from '../utils/time';
+
+interface PlayerProgressValue {
+  currentTime: number;
+  duration: number;
+}
 
 interface PlayerContextValue {
   queue: Track[];
@@ -46,7 +61,6 @@ interface PlayerContextValue {
   isPlaying: boolean;
   isLoading: boolean;
   isBuffering: boolean;
-  currentTime: number;
   duration: number;
   isShuffle: boolean;
   repeatMode: RepeatMode;
@@ -94,6 +108,7 @@ interface PlayerContextValue {
 }
 
 const PlayerContext = createContext<PlayerContextValue | null>(null);
+const PlayerProgressContext = createContext<PlayerProgressValue>({ currentTime: 0, duration: 0 });
 
 export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const initialPersisted = useRef(loadPersistedPlaybackState());
@@ -207,7 +222,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     outroEnergyAvgRef.current = 0;
     outroEnergySamplesRef.current = 0;
     if (nextDeckRef.current) {
-      resetAudioElement(nextDeckRef.current);
+      releaseInactiveAudioDeck(nextDeckRef.current);
       applyDeckGain('next', 0);
     }
   }, [applyDeckGain, cancelFadeRaf]);
@@ -240,7 +255,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   if (!deckARef.current && typeof Audio !== 'undefined') {
     const createDeck = () => {
       const el = new Audio();
-      el.preload = 'auto';
+      // Default to metadata so idle standby deck never competes for iOS hardware decoder or bandwidth
+      el.preload = 'metadata';
       // Do not set crossOrigin by default so direct googlevideo.com streams play on client IP without CORS block.
       // crossOrigin='anonymous' is only applied when falling back to same-origin proxy streams on desktop.
       el.setAttribute('playsinline', 'true');
@@ -589,9 +605,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setDuration(track.duration > 0 ? track.duration : 0);
         authoritativeDurationRef.current = track.duration > 0 ? track.duration : 0;
 
-        // Auto mode: upgrade back to 128k on next track once network is strong & stable
+        // Auto mode: prioritize 48k fast-start on slow mobile networks; upgrade back to 128k when strong & stable
         if (qualityModeRef.current === 'auto') {
-          const netRecommended = detectNetworkQuality();
+          const fastSaver = shouldUseFastStartSaverQuality('auto');
+          const netRecommended = fastSaver ? 'saver' : detectNetworkQuality();
           if (netRecommended === 'saver' && audioQualityRef.current !== 'saver') {
             applyEffectiveQuality('saver');
           } else if (
@@ -626,12 +643,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       persistPlaybackSnapshot(true);
 
       const audio = audioRef.current;
-      // Immediately abort old <audio> stream so 4G bandwidth and backend slots are freed
+      // Immediately release standby deck & abort old <audio> stream so iOS hardware decoder and 4G bandwidth are freed
+      stopAndResetNextDeck();
       if (activeBlobUrlRef.current) {
         URL.revokeObjectURL(activeBlobUrlRef.current);
         activeBlobUrlRef.current = null;
       }
-      resetAudioElement(audio);
+      resetAudioElement(audio, 'auto');
 
       const startAudioSrc = (src: string, mode: 'offline' | 'direct' | 'proxy') => {
         const isOfflineLocal = mode === 'offline';
@@ -655,6 +673,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
         audio.muted = false;
         audio.volume = 1.0;
+        audio.preload = 'auto';
         audio.src = src;
         audio.playbackRate = rateRef.current;
         if (mode === 'proxy') {
@@ -1615,6 +1634,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   deck.pause();
                   applyDeckGain('next', 0);
                   nextDeckModeRef.current = mode;
+                  // Keep standby deck on metadata until active track is playing stably
+                  deck.preload = !isBufferingRef.current && audio.readyState >= 3 ? 'auto' : 'metadata';
                   if (mode === 'proxy' && !corsDisabledRef.current) {
                     deck.crossOrigin = 'anonymous';
                   } else {
@@ -2082,64 +2103,125 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   ]);
 
   const getAudioElement = useCallback(() => audioRef.current, []);
+  const clearError = useCallback(() => setErrorMessage(null), []);
+
+  const playerContextValue = useMemo<PlayerContextValue>(
+    () => ({
+      queue,
+      currentIndex,
+      currentTrack,
+      isPlaying,
+      isLoading,
+      isBuffering,
+      duration,
+      isShuffle,
+      repeatMode,
+      playbackRate,
+      qualityMode,
+      audioQuality,
+      transitionMode,
+      crossfadeSeconds,
+      isRadioMode,
+      isFetchingRadio,
+      sleepTimerRemaining,
+      stopAfterCurrentTrack,
+      errorMessage,
+      playSingleTrackWithRadio,
+      playPlaylist,
+      selectTrackAt,
+      playNext,
+      appendToQueue,
+      moveQueueItem,
+      removeQueueItem,
+      stopAndClear,
+      togglePlayPause,
+      resume,
+      pause,
+      seek,
+      nextTrack,
+      previousTrack,
+      toggleShuffle,
+      cycleRepeatMode,
+      setPlaybackRate,
+      setQualityMode,
+      cycleQualityMode,
+      setAudioQuality,
+      toggleAudioQuality,
+      setTransitionMode,
+      cycleTransitionMode,
+      setCrossfadeSeconds,
+      setSleepTimer,
+      setSleepTimerEndOfTrack,
+      cancelSleepTimer,
+      showAirPlayPicker,
+      getAudioElement,
+      getAnalyserNode,
+      clearError,
+    }),
+    [
+      queue,
+      currentIndex,
+      currentTrack,
+      isPlaying,
+      isLoading,
+      isBuffering,
+      duration,
+      isShuffle,
+      repeatMode,
+      playbackRate,
+      qualityMode,
+      audioQuality,
+      transitionMode,
+      crossfadeSeconds,
+      isRadioMode,
+      isFetchingRadio,
+      sleepTimerRemaining,
+      stopAfterCurrentTrack,
+      errorMessage,
+      playSingleTrackWithRadio,
+      playPlaylist,
+      selectTrackAt,
+      playNext,
+      appendToQueue,
+      moveQueueItem,
+      removeQueueItem,
+      stopAndClear,
+      togglePlayPause,
+      resume,
+      pause,
+      seek,
+      nextTrack,
+      previousTrack,
+      toggleShuffle,
+      cycleRepeatMode,
+      setPlaybackRate,
+      setQualityMode,
+      cycleQualityMode,
+      setAudioQuality,
+      toggleAudioQuality,
+      setTransitionMode,
+      cycleTransitionMode,
+      setCrossfadeSeconds,
+      setSleepTimer,
+      setSleepTimerEndOfTrack,
+      cancelSleepTimer,
+      showAirPlayPicker,
+      getAudioElement,
+      getAnalyserNode,
+      clearError,
+    ]
+  );
+
+  const progressContextValue = useMemo<PlayerProgressValue>(
+    () => ({ currentTime, duration }),
+    [currentTime, duration]
+  );
 
   return (
-    <PlayerContext.Provider
-      value={{
-        queue,
-        currentIndex,
-        currentTrack,
-        isPlaying,
-        isLoading,
-        isBuffering,
-        currentTime,
-        duration,
-        isShuffle,
-        repeatMode,
-        playbackRate,
-        qualityMode,
-        audioQuality,
-        transitionMode,
-        crossfadeSeconds,
-        isRadioMode,
-        isFetchingRadio,
-        sleepTimerRemaining,
-        stopAfterCurrentTrack,
-        errorMessage,
-        playSingleTrackWithRadio,
-        playPlaylist,
-        selectTrackAt,
-        playNext,
-        appendToQueue,
-        moveQueueItem,
-        removeQueueItem,
-        stopAndClear,
-        togglePlayPause,
-        resume,
-        pause,
-        seek,
-        nextTrack,
-        previousTrack,
-        toggleShuffle,
-        cycleRepeatMode,
-        setPlaybackRate,
-        setQualityMode,
-        cycleQualityMode,
-        setAudioQuality,
-        toggleAudioQuality,
-        setTransitionMode,
-        cycleTransitionMode,
-        setCrossfadeSeconds,
-        setSleepTimer,
-        setSleepTimerEndOfTrack,
-        cancelSleepTimer,
-        showAirPlayPicker,
-        getAudioElement,
-        getAnalyserNode,
-        clearError: () => setErrorMessage(null),
-      }}
-    >
-      {children}
+    <PlayerContext.Provider value={playerContextValue}>
+      <PlayerProgressContext.Provider value={progressContextValue}>
+        {children}
+      </PlayerProgressContext.Provider>
     </PlayerContext.Provider>
   );
 };
@@ -2150,4 +2232,8 @@ export function usePlayer(): PlayerContextValue {
     throw new Error('usePlayer must be used within PlayerProvider');
   }
   return ctx;
+}
+
+export function usePlayerProgress(): PlayerProgressValue {
+  return useContext(PlayerProgressContext);
 }
