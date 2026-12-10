@@ -294,14 +294,31 @@ app.add_middleware(
 )
 
 # ---------------------------------------------------------------------------
-# Lightweight Per-IP / Device Rate Limiter (protects Mac mini from bots / floods)
+# Lightweight Per-Device / Per-IP Rate Limiter (protects Mac mini from floods)
 # ---------------------------------------------------------------------------
 
-RATE_LIMIT_MAX_REQUESTS = max(10, int(os.getenv("RATE_LIMIT_PER_MINUTE", "60")))
-BILLING_RATE_LIMIT_MAX_REQUESTS = max(5, int(os.getenv("BILLING_RATE_LIMIT_PER_MINUTE", "10")))
+RATE_LIMIT_MAX_REQUESTS = max(20, int(os.getenv("RATE_LIMIT_PER_MINUTE", "120")))
+SEARCH_RATE_LIMIT_MAX_REQUESTS = max(20, int(os.getenv("SEARCH_RATE_LIMIT_PER_MINUTE", "120")))
+BILLING_RATE_LIMIT_MAX_REQUESTS = max(5, int(os.getenv("BILLING_RATE_LIMIT_PER_MINUTE", "15")))
 RATE_LIMIT_WINDOW_SECONDS = 60.0
-_RATE_LIMITED_PREFIXES = (
+
+_EXEMPT_RATE_LIMIT_PREFIXES = (
+    "/device/heartbeat",
+    "/device/offline",
+    "/admin",
+    "/cover",
+    "/health",
+    "/sponsorblock",
+)
+_STRICT_RATE_LIMITED_PREFIXES = (
+    "/license/activate",
+    "/billing",
+)
+_SEARCH_RATE_LIMITED_PREFIXES = (
     "/search",
+    "/suggest",
+)
+_STREAM_RATE_LIMITED_PREFIXES = (
     "/audio",
     "/stream",
     "/prefetch",
@@ -311,11 +328,8 @@ _RATE_LIMITED_PREFIXES = (
     "/home",
     "/recommendations",
 )
-_STRICT_RATE_LIMITED_PREFIXES = (
-    "/license/activate",
-    "/billing/order",
-)
-_rate_limit_buckets: Dict[str, Deque[float]] = {}
+_search_rate_limit_buckets: Dict[str, Deque[float]] = {}
+_stream_rate_limit_buckets: Dict[str, Deque[float]] = {}
 _strict_rate_limit_buckets: Dict[str, Deque[float]] = {}
 _rate_limit_last_gc = time.monotonic()
 
@@ -334,20 +348,29 @@ def _extract_client_ip(request: Request) -> str:
     return "unknown"
 
 
+def _extract_rate_limit_key(request: Request) -> str:
+    """Identifies client by X-Device-Id first, then CF-Connecting-IP -> X-Forwarded-For -> client.host."""
+    dev_id = sanitize_device_id(request.headers.get("x-device-id"))
+    if dev_id:
+        return f"dev:{dev_id}"
+    return f"ip:{_extract_client_ip(request)}"
+
+
 def _normalize_api_path(path: str) -> str:
     return path[4:] if path.startswith("/api/") else path
 
 
-def _is_rate_limited_path(path: str) -> bool:
+def _classify_rate_limit(path: str) -> Optional[Tuple[int, Dict[str, Deque[float]]]]:
     normalized = _normalize_api_path(path)
-    if normalized == "/api":
-        return False
-    return normalized.startswith(_RATE_LIMITED_PREFIXES)
-
-
-def _is_strict_rate_limited_path(path: str) -> bool:
-    normalized = _normalize_api_path(path)
-    return normalized.startswith(_STRICT_RATE_LIMITED_PREFIXES)
+    if normalized == "/api" or normalized.startswith(_EXEMPT_RATE_LIMIT_PREFIXES):
+        return None
+    if normalized.startswith(_STRICT_RATE_LIMITED_PREFIXES):
+        return (BILLING_RATE_LIMIT_MAX_REQUESTS, _strict_rate_limit_buckets)
+    if normalized.startswith(_SEARCH_RATE_LIMITED_PREFIXES):
+        return (SEARCH_RATE_LIMIT_MAX_REQUESTS, _search_rate_limit_buckets)
+    if normalized.startswith(_STREAM_RATE_LIMITED_PREFIXES):
+        return (RATE_LIMIT_MAX_REQUESTS, _stream_rate_limit_buckets)
+    return None
 
 
 @app.middleware("http")
@@ -378,18 +401,14 @@ async def ip_rate_limit_middleware(request: Request, call_next):
     if request.method in ("OPTIONS", "HEAD"):
         return await call_next(request)
 
-    is_strict = _is_strict_rate_limited_path(request.url.path)
-    is_regular = (not is_strict) and _is_rate_limited_path(request.url.path)
-    if not is_strict and not is_regular:
+    classification = _classify_rate_limit(request.url.path)
+    if classification is None:
         return await call_next(request)
 
+    limit, buckets = classification
     now = time.monotonic()
     cutoff = now - RATE_LIMIT_WINDOW_SECONDS
-    client_ip = _extract_client_ip(request)
-    dev_key = sanitize_device_id(request.headers.get("x-device-id")) or ""
-    rate_key = f"{client_ip}:{dev_key}" if dev_key else client_ip
-    limit = BILLING_RATE_LIMIT_MAX_REQUESTS if is_strict else RATE_LIMIT_MAX_REQUESTS
-    buckets = _strict_rate_limit_buckets if is_strict else _rate_limit_buckets
+    rate_key = _extract_rate_limit_key(request)
 
     bucket = buckets.get(rate_key)
     if bucket is None:
@@ -409,15 +428,30 @@ async def ip_rate_limit_middleware(request: Request, call_next):
 
     bucket.append(now)
 
-    # Periodic GC so stale IPs never leak memory
-    if now - _rate_limit_last_gc > 120.0 and (len(_rate_limit_buckets) + len(_strict_rate_limit_buckets)) > 256:
+    # Periodic GC so stale keys never leak memory
+    if (
+        now - _rate_limit_last_gc > 120.0
+        and (
+            len(_search_rate_limit_buckets)
+            + len(_stream_rate_limit_buckets)
+            + len(_strict_rate_limit_buckets)
+        )
+        > 256
+    ):
         _rate_limit_last_gc = now
-        for mp in (_rate_limit_buckets, _strict_rate_limit_buckets):
-            stale_ips = [ip for ip, dq in mp.items() if not dq or dq[-1] <= cutoff]
-            for ip in stale_ips:
-                mp.pop(ip, None)
+        for mp in (_search_rate_limit_buckets, _stream_rate_limit_buckets, _strict_rate_limit_buckets):
+            stale_keys = [k for k, dq in mp.items() if not dq or dq[-1] <= cutoff]
+            for k in stale_keys:
+                mp.pop(k, None)
 
-    return await call_next(request)
+    response = await call_next(request)
+    # Refund token if served directly from RAM/SQLite cache
+    if response.headers.get("x-cache", "").upper() == "HIT" and bucket:
+        try:
+            bucket.pop()
+        except IndexError:
+            pass
+    return response
 
 public_router = APIRouter()
 protected_router = APIRouter(dependencies=[Depends(verify_access)])

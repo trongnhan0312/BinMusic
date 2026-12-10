@@ -616,9 +616,10 @@ export async function pollYouTubeDeviceLogin(deviceCode: string): Promise<{
   });
 }
 
-export async function searchYouTube(query: string): Promise<Track[]> {
+export async function searchYouTube(query: string, signal?: AbortSignal): Promise<Track[]> {
   const data = await fetchJson<{ tracks: Track[] }>(
-    `/search?q=${encodeURIComponent(query.trim())}`
+    `/search?q=${encodeURIComponent(query.trim())}`,
+    { signal }
   );
   return data.tracks ?? [];
 }

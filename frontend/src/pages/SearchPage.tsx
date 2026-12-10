@@ -102,12 +102,13 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const suggestAbortRef = useRef<AbortController | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
   const suggestTimerRef = useRef<number | null>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const voiceTranscriptRef = useRef('');
   const voiceSubmittedRef = useRef(false);
 
-  // Live debounced (200ms) autocomplete with AbortController
+  // Live debounced (400ms) autocomplete with AbortController
   useEffect(() => {
     const trimmed = query.trim();
     if (suggestTimerRef.current !== null) {
@@ -136,7 +137,7 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
         .catch(() => {
           // ignore aborted or transient suggestion errors
         });
-    }, 200);
+    }, 400);
 
     return () => {
       if (suggestTimerRef.current !== null) {
@@ -149,6 +150,7 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
   useEffect(() => {
     return () => {
       suggestAbortRef.current?.abort();
+      searchAbortRef.current?.abort();
       if (suggestTimerRef.current !== null) {
         window.clearTimeout(suggestTimerRef.current);
       }
@@ -168,6 +170,10 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
     const trimmed = (overrideQuery ?? query).trim();
     if (!trimmed) return;
 
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+
     if (overrideQuery !== undefined) {
       setQuery(trimmed);
     }
@@ -180,15 +186,21 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
     setErrorMessage(null);
     setHasSearched(true);
     try {
-      const tracks = await searchYouTube(trimmed);
+      const tracks = await searchYouTube(trimmed, controller.signal);
+      if (controller.signal.aborted) return;
       setResults(tracks);
       if (tracks.length > 0) {
         prefetchTrackStreams(tracks.slice(0, 3).map((t) => t.videoID)).catch(() => {});
       }
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
       setErrorMessage(err instanceof Error ? err.message : 'Lỗi tìm kiếm YouTube.');
     } finally {
-      setIsSearching(false);
+      if (!controller.signal.aborted) {
+        setIsSearching(false);
+      }
     }
   };
 
