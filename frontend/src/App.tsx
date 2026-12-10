@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Home, ListMusic, Loader2, Lock, RefreshCw, Search, Settings } from 'lucide-react';
 import { AddToPlaylistModal } from './components/AddToPlaylistModal';
 import { FullPlayerModal } from './components/FullPlayerModal';
@@ -331,57 +332,61 @@ const AppShell: React.FC = () => {
 
       <main className={`app-main ${currentTrack ? 'has-mini' : ''}`}>{renderMainContent()}</main>
 
-      {/* Bottom Floating MiniPlayer + Tab Bar */}
-      <div className="bottom-chrome">
-        <MiniPlayerBar onOpenFullPlayer={() => setShowFullPlayer(true)} />
+      {/* Bottom Floating MiniPlayer + Docked Tab Bar (portaled to document.body for true iOS PWA bottom: 0) */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <div className="bottom-chrome">
+            <MiniPlayerBar onOpenFullPlayer={() => setShowFullPlayer(true)} />
 
-        <nav className="tab-bar" aria-label="Điều hướng chính">
-          <button
-            type="button"
-            className={`tab-btn ${activeTab === 'home' ? 'is-active' : ''}`}
-            onClick={() => {
-              if (activeTab === 'home') setSelectedRemotePlaylist(null);
-              setActiveTab('home');
-            }}
-          >
-            <Home size={20} />
-            <span>Trang chủ</span>
-          </button>
+            <nav className="tab-bar" aria-label="Điều hướng chính">
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === 'home' ? 'is-active' : ''}`}
+                onClick={() => {
+                  if (activeTab === 'home') setSelectedRemotePlaylist(null);
+                  setActiveTab('home');
+                }}
+              >
+                <Home size={20} />
+                <span>Trang chủ</span>
+              </button>
 
-          <button
-            type="button"
-            className={`tab-btn ${activeTab === 'search' ? 'is-active' : ''}`}
-            onClick={() => setActiveTab('search')}
-          >
-            <Search size={20} />
-            <span>Tìm kiếm</span>
-          </button>
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === 'search' ? 'is-active' : ''}`}
+                onClick={() => setActiveTab('search')}
+              >
+                <Search size={20} />
+                <span>Tìm kiếm</span>
+              </button>
 
-          <button
-            type="button"
-            className={`tab-btn ${activeTab === 'library' ? 'is-active' : ''}`}
-            onClick={() => {
-              if (activeTab === 'library') {
-                setSelectedLibraryPlaylistId(null);
-                setShowingDownloads(false);
-              }
-              setActiveTab('library');
-            }}
-          >
-            <ListMusic size={20} />
-            <span>Thư viện</span>
-          </button>
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === 'library' ? 'is-active' : ''}`}
+                onClick={() => {
+                  if (activeTab === 'library') {
+                    setSelectedLibraryPlaylistId(null);
+                    setShowingDownloads(false);
+                  }
+                  setActiveTab('library');
+                }}
+              >
+                <ListMusic size={20} />
+                <span>Thư viện</span>
+              </button>
 
-          <button
-            type="button"
-            className={`tab-btn ${activeTab === 'settings' ? 'is-active' : ''}`}
-            onClick={() => setActiveTab('settings')}
-          >
-            <Settings size={20} />
-            <span>Cài đặt</span>
-          </button>
-        </nav>
-      </div>
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === 'settings' ? 'is-active' : ''}`}
+                onClick={() => setActiveTab('settings')}
+              >
+                <Settings size={20} />
+                <span>Cài đặt</span>
+              </button>
+            </nav>
+          </div>,
+          document.body
+        )}
 
       {/* Overlays */}
       <FullPlayerModal
