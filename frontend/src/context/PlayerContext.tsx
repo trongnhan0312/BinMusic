@@ -3,7 +3,9 @@ import {
   abortPendingPrefetches,
   fetchRadioTracks,
   getAudioStreamProxyUrl,
+  invalidateDirectAudioCache,
   recordPickedTrack,
+  resolveDirectAudioStream,
 } from '../services/api';
 import { detachTrack } from '../services/libraryStore';
 import { getOfflineBlobUrl, hasOfflineTrackSync } from '../services/offlineStore';
@@ -156,6 +158,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
   const nextMediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
   const corsDisabledRef = useRef(false);
+  const activeStreamModeRef = useRef<'offline' | 'direct' | 'proxy'>('direct');
+  const nextDeckModeRef = useRef<'offline' | 'direct' | 'proxy'>('direct');
+  const directFailedKeysRef = useRef<Set<string>>(new Set());
   const transitionModeRef = useRef<TransitionMode>(transitionMode);
   const crossfadeSecondsRef = useRef<number>(crossfadeSeconds);
   const crossfadeIncomingRef = useRef(false);
@@ -236,10 +241,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const createDeck = () => {
       const el = new Audio();
       el.preload = 'auto';
-      // On iOS Safari/PWA, avoid crossOrigin + WebAudio hijack so native background & lock-screen audio NEVER stops
-      if (!iosVolumeLockedRef.current) {
-        el.crossOrigin = 'anonymous';
-      }
+      // Do not set crossOrigin by default so direct googlevideo.com streams play on client IP without CORS block.
+      // crossOrigin='anonymous' is only applied when falling back to same-origin proxy streams on desktop.
       el.setAttribute('playsinline', 'true');
       el.setAttribute('webkit-playsinline', 'true');
       return el;
@@ -251,10 +254,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }
 
   const getAnalyserNode = useCallback((): AnalyserNode | null => {
-    // CRITICAL FOR iOS / iPhone PWA & CarPlay:
-    // Never attach AudioContext.createMediaElementSource on iOS because iOS suspends AudioContext
-    // the moment the user leaves the app or locks the screen, killing music playback.
-    if (iosVolumeLockedRef.current) return null;
+    // CRITICAL FOR iOS / CarPlay & Direct Client-IP Streaming:
+    // 1. Never attach AudioContext.createMediaElementSource on iOS (iOS suspends AudioContext on lock screen).
+    // 2. Never attach createMediaElementSource while playing direct googlevideo.com URLs (missing CORS headers would mute audio).
+    if (iosVolumeLockedRef.current || activeStreamModeRef.current !== 'proxy') return null;
 
     const deckA = deckARef.current;
     const deckB = deckBRef.current;
@@ -630,7 +633,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       resetAudioElement(audio);
 
-      const startAudioSrc = (src: string, isOfflineLocal: boolean) => {
+      const startAudioSrc = (src: string, mode: 'offline' | 'direct' | 'proxy') => {
+        const isOfflineLocal = mode === 'offline';
         if (!audio || playRequestIdRef.current !== reqId) {
           if (isOfflineLocal) URL.revokeObjectURL(src);
           return;
@@ -642,8 +646,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (isOfflineLocal) {
           activeBlobUrlRef.current = src;
         }
+        activeStreamModeRef.current = mode;
         pendingSeekRef.current = resumeSeconds > 0 ? resumeSeconds : null;
-        if (!isOfflineLocal && !corsDisabledRef.current) {
+        if (mode === 'proxy' && !iosVolumeLockedRef.current && !corsDisabledRef.current) {
           audio.crossOrigin = 'anonymous';
         } else {
           audio.removeAttribute('crossorigin');
@@ -652,10 +657,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         audio.volume = 1.0;
         audio.src = src;
         audio.playbackRate = rateRef.current;
-        // Initialize & resume Web Audio AnalyserNode inside playback user gesture so Safari/Chrome never suspend it
-        getAnalyserNode();
-        if (audioCtxRef.current?.state === 'suspended') {
-          audioCtxRef.current.resume().catch(() => {});
+        if (mode === 'proxy') {
+          // Initialize & resume Web Audio AnalyserNode only on CORS-enabled same-origin proxy streams
+          getAnalyserNode();
+          if (audioCtxRef.current?.state === 'suspended') {
+            audioCtxRef.current.resume().catch(() => {});
+          }
         }
         if (resumeSeconds > 0) {
           try {
@@ -681,11 +688,73 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           .catch((err) => {
             if (playRequestIdRef.current !== reqId) return;
             if (err?.name === 'AbortError') return;
+            if (mode === 'direct') {
+              // Browser rejected direct stream (e.g. NotSupportedError / IP-bound 403) -> fallback to Mac mini proxy
+              const streamKey = `${track.videoID}_${audioQualityRef.current}`;
+              directFailedKeysRef.current.add(streamKey);
+              invalidateDirectAudioCache(track.videoID, audioQualityRef.current);
+              const proxyUrl = getAudioStreamProxyUrl(track.videoID, {
+                retry: false,
+                quality: audioQualityRef.current,
+              });
+              startAudioSrc(proxyUrl, 'proxy');
+              return;
+            }
             isBufferingRef.current = false;
             setIsBuffering(false);
             setIsLoading(false);
             setIsPlaying(false);
             syncMediaSessionPlaybackState(false);
+          });
+      };
+
+      const startDirectOrProxyFallback = () => {
+        const activeQuality = audioQualityRef.current;
+        const streamKey = `${track.videoID}_${activeQuality}`;
+        const mustUseProxy =
+          directFailedKeysRef.current.has(streamKey) || Boolean(mediaSourceRef.current);
+
+        if (mustUseProxy) {
+          const proxyUrl = getAudioStreamProxyUrl(track.videoID, {
+            retry: forceCacheBust,
+            cacheBust: forceCacheBust ? Date.now() : undefined,
+            quality: activeQuality,
+          });
+          startAudioSrc(proxyUrl, 'proxy');
+          return;
+        }
+
+        resolveDirectAudioStream(track.videoID, {
+          quality: activeQuality,
+          refresh: forceCacheBust,
+        })
+          .then((info) => {
+            if (playRequestIdRef.current !== reqId) return;
+            if (info?.stream_url) {
+              if (track.duration <= 0 && info.duration > 0) {
+                authoritativeDurationRef.current = info.duration;
+                setDuration(info.duration);
+              }
+              startAudioSrc(info.stream_url, 'direct');
+              return;
+            }
+            directFailedKeysRef.current.add(streamKey);
+            const proxyUrl = getAudioStreamProxyUrl(track.videoID, {
+              retry: forceCacheBust,
+              cacheBust: forceCacheBust ? Date.now() : undefined,
+              quality: activeQuality,
+            });
+            startAudioSrc(proxyUrl, 'proxy');
+          })
+          .catch(() => {
+            if (playRequestIdRef.current !== reqId) return;
+            directFailedKeysRef.current.add(streamKey);
+            const proxyUrl = getAudioStreamProxyUrl(track.videoID, {
+              retry: forceCacheBust,
+              cacheBust: forceCacheBust ? Date.now() : undefined,
+              quality: activeQuality,
+            });
+            startAudioSrc(proxyUrl, 'proxy');
           });
       };
 
@@ -700,35 +769,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 return;
               }
               if (blobUrl) {
-                startAudioSrc(blobUrl, true);
+                startAudioSrc(blobUrl, 'offline');
                 return;
               }
-              const streamUrl = getAudioStreamProxyUrl(track.videoID, {
-                retry: false,
-                quality: audioQualityRef.current,
-              });
-              startAudioSrc(streamUrl, false);
+              startDirectOrProxyFallback();
             })
             .catch(() => {
-              const streamUrl = getAudioStreamProxyUrl(track.videoID, {
-                retry: false,
-                quality: audioQualityRef.current,
-              });
-              startAudioSrc(streamUrl, false);
+              startDirectOrProxyFallback();
             });
-        } else if (!forceCacheBust) {
-          const streamUrl = getAudioStreamProxyUrl(track.videoID, {
-            retry: false,
-            quality: audioQualityRef.current,
-          });
-          startAudioSrc(streamUrl, false);
         } else {
-          const streamUrl = getAudioStreamProxyUrl(track.videoID, {
-            retry: true,
-            cacheBust: Date.now(),
-            quality: audioQualityRef.current,
-          });
-          startAudioSrc(streamUrl, false);
+          startDirectOrProxyFallback();
         }
 
         extendAutoplayIfNeeded(activeQueue, idx);
@@ -1400,6 +1450,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (!track) return;
 
       clearStallAndRetryTimers();
+      const resumeAt = savedTimeRef.current || (Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
+
+      // Immediate zero-delay fallback from Direct client-IP stream to Mac mini Proxy if browser cannot play direct URL
+      if (activeStreamModeRef.current === 'direct') {
+        const streamKey = `${track.videoID}_${audioQualityRef.current}`;
+        directFailedKeysRef.current.add(streamKey);
+        invalidateDirectAudioCache(track.videoID, audioQualityRef.current);
+        playTrackAt(idx, undefined, false, resumeAt, 0);
+        return;
+      }
+
       const { shouldRetry, delayMs, attempt } = errorGuardRef.current.registerRetry();
 
       if (!shouldRetry) {
@@ -1415,7 +1476,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return;
       }
 
-      const resumeAt = savedTimeRef.current || (Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
       isBufferingRef.current = true;
       setIsBuffering(true);
       setIsLoading(true);
@@ -1546,15 +1606,41 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             prefetchUpcomingQueueTracks(curQueue, curIdx!, audioQualityRef.current);
             if (!iosVolumeLockedRef.current && nextDeckRef.current) {
               const deck = nextDeckRef.current;
-              try {
-                deck.pause();
-                applyDeckGain('next', 0);
-                deck.src = getAudioStreamProxyUrl(upcomingTrack.videoID, {
-                  quality: audioQualityRef.current,
-                });
-                deck.load();
-              } catch {
-                // ignore preload errors
+              const upcomingId = upcomingTrack.videoID;
+              const upcomingQuality = audioQualityRef.current;
+              const upcomingKey = `${upcomingId}_${upcomingQuality}`;
+              const loadNextDeckSrc = (src: string, mode: 'direct' | 'proxy') => {
+                if (nextDeckVideoIdRef.current !== upcomingId || nextDeckRef.current !== deck) return;
+                try {
+                  deck.pause();
+                  applyDeckGain('next', 0);
+                  nextDeckModeRef.current = mode;
+                  if (mode === 'proxy' && !corsDisabledRef.current) {
+                    deck.crossOrigin = 'anonymous';
+                  } else {
+                    deck.removeAttribute('crossorigin');
+                  }
+                  deck.src = src;
+                  deck.load();
+                } catch {
+                  // ignore preload errors
+                }
+              };
+
+              if (directFailedKeysRef.current.has(upcomingKey) || Boolean(mediaSourceRef.current)) {
+                loadNextDeckSrc(getAudioStreamProxyUrl(upcomingId, { quality: upcomingQuality }), 'proxy');
+              } else {
+                resolveDirectAudioStream(upcomingId, { quality: upcomingQuality })
+                  .then((info) => {
+                    if (info?.stream_url) {
+                      loadNextDeckSrc(info.stream_url, 'direct');
+                    } else {
+                      loadNextDeckSrc(getAudioStreamProxyUrl(upcomingId, { quality: upcomingQuality }), 'proxy');
+                    }
+                  })
+                  .catch(() => {
+                    loadNextDeckSrc(getAudioStreamProxyUrl(upcomingId, { quality: upcomingQuality }), 'proxy');
+                  });
               }
             }
           }
@@ -1659,6 +1745,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                     resetAudioElement(oldDeck);
                     audioRef.current = newDeck;
                     nextDeckRef.current = oldDeck;
+                    activeStreamModeRef.current = nextDeckModeRef.current;
                     const oldGain = gainNodeRef.current;
                     gainNodeRef.current = nextGainNodeRef.current;
                     nextGainNodeRef.current = oldGain;

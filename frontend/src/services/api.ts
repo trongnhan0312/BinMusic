@@ -236,17 +236,115 @@ export function getAudioStreamProxyUrl(
   return `${base}/stream/${encodeURIComponent(videoID)}${query ? `?${query}` : ''}`;
 }
 
-export async function prefetchAudioInfo(
-  videoID: string,
-  quality: AudioQuality = readActiveAudioQuality()
-): Promise<{
+export interface DirectAudioInfo {
   stream_url: string;
   duration: number;
   title: string;
   channelName: string;
   thumbnailURL: string;
-}> {
-  return fetchJson(`/audio?v=${encodeURIComponent(videoID)}&quality=${encodeURIComponent(quality)}`);
+  mimeType?: string;
+  ext?: string;
+}
+
+const _directStreamCache = new Map<string, { info: DirectAudioInfo; expiresAt: number }>();
+const _directStreamInFlight = new Map<string, Promise<DirectAudioInfo>>();
+const DIRECT_STREAM_MAX_TTL_MS = 15 * 60 * 1000;
+const DIRECT_STREAM_CACHE_MAX = 120;
+
+function computeDirectExpiryMs(streamUrl: string): number {
+  const now = Date.now();
+  let expiresAt = now + DIRECT_STREAM_MAX_TTL_MS;
+  try {
+    const parsed = new URL(streamUrl);
+    const expParam = parsed.searchParams.get('expire');
+    if (expParam) {
+      const expSec = Number(expParam);
+      if (Number.isFinite(expSec) && expSec > 0) {
+        const safeMs = (expSec - 120) * 1000;
+        if (safeMs > now) {
+          expiresAt = Math.min(expiresAt, safeMs);
+        }
+      }
+    }
+  } catch {
+    // ignore URL parse error
+  }
+  return expiresAt;
+}
+
+export function getCachedDirectAudioInfo(
+  videoID: string,
+  quality: AudioQuality = readActiveAudioQuality()
+): DirectAudioInfo | null {
+  const key = `${videoID}_${quality}`;
+  const entry = _directStreamCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    _directStreamCache.delete(key);
+    return null;
+  }
+  return entry.info;
+}
+
+export function invalidateDirectAudioCache(videoID: string, quality?: AudioQuality): void {
+  if (quality) {
+    _directStreamCache.delete(`${videoID}_${quality}`);
+    return;
+  }
+  _directStreamCache.delete(`${videoID}_high`);
+  _directStreamCache.delete(`${videoID}_saver`);
+}
+
+export async function resolveDirectAudioStream(
+  videoID: string,
+  options?: { quality?: AudioQuality; refresh?: boolean }
+): Promise<DirectAudioInfo> {
+  const quality = options?.quality ?? readActiveAudioQuality();
+  const refresh = Boolean(options?.refresh);
+  const key = `${videoID}_${quality}`;
+
+  if (!refresh) {
+    const cached = getCachedDirectAudioInfo(videoID, quality);
+    if (cached) return cached;
+
+    const existing = _directStreamInFlight.get(key);
+    if (existing) return existing;
+  } else {
+    _directStreamCache.delete(key);
+  }
+
+  const params = new URLSearchParams({ v: videoID, quality });
+  if (refresh) params.set('refresh', '1');
+
+  const promise = fetchJson<DirectAudioInfo>(`/audio?${params.toString()}`)
+    .then((info) => {
+      if (info?.stream_url) {
+        if (_directStreamCache.size >= DIRECT_STREAM_CACHE_MAX) {
+          const oldestKey = _directStreamCache.keys().next().value;
+          if (oldestKey) _directStreamCache.delete(oldestKey);
+        }
+        _directStreamCache.set(key, {
+          info,
+          expiresAt: computeDirectExpiryMs(info.stream_url),
+        });
+      }
+      return info;
+    })
+    .finally(() => {
+      if (_directStreamInFlight.get(key) === promise) {
+        _directStreamInFlight.delete(key);
+      }
+    });
+
+  _directStreamInFlight.set(key, promise);
+  return promise;
+}
+
+export async function prefetchAudioInfo(
+  videoID: string,
+  quality: AudioQuality = readActiveAudioQuality()
+): Promise<DirectAudioInfo> {
+  return resolveDirectAudioStream(videoID, { quality });
 }
 
 const _prefetchedAt = new Map<string, number>();

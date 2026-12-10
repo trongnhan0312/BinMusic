@@ -15,6 +15,25 @@ try:
 except ImportError:
     _YTMusic = None
 
+try:
+    from backend.services.cache_store import (
+        LYRICS_MISS_TTL,
+        LYRICS_PERSISTENT_TTL,
+        SingleFlight,
+        TTLCache,
+        normalize_query,
+        persistent_cache,
+    )
+except ImportError:
+    from services.cache_store import (
+        LYRICS_MISS_TTL,
+        LYRICS_PERSISTENT_TTL,
+        SingleFlight,
+        TTLCache,
+        normalize_query,
+        persistent_cache,
+    )
+
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -22,14 +41,20 @@ _USER_AGENT = (
 )
 
 STREAM_CACHE_TTL = 20 * 60  # 20 minutes
-HOME_CACHE_TTL = 10 * 60  # 10 minutes (strictly isolated per guest vs auth_<hash>)
-SUGGESTIONS_CACHE_TTL = 5 * 60  # 5 minutes
-LYRICS_CACHE_TTL = 30 * 60  # 30 minutes
+HOME_CACHE_TTL = 20 * 60  # 20 minutes (strictly isolated per guest vs auth_<hash>)
+SEARCH_CACHE_TTL = 20 * 60  # 20 minutes
+SUGGESTIONS_CACHE_TTL = 15 * 60  # 15 minutes
+LYRICS_CACHE_TTL = 60 * 60  # 1 hour in RAM (backed by 7-day SQLite persistent cache)
 LYRICS_CACHE_VERSION = "v3"
 _stream_cache: Dict[str, Tuple[dict, float]] = {}
 _home_cache: Dict[str, Tuple[dict, float]] = {}
-_suggestions_cache: Dict[str, Tuple[List[str], float]] = {}
-_lyrics_cache: Dict[str, Tuple[dict, float]] = {}
+_search_cache: TTLCache[List[dict]] = TTLCache(max_entries=500)
+_suggestions_cache: TTLCache[List[str]] = TTLCache(max_entries=400)
+_lyrics_cache: TTLCache[dict] = TTLCache(max_entries=400)
+_search_sf = SingleFlight()
+_suggestions_sf = SingleFlight()
+_home_sf = SingleFlight()
+_lyrics_sf = SingleFlight()
 _yt_shared_http_client: Optional[httpx.AsyncClient] = None
 
 
@@ -754,8 +779,10 @@ def invalidate_audio_cache(video_id: str) -> None:
 def clear_all_caches() -> None:
     _stream_cache.clear()
     _home_cache.clear()
+    _search_cache.clear()
     _suggestions_cache.clear()
     _lyrics_cache.clear()
+    persistent_cache.clear_all()
 
 
 # ---------------------------------------------------------------------------
@@ -831,51 +858,50 @@ def _fetch_ytmusic_suggestions_sync(query: str, hl: str) -> List[str]:
 
 
 async def fetch_search_suggestions(query: str, hl: str = "vi", gl: str = "VN") -> List[str]:
-    trimmed = query.strip()
-    if not trimmed:
+    norm = normalize_query(query)
+    if not norm:
         return []
 
-    cache_key = f"{hl.lower()}:{gl.upper()}:{trimmed.lower()}"
-    now = time.time()
+    cache_key = f"{hl.lower()}:{gl.upper()}:{norm}"
     cached = _suggestions_cache.get(cache_key)
-    if cached and cached[1] > now:
-        return cached[0]
+    if cached is not None:
+        return cached
 
-    suggestions: List[str] = []
+    async def _do_fetch() -> List[str]:
+        suggestions: List[str] = []
 
-    # Priority 1: ytmusicapi search suggestions (if available)
-    if _YTMusic is not None:
-        try:
-            suggestions = await asyncio.wait_for(
-                asyncio.to_thread(_fetch_ytmusic_suggestions_sync, trimmed, hl),
-                timeout=3.0,
-            )
-        except Exception:
-            suggestions = []
+        # Priority 1: ytmusicapi search suggestions (if available)
+        if _YTMusic is not None:
+            try:
+                suggestions = await asyncio.wait_for(
+                    asyncio.to_thread(_fetch_ytmusic_suggestions_sync, norm, hl),
+                    timeout=3.0,
+                )
+            except Exception:
+                suggestions = []
 
-    # Priority 2: Fast YouTube Suggest endpoint fallback
-    if not suggestions:
-        try:
-            client = _get_yt_http_client()
-            resp = await client.get(
-                "https://suggestqueries.google.com/complete/search",
-                params={"client": "firefox", "ds": "yt", "hl": hl, "gl": gl, "q": trimmed},
-                headers={"User-Agent": _USER_AGENT},
-                timeout=3.5,
-            )
-            if resp.status_code == 200:
-                payload = resp.json()
-                if isinstance(payload, list) and len(payload) >= 2 and isinstance(payload[1], list):
-                    suggestions = [str(s).strip() for s in payload[1] if isinstance(s, str) and s.strip()][:10]
-        except Exception:
-            suggestions = []
+        # Priority 2: Fast YouTube Suggest endpoint fallback
+        if not suggestions:
+            try:
+                client = _get_yt_http_client()
+                resp = await client.get(
+                    "https://suggestqueries.google.com/complete/search",
+                    params={"client": "firefox", "ds": "yt", "hl": hl, "gl": gl, "q": norm},
+                    headers={"User-Agent": _USER_AGENT},
+                    timeout=3.5,
+                )
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    if isinstance(payload, list) and len(payload) >= 2 and isinstance(payload[1], list):
+                        suggestions = [str(s).strip() for s in payload[1] if isinstance(s, str) and s.strip()][:10]
+            except Exception:
+                suggestions = []
 
-    if suggestions:
-        if len(_suggestions_cache) > 300:
-            _suggestions_cache.clear()
-        _suggestions_cache[cache_key] = (suggestions, now + SUGGESTIONS_CACHE_TTL)
+        if suggestions:
+            _suggestions_cache.set(cache_key, suggestions, SUGGESTIONS_CACHE_TTL)
+        return suggestions
 
-    return suggestions
+    return await _suggestions_sf.do(cache_key, _do_fetch)
 
 
 async def search_youtube(query: str) -> List[dict]:
@@ -885,18 +911,22 @@ async def search_youtube(query: str) -> List[dict]:
 
     direct_vid = extract_video_id_from_url(trimmed) or validate_video_id(trimmed)
     if direct_vid:
-        try:
-            data = await post_innertube(
-                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                "https://www.youtube.com",
-                "WEB",
-                "2.20240826.01.00",
-                {"videoId": direct_vid},
-            )
-            details = data.get("videoDetails") or {}
-            if details.get("title"):
-                return [
-                    {
+        cached_meta = await asyncio.to_thread(persistent_cache.get_track_metadata, direct_vid)
+        if cached_meta and cached_meta.get("title"):
+            return [cached_meta]
+
+        async def _fetch_direct() -> List[dict]:
+            try:
+                data = await post_innertube(
+                    "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                    "https://www.youtube.com",
+                    "WEB",
+                    "2.20240826.01.00",
+                    {"videoId": direct_vid},
+                )
+                details = data.get("videoDetails") or {}
+                if details.get("title"):
+                    item = {
                         "videoID": direct_vid,
                         "title": details["title"],
                         "channelName": details.get("author") or "YouTube",
@@ -904,30 +934,43 @@ async def search_youtube(query: str) -> List[dict]:
                         "thumbnailURL": extract_thumbnail_url(details.get("thumbnail"))
                         or f"https://i.ytimg.com/vi/{direct_vid}/hqdefault.jpg",
                     }
-                ]
-        except Exception:
-            pass
-        return [
-            {
-                "videoID": direct_vid,
-                "title": f"YouTube Video ({direct_vid})",
-                "channelName": "YouTube",
-                "duration": 0.0,
-                "thumbnailURL": f"https://i.ytimg.com/vi/{direct_vid}/hqdefault.jpg",
-            }
-        ]
+                    await asyncio.to_thread(persistent_cache.set_track_metadata, direct_vid, item)
+                    return [item]
+            except Exception:
+                pass
+            return [
+                {
+                    "videoID": direct_vid,
+                    "title": f"YouTube Video ({direct_vid})",
+                    "channelName": "YouTube",
+                    "duration": 0.0,
+                    "thumbnailURL": f"https://i.ytimg.com/vi/{direct_vid}/hqdefault.jpg",
+                }
+            ]
 
-    data = await post_innertube(
-        "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
-        "https://www.youtube.com",
-        "WEB",
-        "2.20240826.01.00",
-        {"query": trimmed, "params": "EgIQAQ=="},
-    )
-    tracks: List[dict] = []
-    seen: Set[str] = set()
-    _collect_search_renderers(data, tracks, seen)
-    return tracks
+        return await _search_sf.do(f"vid:{direct_vid}", _fetch_direct)
+
+    norm_q = normalize_query(trimmed)
+    cached_tracks = _search_cache.get(norm_q)
+    if cached_tracks is not None:
+        return cached_tracks
+
+    async def _do_search() -> List[dict]:
+        data = await post_innertube(
+            "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+            "https://www.youtube.com",
+            "WEB",
+            "2.20240826.01.00",
+            {"query": norm_q, "params": "EgIQAQ=="},
+        )
+        tracks: List[dict] = []
+        seen: Set[str] = set()
+        _collect_search_renderers(data, tracks, seen)
+        if tracks:
+            _search_cache.set(norm_q, tracks, SEARCH_CACHE_TTL)
+        return tracks
+
+    return await _search_sf.do(f"q:{norm_q}", _do_search)
 
 
 # ---------------------------------------------------------------------------
@@ -2043,6 +2086,27 @@ async def fetch_initial_home(
         if cached and cached[1] > now:
             return cached[0]
 
+    async def _build_home() -> dict:
+        return await _fetch_initial_home_uncached(
+            mode=mode,
+            norm_cookie=norm_cookie,
+            active_oauth=active_oauth,
+            refreshed_oauth=refreshed_oauth,
+            cache_key=cache_key,
+        )
+
+    if force_refresh:
+        return await _build_home()
+    return await _home_sf.do(cache_key, _build_home)
+
+
+async def _fetch_initial_home_uncached(
+    mode: str,
+    norm_cookie: Optional[str],
+    active_oauth: Optional[str],
+    refreshed_oauth: Optional[dict],
+    cache_key: str,
+) -> dict:
     merged: List[dict] = []
     token: Optional[str] = None
     personalized = False
@@ -2673,18 +2737,50 @@ async def fetch_lyrics(
     duration: float = 0.0,
     video_id: Optional[str] = None,
 ) -> dict:
-    # Versioned cache key (`v2`) so stale mis-matched lyrics are never served
-    cache_key = f"{LYRICS_CACHE_VERSION}:{video_id or ''}:{title.strip().lower()}:{int(duration)}"
-    now = time.time()
-    cached = _lyrics_cache.get(cache_key)
-    if cached and cached[1] > now:
-        return cached[0]
+    clean_vid = validate_video_id(video_id) if video_id else None
+    cache_key = (
+        f"{LYRICS_CACHE_VERSION}:vid:{clean_vid}"
+        if clean_vid
+        else f"{LYRICS_CACHE_VERSION}:q:{normalize_query(title)}:{int(duration)}"
+    )
 
-    def _cache_and_return(payload: dict) -> dict:
-        if len(_lyrics_cache) > 250:
-            _lyrics_cache.clear()
-        _lyrics_cache[cache_key] = (payload, time.time() + LYRICS_CACHE_TTL)
-        return payload
+    # Layer 1: Fast in-memory LRU cache
+    cached = _lyrics_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    # Layer 2: Persistent 7-day SQLite cache on Mac mini
+    persisted = await asyncio.to_thread(persistent_cache.get_lyrics, cache_key, clean_vid)
+    if persisted is not None:
+        _lyrics_cache.set(cache_key, persisted, LYRICS_CACHE_TTL)
+        return persisted
+
+    async def _resolve_lyrics() -> dict:
+        def _cache_and_return(payload: dict) -> dict:
+            _lyrics_cache.set(cache_key, payload, LYRICS_CACHE_TTL)
+            db_ttl = LYRICS_PERSISTENT_TTL if payload.get("type") != "none" else LYRICS_MISS_TTL
+            persistent_cache.set_lyrics(cache_key, clean_vid, payload, ttl_seconds=db_ttl)
+            return payload
+
+        return await _fetch_lyrics_uncached(
+            title=title,
+            artist=artist,
+            duration=duration,
+            video_id=clean_vid,
+            cache_and_return=_cache_and_return,
+        )
+
+    return await _lyrics_sf.do(cache_key, _resolve_lyrics)
+
+
+async def _fetch_lyrics_uncached(
+    title: str,
+    artist: str,
+    duration: float,
+    video_id: Optional[str],
+    cache_and_return: Any,
+) -> dict:
+    _cache_and_return = cache_and_return
 
     # Step 1: Block Mashup / Nonstop / Mix > 8 minutes automatically
     if _is_mashup_or_long_mix(title, duration):

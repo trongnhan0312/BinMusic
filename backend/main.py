@@ -5,15 +5,16 @@ import os
 import re
 import sys
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 
 import httpx
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -21,6 +22,7 @@ _ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(_ROOT_DIR / ".env")
 
 try:
+    from backend.services.cache_store import persistent_cache
     from backend.services.streamer import (
         HEAD_CACHE_BYTES,
         LONG_STREAM_CHUNK_BYTES,
@@ -44,6 +46,7 @@ try:
         warm_innertube_visitor_data,
     )
     from backend.youtube_service import (
+        clear_all_caches as clear_youtube_caches,
         clear_home_cache,
         fetch_home_page,
         fetch_initial_home,
@@ -61,6 +64,7 @@ try:
         verify_youtube_auth_status,
     )
 except ImportError:
+    from services.cache_store import persistent_cache
     from services.streamer import (
         HEAD_CACHE_BYTES,
         LONG_STREAM_CHUNK_BYTES,
@@ -84,6 +88,7 @@ except ImportError:
         warm_innertube_visitor_data,
     )
     from youtube_service import (
+        clear_all_caches as clear_youtube_caches,
         clear_home_cache,
         fetch_home_page,
         fetch_initial_home,
@@ -193,6 +198,85 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# ---------------------------------------------------------------------------
+# Lightweight Per-IP Rate Limiter (protects Mac mini from bots / request floods)
+# ---------------------------------------------------------------------------
+
+RATE_LIMIT_MAX_REQUESTS = max(10, int(os.getenv("RATE_LIMIT_PER_MINUTE", "40")))
+RATE_LIMIT_WINDOW_SECONDS = 60.0
+_RATE_LIMITED_PREFIXES = (
+    "/search",
+    "/audio",
+    "/stream",
+    "/prefetch",
+    "/lyrics",
+    "/radio",
+    "/playlist",
+    "/home",
+    "/recommendations",
+)
+_rate_limit_buckets: Dict[str, Deque[float]] = {}
+_rate_limit_last_gc = time.monotonic()
+
+
+def _extract_client_ip(request: Request) -> str:
+    cf_ip = request.headers.get("cf-connecting-ip")
+    if cf_ip and cf_ip.strip():
+        return cf_ip.strip()
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _is_rate_limited_path(path: str) -> bool:
+    normalized = path[4:] if path.startswith("/api/") else path
+    if normalized == "/api":
+        return False
+    return normalized.startswith(_RATE_LIMITED_PREFIXES)
+
+
+@app.middleware("http")
+async def ip_rate_limit_middleware(request: Request, call_next):
+    global _rate_limit_last_gc
+    if request.method in ("OPTIONS", "HEAD") or not _is_rate_limited_path(request.url.path):
+        return await call_next(request)
+
+    now = time.monotonic()
+    cutoff = now - RATE_LIMIT_WINDOW_SECONDS
+    client_ip = _extract_client_ip(request)
+
+    bucket = _rate_limit_buckets.get(client_ip)
+    if bucket is None:
+        bucket = deque()
+        _rate_limit_buckets[client_ip] = bucket
+
+    while bucket and bucket[0] <= cutoff:
+        bucket.popleft()
+
+    if len(bucket) >= RATE_LIMIT_MAX_REQUESTS:
+        retry_after = max(1, int(RATE_LIMIT_WINDOW_SECONDS - (now - bucket[0])))
+        return JSONResponse(
+            status_code=429,
+            content={"detail": f"Quá nhiều yêu cầu ({RATE_LIMIT_MAX_REQUESTS}/phút). Vui lòng thử lại sau {retry_after}s."},
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    bucket.append(now)
+
+    # Periodic GC so stale IPs never leak memory
+    if now - _rate_limit_last_gc > 120.0 and len(_rate_limit_buckets) > 256:
+        _rate_limit_last_gc = now
+        stale_ips = [ip for ip, dq in _rate_limit_buckets.items() if not dq or dq[-1] <= cutoff]
+        for ip in stale_ips:
+            _rate_limit_buckets.pop(ip, None)
+
+    return await call_next(request)
+
 public_router = APIRouter()
 protected_router = APIRouter(dependencies=[Depends(verify_access)])
 
@@ -207,6 +291,8 @@ def health() -> dict:
         "cached_streams": get_cached_stream_count(),
         "active_streams": get_active_stream_count(),
         "max_concurrent_streams": MAX_CONCURRENT_STREAMS,
+        "rate_limit_per_minute": RATE_LIMIT_MAX_REQUESTS,
+        "persistent_cache": persistent_cache.get_stats(),
         "passcode_required": bool(get_configured_passcode()),
     }
 
@@ -374,7 +460,7 @@ async def get_audio_stream(
 
 @protected_router.post("/prefetch")
 async def prefetch_streams(request: Request, payload: PrefetchPayload) -> dict:
-    """Warms stream URL, 512KB head RAM cache (and full M4A disk cache for short tracks <=15MB) in background."""
+    """Warms direct stream URLs in RAM cache in background (never writes audio files to disk)."""
     valid_ids = []
     for raw in payload.videoIDs[:3]:
         vid = validate_video_id(raw)
@@ -481,9 +567,7 @@ async def _proxy_stream_response(
     cached_ct = info.get("content_type") or "audio/mp4"
     final_ct = cached_ct if cached_ct in ("audio/mp4", "video/mp4") else "audio/mp4"
 
-    # Never block playback waiting for full file download; only warm disk cache in background for short tracks (<=15MB & <=15min)
-    if not force_retry and not long_track:
-        schedule_disk_cache_download(video_id, http_client=http_client, quality=q)
+    # Disk audio caching is disabled on Mac mini; stream directly via RAM head cache + upstream relay.
 
     if has_range and total is not None and start >= total:
         return Response(
@@ -938,6 +1022,7 @@ async def api_lyrics_by_video(
 @protected_router.post("/cache/clear")
 def api_clear_cache() -> dict:
     clear_all_caches()
+    clear_youtube_caches()
     clear_home_cache()
     return {"cleared": True}
 

@@ -15,6 +15,11 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import yt_dlp
 
+try:
+    from backend.services.cache_store import persistent_cache
+except ImportError:
+    from services.cache_store import persistent_cache
+
 logger = logging.getLogger("binmusic.streamer")
 if not logger.handlers:
     _handler = logging.StreamHandler(sys.stderr)
@@ -24,15 +29,14 @@ logger.setLevel(logging.INFO)
 
 STREAM_CACHE_TTL = 20 * 60  # 20 minutes
 MAX_CONCURRENT_STREAMS = max(1, int(os.getenv("MAX_CONCURRENT_STREAMS", "10")))
-YTDLP_CACHE_DIR = os.path.join(tempfile.gettempdir(), "binmusic_ytdlp_cache")
+YTDLP_CACHE_DIR = Path(os.path.join(tempfile.gettempdir(), "binmusic_ytdlp_cache"))
 INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
 
 HEAD_CACHE_BYTES = 524288  # 512 KB
-HEAD_CACHE_MAX_ENTRIES = 60  # ~30 MB RAM LRU
+HEAD_CACHE_MAX_ENTRIES = 40  # ~20 MB RAM LRU (used only for proxy fallback)
 AUDIO_DISK_CACHE_DIR = Path(os.path.join(tempfile.gettempdir(), "binmusic_audio_cache"))
-AUDIO_DISK_CACHE_MAX_BYTES = 250 * 1024 * 1024  # 250 MB LRU
-MAX_DISK_CACHE_FILE_BYTES = 15 * 1024 * 1024  # Only disk-cache & remux tracks <= 15 MB (~15 min)
-MAX_DISK_CACHE_DURATION_SECONDS = 900  # Skip disk cache & ffmpeg for videos > 15 min
+MAX_DISK_CACHE_FILE_BYTES = 15 * 1024 * 1024
+MAX_DISK_CACHE_DURATION_SECONDS = 900
 LONG_STREAM_CHUNK_BYTES = 2 * 1024 * 1024  # 2 MB chunk cap for open-ended Range on long videos
 
 # Prioritize lightweight Safari-compatible audio-only M4A/AAC (itag 140/139),
@@ -165,300 +169,19 @@ def store_head_cache(video_id: str, data: bytes, quality: str = "high") -> None:
         _head_cache.popitem(last=False)
 
 
-def get_cached_audio_path(video_id: str, quality: str = "high") -> Optional[Path]:
-    ensure_disk_cache_dir()
-    key = make_cache_key(video_id, quality)
-    path = AUDIO_DISK_CACHE_DIR / f"{key}.m4a"
-    try:
-        st = path.stat()
-        if st.st_size > 0:
-            os.utime(path, None)
-            return path
-    except OSError:
-        return None
-    return None
-
-
-def _evict_disk_cache_lru() -> None:
-    ensure_disk_cache_dir()
-    now = time.time()
-    entries: List[Tuple[float, int, Path]] = []
-    total_size = 0
-
-    for entry in AUDIO_DISK_CACHE_DIR.iterdir():
+def cleanup_temp_audio_files() -> None:
+    """Removes any leftover temporary audio/yt-dlp cache files so Mac mini SSD stays clean."""
+    for target_dir in (AUDIO_DISK_CACHE_DIR, YTDLP_CACHE_DIR):
         try:
-            st = entry.stat()
-        except OSError:
-            continue
-        if entry.name.endswith(".tmp"):
-            if now - st.st_mtime > 600:
-                entry.unlink(missing_ok=True)
-            continue
-        if entry.suffix == ".m4a":
-            entries.append((st.st_mtime, st.st_size, entry))
-            total_size += st.st_size
-
-    if total_size <= AUDIO_DISK_CACHE_MAX_BYTES:
-        return
-
-    # Evict oldest mtime first
-    entries.sort(key=lambda item: item[0])
-    for _, size, path in entries:
-        if total_size <= AUDIO_DISK_CACHE_MAX_BYTES:
-            break
-        try:
-            path.unlink(missing_ok=True)
-            total_size -= size
+            if target_dir.exists():
+                shutil.rmtree(target_dir, ignore_errors=True)
         except OSError:
             pass
 
 
-_FFMPEG_BIN = (
-    shutil.which("ffmpeg")
-    or ("/opt/homebrew/bin/ffmpeg" if os.path.exists("/opt/homebrew/bin/ffmpeg") else None)
-    or ("/usr/local/bin/ffmpeg" if os.path.exists("/usr/local/bin/ffmpeg") else None)
-)
-
-
-async def _remux_faststart_m4a(src_path: Path, dst_path: Path) -> bool:
-    """Converts YouTube fragmented DASH MP4 into progressive Apple M4A (+faststart)."""
-    if not _FFMPEG_BIN:
-        return False
-    proc = None
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            _FFMPEG_BIN,
-            "-y",
-            "-v",
-            "error",
-            "-i",
-            str(src_path),
-            "-c",
-            "copy",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "ipod",
-            str(dst_path),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=15.0)
-        if proc.returncode == 0 and dst_path.exists() and dst_path.stat().st_size > 0:
-            return True
-        if stderr:
-            logger.warning("ffmpeg remux failed (%s): %s", proc.returncode, stderr.decode(errors="ignore").strip())
-        return False
-    except Exception as exc:
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
-        logger.warning("ffmpeg remux error: %s", exc)
-        return False
-
-
-def _read_file_head(path: Path) -> bytes:
-    with open(path, "rb") as fp:
-        return fp.read(HEAD_CACHE_BYTES)
-
-
-async def _prefetch_head_only(
-    video_id: str,
-    quality: str,
-    info: dict,
-    client: httpx.AsyncClient,
-) -> None:
-    """Fetches only the first 512 KB into RAM HEAD_CACHE (used for long videos/mixes >15MB or >15min)."""
-    if get_head_cache(video_id, quality) is not None:
-        return
-
-    for attempt in range(2):
-        headers = dict(info.get("http_headers") or {})
-        expected_size = info.get("filesize")
-        end_byte = min(HEAD_CACHE_BYTES - 1, int(expected_size) - 1) if expected_size else HEAD_CACHE_BYTES - 1
-        headers["Range"] = f"bytes=0-{max(0, end_byte)}"
-
-        async with client.stream("GET", info["stream_url"], headers=headers) as resp:
-            if resp.status_code in (403, 410) and attempt == 0:
-                invalidate_audio_cache(video_id, quality=quality)
-                info = await resolve_audio_info_async(
-                    video_id,
-                    force_refresh=True,
-                    http_client=client,
-                    quality=quality,
-                )
-                continue
-
-            if resp.status_code >= 400:
-                logger.warning("Head prefetch HTTP %s for video_id=%s (%s)", resp.status_code, video_id, quality)
-                return
-
-            content_range_hdr = resp.headers.get("Content-Range")
-            if content_range_hdr and "/" in content_range_hdr:
-                total_part = content_range_hdr.rsplit("/", 1)[-1].strip()
-                if total_part.isdigit():
-                    update_cached_filesize(video_id, int(total_part), quality=quality)
-
-            buf = bytearray()
-            async for chunk in resp.aiter_bytes(chunk_size=65536):
-                if not chunk:
-                    continue
-                rem = HEAD_CACHE_BYTES - len(buf)
-                if rem > 0:
-                    buf.extend(chunk[:rem])
-                if len(buf) >= HEAD_CACHE_BYTES:
-                    break
-            if buf:
-                store_head_cache(video_id, bytes(buf), quality=quality)
-            return
-
-
-async def _download_full_track_to_disk(
-    video_id: str,
-    client: httpx.AsyncClient,
-    quality: str = "high",
-) -> None:
-    q = normalize_quality(quality)
-    cache_key = make_cache_key(video_id, q)
-    ensure_disk_cache_dir()
-    final_path = AUDIO_DISK_CACHE_DIR / f"{cache_key}.m4a"
-    if final_path.exists() and final_path.stat().st_size > 0:
-        if get_head_cache(video_id, q) is None:
-            head_bytes = await asyncio.to_thread(_read_file_head, final_path)
-            store_head_cache(video_id, head_bytes, quality=q)
-        return
-
-    tmp_raw = AUDIO_DISK_CACHE_DIR / f"{cache_key}.{os.getpid()}.raw.tmp"
-    tmp_m4a = AUDIO_DISK_CACHE_DIR / f"{cache_key}.{os.getpid()}.faststart.tmp"
-    try:
-        info = await resolve_audio_info_async(
-            video_id,
-            force_refresh=False,
-            http_client=client,
-            quality=q,
-        )
-        expected_size = info.get("filesize")
-        duration = float(info.get("duration") or 0)
-        if is_long_track(expected_size, duration):
-            await _prefetch_head_only(video_id, q, info, client)
-            return
-
-        for attempt in range(2):
-            headers = dict(info.get("http_headers") or {})
-            if expected_size and int(expected_size) > 0:
-                headers["Range"] = f"bytes=0-{int(expected_size) - 1}"
-            else:
-                headers["Range"] = "bytes=0-"
-            bytes_written = 0
-            aborted_as_large = False
-
-            async with client.stream("GET", info["stream_url"], headers=headers) as resp:
-                if resp.status_code in (403, 410) and attempt == 0:
-                    invalidate_audio_cache(video_id, quality=q)
-                    info = await resolve_audio_info_async(
-                        video_id,
-                        force_refresh=True,
-                        http_client=client,
-                        quality=q,
-                    )
-                    expected_size = info.get("filesize")
-                    if is_long_track(expected_size, float(info.get("duration") or 0)):
-                        await _prefetch_head_only(video_id, q, info, client)
-                        return
-                    continue
-
-                if resp.status_code >= 400:
-                    logger.warning("Disk prefetch HTTP %s for video_id=%s (%s)", resp.status_code, video_id, q)
-                    return
-
-                content_range_hdr = resp.headers.get("Content-Range")
-                if not expected_size and content_range_hdr and "/" in content_range_hdr:
-                    total_part = content_range_hdr.rsplit("/", 1)[-1].strip()
-                    if total_part.isdigit():
-                        expected_size = int(total_part)
-                content_length_hdr = resp.headers.get("Content-Length")
-                if not expected_size and content_length_hdr and content_length_hdr.isdigit():
-                    expected_size = int(content_length_hdr)
-
-                if expected_size:
-                    update_cached_filesize(video_id, int(expected_size), quality=q)
-
-                head_buf = bytearray()
-                head_stored = False
-                skip_disk = is_long_track(expected_size, duration)
-
-                if skip_disk:
-                    async for chunk in resp.aiter_bytes(chunk_size=65536):
-                        if not chunk:
-                            continue
-                        rem = HEAD_CACHE_BYTES - len(head_buf)
-                        if rem > 0:
-                            head_buf.extend(chunk[:rem])
-                        if len(head_buf) >= HEAD_CACHE_BYTES:
-                            break
-                    if head_buf:
-                        store_head_cache(video_id, bytes(head_buf), quality=q)
-                    return
-
-                with open(tmp_raw, "wb") as fp:
-                    async for chunk in resp.aiter_bytes(chunk_size=65536):
-                        if not chunk:
-                            continue
-                        if not head_stored:
-                            rem = HEAD_CACHE_BYTES - len(head_buf)
-                            if rem > 0:
-                                head_buf.extend(chunk[:rem])
-                            if len(head_buf) >= HEAD_CACHE_BYTES:
-                                store_head_cache(video_id, bytes(head_buf), quality=q)
-                                head_stored = True
-                        fp.write(chunk)
-                        bytes_written += len(chunk)
-                        if bytes_written > MAX_DISK_CACHE_FILE_BYTES:
-                            aborted_as_large = True
-                            break
-
-                if not head_stored and head_buf:
-                    store_head_cache(video_id, bytes(head_buf), quality=q)
-
-            if aborted_as_large or bytes_written <= 0:
-                return
-            if expected_size and bytes_written != int(expected_size):
-                logger.warning(
-                    "Incomplete disk prefetch for video_id=%s (%s) (%s != %s)",
-                    video_id,
-                    q,
-                    bytes_written,
-                    expected_size,
-                )
-                return
-
-            remuxed = await _remux_faststart_m4a(tmp_raw, tmp_m4a)
-            if remuxed:
-                final_size = tmp_m4a.stat().st_size
-                update_cached_filesize(video_id, final_size, quality=q)
-                head_bytes = await asyncio.to_thread(_read_file_head, tmp_m4a)
-                store_head_cache(video_id, head_bytes, quality=q)
-                os.replace(tmp_m4a, final_path)
-            else:
-                update_cached_filesize(video_id, bytes_written, quality=q)
-                head_bytes = await asyncio.to_thread(_read_file_head, tmp_raw)
-                store_head_cache(video_id, head_bytes, quality=q)
-                os.replace(tmp_raw, final_path)
-
-            await asyncio.to_thread(_evict_disk_cache_lru)
-            return
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        logger.debug("Background prefetch failed for video_id=%s (%s): %s", video_id, q, exc)
-    finally:
-        if tmp_raw.exists():
-            tmp_raw.unlink(missing_ok=True)
-        if tmp_m4a.exists():
-            tmp_m4a.unlink(missing_ok=True)
+def get_cached_audio_path(video_id: str, quality: str = "high") -> Optional[Path]:
+    """Disk audio caching is intentionally disabled to keep Mac mini storage & bandwidth free."""
+    return None
 
 
 def schedule_disk_cache_download(
@@ -466,10 +189,12 @@ def schedule_disk_cache_download(
     http_client: Optional[httpx.AsyncClient] = None,
     quality: str = "high",
 ) -> Optional[asyncio.Task]:
-    """Starts deduplicated background prefetch (512KB RAM head for long tracks; full +faststart M4A for <=15MB)."""
+    """Lightweight URL-only RAM prefetch (never downloads or writes audio files to Mac mini disk)."""
     q = normalize_quality(quality)
     cache_key = make_cache_key(video_id, q)
-    if get_cached_audio_path(video_id, q) is not None and get_head_cache(video_id, q) is not None:
+    now = time.time()
+    cached = _stream_cache.get(cache_key)
+    if cached and cached[1] > now:
         return None
     existing = _disk_downloads.get(cache_key)
     if existing is not None and not existing.done():
@@ -479,7 +204,16 @@ def schedule_disk_cache_download(
 
     async def _runner() -> None:
         try:
-            await _download_full_track_to_disk(video_id, client, quality=q)
+            await resolve_audio_info_async(
+                video_id,
+                force_refresh=False,
+                http_client=client,
+                quality=q,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Background URL prefetch failed for video_id=%s (%s): %s", video_id, q, exc)
         finally:
             if _disk_downloads.get(cache_key) is task:
                 _disk_downloads.pop(cache_key, None)
@@ -520,23 +254,9 @@ async def _get_visitor_data(client: httpx.AsyncClient, force_refresh: bool = Fal
     return _cached_visitor_data
 
 
-def _purge_unremuxed_dash_cache() -> None:
-    if not _FFMPEG_BIN:
-        return
-    for entry in AUDIO_DISK_CACHE_DIR.iterdir():
-        if entry.suffix == ".m4a":
-            try:
-                with open(entry, "rb") as fp:
-                    hdr = fp.read(12)
-                if len(hdr) >= 12 and hdr[4:12] == b"ftypdash":
-                    entry.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-
 async def warm_innertube_visitor_data(http_client: Optional[httpx.AsyncClient] = None) -> None:
-    ensure_disk_cache_dir()
-    await asyncio.to_thread(_purge_unremuxed_dash_cache)
+    await asyncio.to_thread(cleanup_temp_audio_files)
+    await asyncio.to_thread(persistent_cache.cleanup_expired)
     client = http_client or _get_fallback_http_client()
     await _get_visitor_data(client, force_refresh=False)
 
@@ -585,6 +305,17 @@ def _store_cache(video_id: str, payload: dict, quality: str = "high") -> None:
     key = make_cache_key(video_id, quality)
     expiry = _compute_cache_expiry(payload["stream_url"])
     _stream_cache[key] = (payload, expiry)
+    if payload.get("title"):
+        persistent_cache.set_track_metadata(
+            video_id,
+            {
+                "videoID": video_id,
+                "title": payload.get("title") or "",
+                "channelName": payload.get("channelName") or "YouTube",
+                "duration": float(payload.get("duration") or 0),
+                "thumbnailURL": payload.get("thumbnailURL") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+            },
+        )
 
 
 def update_cached_filesize(video_id: str, filesize: int, quality: str = "high") -> None:
@@ -783,7 +514,7 @@ def _get_ydl(strategy_key: str, clients: Optional[List[str]], quality: str = "hi
             "skip_download": True,
             "ignore_no_formats_error": True,
             "extract_flat": False,
-            "cachedir": YTDLP_CACHE_DIR,
+            "cachedir": False,
             "socket_timeout": 6,
         }
         if clients is not None:
@@ -924,7 +655,7 @@ async def resolve_audio_info_async(
 
     existing_future = _in_flight.get(cache_key)
     if existing_future is not None and not existing_future.done() and not force_refresh:
-        result = await existing_future
+        result = await asyncio.shield(existing_future)
         return {**result, "cached": True}
 
     loop = asyncio.get_running_loop()
@@ -983,12 +714,7 @@ def invalidate_audio_cache(video_id: str, quality: Optional[str] = None) -> None
 def clear_all_caches() -> None:
     _stream_cache.clear()
     _head_cache.clear()
-    ensure_disk_cache_dir()
-    for entry in AUDIO_DISK_CACHE_DIR.iterdir():
-        try:
-            entry.unlink(missing_ok=True)
-        except OSError:
-            pass
+    cleanup_temp_audio_files()
 
 
 @asynccontextmanager
