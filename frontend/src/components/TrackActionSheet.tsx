@@ -67,29 +67,33 @@ export const TrackActionSheet: React.FC<TrackActionSheetProps> = ({
             <span>Phát Radio từ bài này</span>
           </button>
 
-          <button
-            type="button"
-            className="action-sheet-item"
-            onClick={() => {
-              onPlayNext(track);
-              onClose();
-            }}
-          >
-            <ListStart size={19} />
-            <span>Phát tiếp theo</span>
-          </button>
+          {isPro && (
+            <>
+              <button
+                type="button"
+                className="action-sheet-item"
+                onClick={() => {
+                  onPlayNext(track);
+                  onClose();
+                }}
+              >
+                <ListStart size={19} />
+                <span>Phát tiếp theo</span>
+              </button>
 
-          <button
-            type="button"
-            className="action-sheet-item"
-            onClick={() => {
-              onAppendQueue(track);
-              onClose();
-            }}
-          >
-            <ListPlus size={19} />
-            <span>Thêm vào hàng chờ</span>
-          </button>
+              <button
+                type="button"
+                className="action-sheet-item"
+                onClick={() => {
+                  onAppendQueue(track);
+                  onClose();
+                }}
+              >
+                <ListPlus size={19} />
+                <span>Thêm vào hàng chờ</span>
+              </button>
+            </>
+          )}
 
           <button
             type="button"

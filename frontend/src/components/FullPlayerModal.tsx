@@ -1069,10 +1069,12 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             )}
           </div>
 
-          <button type="button" className="fp-util-btn" onClick={onOpenQueue}>
-            <ListMusic size={18} />
-            <span>Hàng chờ</span>
-          </button>
+          {isPro && (
+            <button type="button" className="fp-util-btn" onClick={onOpenQueue}>
+              <ListMusic size={18} />
+              <span>Hàng chờ</span>
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -65,7 +65,7 @@ const AppShell: React.FC = () => {
     playNext,
     appendToQueue,
   } = usePlayer();
-  const { refreshEntitlement, upgradeModalOpen } = useEntitlement();
+  const { refreshEntitlement, upgradeModalOpen, isPro } = useEntitlement();
 
   const [checkingAccess, setCheckingAccess] = useState(true);
   const [lockedByPasscode, setLockedByPasscode] = useState(false);
@@ -426,14 +426,16 @@ const AppShell: React.FC = () => {
           <FullPlayerModal
             isOpen={showFullPlayer}
             onClose={() => setShowFullPlayer(false)}
-            onOpenQueue={() => setShowQueue(true)}
+            onOpenQueue={() => {
+              if (isPro) setShowQueue(true);
+            }}
             onAddToPlaylist={(tr) => setPlaylistModalTrack(tr)}
             onShowToast={showToast}
           />
         </Suspense>
       )}
 
-      {showQueue && (
+      {isPro && showQueue && (
         <Suspense fallback={null}>
           <QueueDrawer isOpen={showQueue} onClose={() => setShowQueue(false)} />
         </Suspense>
