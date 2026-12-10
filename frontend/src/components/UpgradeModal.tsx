@@ -194,7 +194,7 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ onShowToast }) => {
             <div className="upgrade-benefit-item">
               <Check size={15} className="accent-text shrink-0" />
               <span>
-                <strong>Hàng chờ không giới hạn</strong> (Free giới hạn 25 bài) &amp; quản lý thiết bị
+                <strong>Hàng chờ không giới hạn</strong> (Free giới hạn 25 bài) &amp; <strong>không quảng cáo</strong>
               </span>
             </div>
           </div>
@@ -210,7 +210,7 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ onShowToast }) => {
                 >
                   <div className="upgrade-plan-name">Gói Tháng</div>
                   <div className="upgrade-plan-price">{formatVnd(monthlyPrice, currency)}</div>
-                  <div className="upgrade-plan-sub">30 ngày · 2 thiết bị</div>
+                  <div className="upgrade-plan-sub">30 ngày · 1 thiết bị</div>
                 </button>
 
                 <button
@@ -221,7 +221,7 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ onShowToast }) => {
                   <span className="upgrade-plan-badge">Tiết kiệm</span>
                   <div className="upgrade-plan-name">Gói Năm</div>
                   <div className="upgrade-plan-price">{formatVnd(yearlyPrice, currency)}</div>
-                  <div className="upgrade-plan-sub">365 ngày · 2 thiết bị</div>
+                  <div className="upgrade-plan-sub">365 ngày · 1 thiết bị</div>
                 </button>
               </div>
 

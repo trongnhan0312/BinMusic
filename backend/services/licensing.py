@@ -536,20 +536,22 @@ class LicensingStore:
                 conn.commit()
                 raise ValueError("Mã License Key này đã hết hạn sử dụng.")
 
+            max_devices = int(key_row["max_devices"] or 1)
             assigned = key_row["assigned_device_id"]
             if assigned and assigned != device_id:
-                raise ValueError("Mã License Key này được cấp riêng cho một thiết bị khác.")
+                raise ValueError(
+                    f"License Key này đã được kích hoạt trên thiết bị khác (tối đa {max_devices} thiết bị)."
+                )
 
             try:
                 activated: List[str] = json.loads(key_row["activated_device_ids"] or "[]")
             except Exception:
                 activated = []
 
-            max_devices = int(key_row["max_devices"] or 1)
             already_activated = device_id in activated
             if not already_activated and len(activated) >= max_devices:
                 raise ValueError(
-                    f"Mã License Key đã đạt giới hạn tối đa ({max_devices} thiết bị)."
+                    f"License Key này đã được kích hoạt trên thiết bị khác (tối đa {max_devices} thiết bị)."
                 )
 
             plan_type = str(key_row["plan_type"])
@@ -727,8 +729,8 @@ class LicensingStore:
             key_info = self._issue_unique_key_locked(
                 conn,
                 plan_type=plan_type,
-                max_devices=2,
-                assigned_device_id=None,
+                max_devices=1,
+                assigned_device_id=device_id,
                 note=f"{note} ({code})",
                 created_by="AUTO_PAYMENT",
                 auto_activate_device_id=device_id,

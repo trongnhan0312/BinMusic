@@ -77,7 +77,7 @@ export const AdminPage: React.FC = () => {
   // Create key form state
   const [planType, setPlanType] = useState<LicensePlanType>('GIFT_FREE_30D');
   const [quantity, setQuantity] = useState(1);
-  const [maxDevices, setMaxDevices] = useState(2);
+  const [maxDevices, setMaxDevices] = useState(1);
   const [note, setNote] = useState('');
   const [assignedDeviceId, setAssignedDeviceId] = useState('');
   const [autoActivate, setAutoActivate] = useState(true);
