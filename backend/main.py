@@ -1031,45 +1031,235 @@ async def cors_proxy_audio_stream(
             },
         )
 
-    # Instant ~2ms RAM HEAD_CACHE fast-path (eliminates upstream roundtrip for Safari bytes=0-1 probe & initial 512KB!)
+    # Instant ~2ms RAM HEAD_CACHE fast-path ONLY for small probes/ranges completely inside 512KB
+    # (e.g., iOS Safari `Range: bytes=0-1` probe or explicit `bytes=0-65535`).
     final_ct_hint = info.get("content_type") or "audio/mp4"
     head_bytes = None if force_retry else get_head_cache(clean_id, quality=q)
-    if head_bytes and total is not None and total > 0 and has_range:
-        req_end_capped = min(req_end, total - 1) if req_end is not None else min(total - 1, len(head_bytes) - 1)
-        if start < len(head_bytes) and req_end_capped >= start and req_end_capped < len(head_bytes):
-            ram_slice = head_bytes[start : req_end_capped + 1]
-            ram_headers = {
-                **cors_headers,
-                "Content-Type": final_ct_hint,
-                "Accept-Ranges": "bytes",
-                "Cache-Control": "private, max-age=3600",
-                "Content-Range": f"bytes {start}-{req_end_capped}/{total}",
-                "Content-Length": str(len(ram_slice)),
-            }
-            if duration > 0:
-                ram_headers["X-Audio-Duration"] = str(duration)
-            if request.method == "HEAD":
-                return Response(status_code=206, headers=ram_headers, media_type=final_ct_hint)
-            return Response(content=ram_slice, status_code=206, headers=ram_headers, media_type=final_ct_hint)
+    if (
+        head_bytes
+        and total is not None
+        and total > 0
+        and has_range
+        and req_end is not None
+        and start < len(head_bytes)
+        and req_end >= start
+        and min(req_end, total - 1) < len(head_bytes)
+    ):
+        req_end_capped = min(req_end, total - 1)
+        ram_slice = head_bytes[start : req_end_capped + 1]
+        ram_headers = {
+            **cors_headers,
+            "Content-Type": final_ct_hint,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=3600",
+            "Content-Range": f"bytes {start}-{req_end_capped}/{total}",
+            "Content-Length": str(len(ram_slice)),
+        }
+        if duration > 0:
+            ram_headers["X-Audio-Duration"] = str(duration)
+        if request.method == "HEAD":
+            return Response(status_code=206, headers=ram_headers, media_type=final_ct_hint)
+        return Response(content=ram_slice, status_code=206, headers=ram_headers, media_type=final_ct_hint)
 
-    # Cap EVERY open-ended Range request (e.g. iOS Safari `Range: bytes=0-`) to 1 MB chunks (~65s of AAC).
-    # This defeats YouTube googlevideo.com single-connection 5-second throttling, finishes upstream fetches
-    # at full burst speed in <300ms, and lets iOS Safari request subsequent 206 chunks seamlessly!
-    CORS_PROXY_CHUNK_BYTES = 1024 * 1024  # 1 MB per 206 Partial Content chunk
-    upstream_range_hdr: Optional[str] = None
-    expected_resp_range: Optional[str] = None
-    expected_content_len: Optional[int] = None
-    if has_range:
-        if req_end is not None:
-            resolved_end = min(req_end, total - 1) if total is not None else req_end
-        else:
-            chunk_end = start + CORS_PROXY_CHUNK_BYTES - 1
-            resolved_end = min(total - 1, chunk_end) if total is not None else chunk_end
-        upstream_range_hdr = f"bytes={start}-{resolved_end}"
-        if total is not None:
-            expected_resp_range = f"bytes {start}-{resolved_end}/{total}"
-        expected_content_len = resolved_end - start + 1
+    # Anti-throttle Multi-Chunk Upstream Relay:
+    # iOS Safari often requests `Range: bytes=0-<total-1>` (the whole song in 1 request).
+    # Sending that single huge Range to googlevideo.com triggers YouTube's 5-second throttle!
+    # Instead, we return the EXACT Content-Range & Content-Length Safari asked for, while
+    # fetching from googlevideo.com in fast <=1MB HTTP/2 bursts (512KB first chunk, 1MB after)
+    # so EVERY byte arrives at full unthrottled burst speed with zero stalls!
+    UPSTREAM_FIRST_BURST_BYTES = HEAD_CACHE_BYTES  # 512 KB (~32s of AAC, also populates HEAD_CACHE)
+    UPSTREAM_BURST_BYTES = 1024 * 1024  # 1 MB per upstream burst (never throttled by YouTube)
 
+    # If filesize is unknown yet, learn it cleanly via a tiny 0-0 upstream probe once
+    if total is None or total <= 0:
+        try:
+            probe_hdrs = dict(info.get("http_headers") or {})
+            probe_hdrs["Range"] = "bytes=0-0"
+            probe_resp = await http_client.get(
+                info["stream_url"],
+                headers=probe_hdrs,
+                timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+            )
+            if probe_resp.status_code in (403, 410):
+                invalidate_audio_cache(clean_id, quality=q)
+                info = await resolve_audio_info_async(
+                    clean_id,
+                    force_refresh=True,
+                    http_client=http_client,
+                    quality=q,
+                )
+                probe_hdrs = dict(info.get("http_headers") or {})
+                probe_hdrs["Range"] = "bytes=0-0"
+                probe_resp = await http_client.get(
+                    info["stream_url"],
+                    headers=probe_hdrs,
+                    timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+                )
+            cr = probe_resp.headers.get("Content-Range") or ""
+            if "/" in cr:
+                tot_part = cr.rsplit("/", 1)[-1].strip()
+                if tot_part.isdigit():
+                    total = int(tot_part)
+                    update_cached_filesize(clean_id, total, quality=q)
+            elif probe_resp.status_code == 200:
+                cl = probe_resp.headers.get("Content-Length")
+                if cl and cl.isdigit():
+                    total = int(cl)
+                    update_cached_filesize(clean_id, total, quality=q)
+        except Exception as exc:
+            logger.debug("CORS proxy size probe failed for %s: %s", clean_id, exc)
+
+    if total is not None and total > 0:
+        req_start = start if has_range else 0
+        if has_range and req_start >= total:
+            return Response(
+                status_code=416,
+                headers={
+                    **cors_headers,
+                    "Content-Range": f"bytes */{total}",
+                    "Accept-Ranges": "bytes",
+                },
+            )
+        target_end = min(req_end, total - 1) if (has_range and req_end is not None) else (total - 1)
+        if target_end < req_start:
+            target_end = req_start
+        final_content_length = target_end - req_start + 1
+        final_content_range = f"bytes {req_start}-{target_end}/{total}" if has_range else None
+        final_status = 206 if has_range else 200
+
+        resp_headers = {
+            **cors_headers,
+            "Content-Type": final_ct_hint,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=3600",
+            "Content-Length": str(final_content_length),
+        }
+        if final_content_range:
+            resp_headers["Content-Range"] = final_content_range
+        if duration > 0:
+            resp_headers["X-Audio-Duration"] = str(duration)
+
+        if request.method == "HEAD":
+            return Response(status_code=final_status, headers=resp_headers, media_type=final_ct_hint)
+
+        async def _relay_multi_chunk():
+            cursor = req_start
+            cur_info = info
+            head_capture = (
+                bytearray()
+                if (req_start == 0 and head_bytes is None)
+                else None
+            )
+            head_flushed = False
+
+            # 1. Flush any cached 512KB RAM prefix immediately (~2ms TTFB!)
+            if head_bytes and cursor < len(head_bytes):
+                prefix_end = min(target_end, len(head_bytes) - 1)
+                if prefix_end >= cursor:
+                    yield head_bytes[cursor : prefix_end + 1]
+                    cursor = prefix_end + 1
+
+            if cursor > target_end:
+                return
+
+            slot_cm_inner = acquire_stream_slot(timeout_seconds=5.0)
+            try:
+                await slot_cm_inner.__aenter__()
+            except asyncio.TimeoutError:
+                return
+
+            try:
+                while cursor <= target_end:
+                    if await request.is_disconnected():
+                        break
+
+                    burst_size = (
+                        UPSTREAM_FIRST_BURST_BYTES
+                        if (cursor == 0 and head_bytes is None)
+                        else UPSTREAM_BURST_BYTES
+                    )
+                    chunk_end = min(target_end, cursor + burst_size - 1)
+                    up_resp = None
+                    try:
+                        req_hdrs = dict(cur_info.get("http_headers") or {})
+                        req_hdrs["Range"] = f"bytes={cursor}-{chunk_end}"
+                        up_req = http_client.build_request("GET", cur_info["stream_url"], headers=req_hdrs)
+                        up_resp = await http_client.send(up_req, stream=True)
+
+                        if up_resp.status_code in (403, 410):
+                            await up_resp.aclose()
+                            up_resp = None
+                            invalidate_audio_cache(clean_id, quality=q)
+                            cur_info = await resolve_audio_info_async(
+                                clean_id,
+                                force_refresh=True,
+                                http_client=http_client,
+                                quality=q,
+                            )
+                            req_hdrs = dict(cur_info.get("http_headers") or {})
+                            req_hdrs["Range"] = f"bytes={cursor}-{chunk_end}"
+                            up_req = http_client.build_request("GET", cur_info["stream_url"], headers=req_hdrs)
+                            up_resp = await http_client.send(up_req, stream=True)
+
+                        if up_resp.status_code >= 400:
+                            logger.warning(
+                                "CORS proxy burst HTTP %s for %s at bytes=%s-%s",
+                                up_resp.status_code,
+                                clean_id,
+                                cursor,
+                                chunk_end,
+                            )
+                            break
+
+                        bytes_this_burst = 0
+                        expected_this_burst = chunk_end - cursor + 1
+                        async for piece in up_resp.aiter_bytes(chunk_size=65536):
+                            if await request.is_disconnected():
+                                return
+                            if not piece:
+                                continue
+                            # Never exceed requested target_end even if upstream ignored Range
+                            remaining_allowed = (target_end - cursor) + 1
+                            if len(piece) > remaining_allowed:
+                                piece = piece[:remaining_allowed]
+                            if head_capture is not None and not head_flushed:
+                                rem = HEAD_CACHE_BYTES - len(head_capture)
+                                if rem > 0:
+                                    head_capture.extend(piece[:rem])
+                                if len(head_capture) >= HEAD_CACHE_BYTES:
+                                    store_head_cache(clean_id, bytes(head_capture), quality=q)
+                                    head_flushed = True
+                            cursor += len(piece)
+                            bytes_this_burst += len(piece)
+                            yield piece
+                            if cursor > target_end:
+                                break
+
+                        if bytes_this_burst == 0:
+                            break
+                        if bytes_this_burst < expected_this_burst and cursor <= target_end:
+                            # Short read from upstream -> loop will seamlessly fetch remaining bytes from cursor
+                            continue
+                    except Exception as exc:
+                        logger.debug("CORS proxy burst error for %s at %s: %s", clean_id, cursor, exc)
+                        break
+                    finally:
+                        if up_resp is not None:
+                            await up_resp.aclose()
+
+                if head_capture is not None and not head_flushed and len(head_capture) > 0:
+                    store_head_cache(clean_id, bytes(head_capture), quality=q)
+            finally:
+                await slot_cm_inner.__aexit__(None, None, None)
+
+        return StreamingResponse(
+            _relay_multi_chunk(),
+            status_code=final_status,
+            headers=resp_headers,
+            media_type=final_ct_hint,
+        )
+
+    # Fallback if total filesize could not be determined: direct single-pass relay
     slot_cm = acquire_stream_slot(timeout_seconds=5.0)
     try:
         await slot_cm.__aenter__()
@@ -1082,27 +1272,10 @@ async def cors_proxy_audio_stream(
     upstream_resp = None
     try:
         req_headers = dict(info.get("http_headers") or {})
-        if upstream_range_hdr:
-            req_headers["Range"] = upstream_range_hdr
-
+        if raw_range:
+            req_headers["Range"] = raw_range
         up_req = http_client.build_request("GET", info["stream_url"], headers=req_headers)
         upstream_resp = await http_client.send(up_req, stream=True)
-
-        if upstream_resp.status_code in (403, 410):
-            await upstream_resp.aclose()
-            invalidate_audio_cache(clean_id, quality=q)
-            info = await resolve_audio_info_async(
-                clean_id,
-                force_refresh=True,
-                http_client=http_client,
-                quality=q,
-            )
-            req_headers = dict(info.get("http_headers") or {})
-            if upstream_range_hdr:
-                req_headers["Range"] = upstream_range_hdr
-            up_req = http_client.build_request("GET", info["stream_url"], headers=req_headers)
-            upstream_resp = await http_client.send(up_req, stream=True)
-
         if upstream_resp.status_code >= 400:
             code = upstream_resp.status_code
             await upstream_resp.aclose()
@@ -1117,61 +1290,38 @@ async def cors_proxy_audio_stream(
         raise HTTPException(status_code=502, detail=f"CORS proxy stream error: {exc}") from exc
 
     final_ct = info.get("content_type") or upstream_resp.headers.get("Content-Type") or "audio/mp4"
-    final_content_range = upstream_resp.headers.get("Content-Range") or expected_resp_range
-    up_len_hdr = upstream_resp.headers.get("Content-Length")
-    final_content_length = (
-        int(up_len_hdr) if (up_len_hdr and up_len_hdr.isdigit()) else expected_content_len
-    )
-    if final_content_range and "/" in final_content_range:
-        total_part = final_content_range.rsplit("/", 1)[-1].strip()
-        if total_part.isdigit():
-            update_cached_filesize(clean_id, int(total_part), quality=q)
-
-    # Return 206 Partial Content ONLY when client sent a Range header (200 OK otherwise)
-    final_status = 206 if has_range else 200
-
-    resp_headers = dict(cors_headers)
-    resp_headers["Content-Type"] = final_ct
-    resp_headers["Accept-Ranges"] = "bytes"
-    resp_headers["Cache-Control"] = "private, max-age=3600"
-    if final_content_range:
-        resp_headers["Content-Range"] = final_content_range
-    if final_content_length is not None:
-        resp_headers["Content-Length"] = str(final_content_length)
+    resp_headers = {
+        **cors_headers,
+        "Content-Type": final_ct,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=3600",
+    }
+    if upstream_resp.headers.get("Content-Range"):
+        resp_headers["Content-Range"] = upstream_resp.headers["Content-Range"]
+    if upstream_resp.headers.get("Content-Length"):
+        resp_headers["Content-Length"] = upstream_resp.headers["Content-Length"]
     if duration > 0:
         resp_headers["X-Audio-Duration"] = str(duration)
 
     if request.method == "HEAD":
+        st = upstream_resp.status_code
         await upstream_resp.aclose()
         await slot_cm.__aexit__(None, None, None)
-        return Response(status_code=final_status, headers=resp_headers, media_type=final_ct)
+        return Response(status_code=st, headers=resp_headers, media_type=final_ct)
 
-    should_capture_head = (not has_range or start == 0) and get_head_cache(clean_id, quality=q) is None
-
-    async def _relay_chunks():
-        head_capture = bytearray() if should_capture_head else None
-        head_flushed = False
+    async def _relay_fallback():
         try:
             async for chunk in upstream_resp.aiter_bytes(chunk_size=65536):
                 if await request.is_disconnected():
                     break
-                if head_capture is not None and not head_flushed:
-                    rem = HEAD_CACHE_BYTES - len(head_capture)
-                    if rem > 0:
-                        head_capture.extend(chunk[:rem])
-                    if len(head_capture) >= HEAD_CACHE_BYTES:
-                        store_head_cache(clean_id, bytes(head_capture), quality=q)
-                        head_flushed = True
                 yield chunk
-            if head_capture is not None and not head_flushed and len(head_capture) > 0:
-                store_head_cache(clean_id, bytes(head_capture), quality=q)
         finally:
             await upstream_resp.aclose()
             await slot_cm.__aexit__(None, None, None)
 
     return StreamingResponse(
-        _relay_chunks(),
-        status_code=final_status,
+        _relay_fallback(),
+        status_code=upstream_resp.status_code,
         headers=resp_headers,
         media_type=final_ct,
     )
