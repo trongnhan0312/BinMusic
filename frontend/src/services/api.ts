@@ -877,7 +877,9 @@ export async function fetchHomeFeed(
   if (forceRefresh) {
     params.set('refresh', '1');
   }
-  const page = await fetchJson<HomeFeedPage>(`/home?${params.toString()}`);
+  const page = await fetchJson<HomeFeedPage>(`/home?${params.toString()}`, {
+    cache: 'no-store',
+  });
   if (page.newAccessToken) {
     const existing = getStoredYouTubeOAuth();
     saveYouTubeOAuth({

@@ -1837,35 +1837,114 @@ def _parse_web_rd_mix_videos(data: Any) -> List[dict]:
     return out
 
 
+async def get_valid_google_access_token(
+    device_id: Optional[str] = None,
+    user_email: Optional[str] = None,
+    header_access_token: Optional[str] = None,
+    header_refresh_token: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[dict], Optional[str]]:
+    """
+    Resolves a valid Google OAuth access_token by checking headers AND SQLite `devices` (via X-Device-Id / user_email).
+    Automatically refreshes expired access_token using refresh_token and updates SQLite.
+    Returns (access_token, refresh_token, refreshed_oauth_dict, resolved_email).
+    """
+    from backend.services.licensing import licensing_store
+
+    stored = None
+    if device_id or user_email:
+        try:
+            stored = await asyncio.to_thread(
+                licensing_store.get_device_google_tokens_sync, device_id, user_email
+            )
+        except Exception:
+            stored = None
+
+    resolved_email = user_email or (stored.get("user_email") if stored else None)
+    access_tok = (header_access_token or "").strip() or (stored.get("access_token") if stored else None)
+    refresh_tok = (header_refresh_token or "").strip() or (stored.get("refresh_token") if stored else None)
+    stored_exp = stored.get("expires_at") if stored else None
+    refreshed_oauth: Optional[dict] = None
+
+    # Persist header tokens into SQLite so X-Device-Id lookup always has fresh tokens
+    if header_access_token and (device_id or resolved_email):
+        try:
+            await asyncio.to_thread(
+                licensing_store.save_device_google_tokens_sync,
+                device_id,
+                resolved_email,
+                access_tok,
+                refresh_tok,
+                None,
+            )
+        except Exception:
+            pass
+
+    # If access_token is missing or expired (and we have a refresh_token), refresh now
+    is_expired = stored_exp is not None and stored_exp <= time.time() + 60 and not header_access_token
+    if (not access_tok or is_expired) and refresh_tok:
+        try:
+            refreshed = await refresh_youtube_oauth_token(refresh_tok)
+            new_tok = (refreshed or {}).get("access_token")
+            if new_tok:
+                access_tok = str(new_tok)
+                refreshed_oauth = refreshed
+                try:
+                    await asyncio.to_thread(
+                        licensing_store.save_device_google_tokens_sync,
+                        device_id,
+                        resolved_email,
+                        access_tok,
+                        refresh_tok,
+                        int(refreshed.get("expires_in") or 3600),
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    return access_tok, refresh_tok, refreshed_oauth, resolved_email
+
+
 async def build_youtube_user_music_feed(
     access_token: str,
     user_cache_key: Optional[str] = None,
     force_refresh: bool = False,
-) -> Optional[dict]:
+    refresh_token: Optional[str] = None,
+    device_id: Optional[str] = None,
+    user_email: Optional[str] = None,
+) -> Tuple[Optional[dict], Optional[str], Optional[dict]]:
     """
     Builds a personalized YouTube Home -> Music feed strictly from the signed-in user's YouTube account:
       1. Liked Music (YouTube Data API v3 myRating=like)
       2. New Music Uploads from Subscribed Channels (subscriptions -> UU... uploads playlist -> videos)
       3. YouTube Web Mix (www.youtube.com/youtubei/v1/next RD{seed}, client WEB — NO music.youtube.com)
-    Interleaves 40% Web Mix, 35% Subscriptions, 25% Liked Music (16-20 videos), cached 15m per user.
+    Auto-refreshes access_token on 401 Unauthorized and retries once.
+    Returns (payload_or_none, fallback_reason_or_none, refreshed_oauth_or_none).
     """
     if not access_token:
-        return None
+        return None, "no_linked_token", None
     cache_id = user_cache_key or hashlib.sha256(access_token.encode()).hexdigest()[:20]
     if not force_refresh:
         cached = _yt_user_music_feed_cache.get(cache_id)
         if cached is not None:
-            return cached
+            return cached, None, None
 
-    headers = {"Authorization": f"Bearer {access_token}"}
+    active_token = access_token
+    refreshed_oauth: Optional[dict] = None
     client = _get_yt_http_client()
 
-    async def _yt_api(url: str, params: dict) -> Optional[dict]:
+    async def _yt_api_status(url: str, params: dict, tok: str) -> Tuple[int, Optional[dict]]:
         try:
-            r = await client.get(url, params=params, headers=headers, timeout=8.0)
-            return r.json() if r.status_code == 200 else None
+            r = await client.get(url, params=params, headers={"Authorization": f"Bearer {tok}"}, timeout=8.0)
+            if r.status_code == 200:
+                return 200, r.json()
+            return r.status_code, None
         except Exception:
-            return None
+            return 0, None
+
+    async def _yt_api(url: str, params: dict) -> Optional[dict]:
+        _, data = await _yt_api_status(url, params, active_token)
+        return data
 
     def _video_item_to_track(item: dict) -> Optional[Tuple[dict, str, bool]]:
         vid = validate_video_id(item.get("id"))
@@ -1896,26 +1975,60 @@ async def build_youtube_user_music_feed(
         }
         return track, cat_id, is_music_cat
 
-    # Step 1 & Step 2a in parallel: Liked videos + Subscriptions
-    likes_data, subs_data = await asyncio.gather(
-        _yt_api(
+    # Step 1 & Step 2a in parallel: Liked videos + Subscriptions (with automatic 401 refresh + retry)
+    (likes_code, likes_data), (subs_code, subs_data) = await asyncio.gather(
+        _yt_api_status(
             "https://www.googleapis.com/youtube/v3/videos",
-            {
-                "part": "snippet,contentDetails,statistics",
-                "myRating": "like",
-                "maxResults": 30,
-            },
+            {"part": "snippet,contentDetails,statistics", "myRating": "like", "maxResults": 30},
+            active_token,
         ),
-        _yt_api(
+        _yt_api_status(
             "https://www.googleapis.com/youtube/v3/subscriptions",
-            {
-                "part": "snippet",
-                "mine": "true",
-                "maxResults": 30,
-                "order": "relevance",
-            },
+            {"part": "snippet", "mine": "true", "maxResults": 30, "order": "relevance"},
+            active_token,
         ),
     )
+
+    if (likes_code == 401 or subs_code == 401) and refresh_token:
+        try:
+            refreshed = await refresh_youtube_oauth_token(refresh_token)
+            new_tok = (refreshed or {}).get("access_token")
+            if new_tok:
+                active_token = str(new_tok)
+                refreshed_oauth = refreshed
+                try:
+                    from backend.services.licensing import licensing_store
+                    await asyncio.to_thread(
+                        licensing_store.save_device_google_tokens_sync,
+                        device_id,
+                        user_email,
+                        active_token,
+                        refresh_token,
+                        int(refreshed.get("expires_in") or 3600),
+                    )
+                except Exception:
+                    pass
+                (likes_code, likes_data), (subs_code, subs_data) = await asyncio.gather(
+                    _yt_api_status(
+                        "https://www.googleapis.com/youtube/v3/videos",
+                        {"part": "snippet,contentDetails,statistics", "myRating": "like", "maxResults": 30},
+                        active_token,
+                    ),
+                    _yt_api_status(
+                        "https://www.googleapis.com/youtube/v3/subscriptions",
+                        {"part": "snippet", "mine": "true", "maxResults": 30, "order": "relevance"},
+                        active_token,
+                    ),
+                )
+        except Exception:
+            pass
+
+    if likes_data is None and subs_data is None:
+        if likes_code == 401 or subs_code == 401:
+            return None, "youtube_api_401_expired", refreshed_oauth
+        if likes_code == 403 or subs_code == 403:
+            return None, "youtube_api_403_forbidden", refreshed_oauth
+        return None, f"youtube_api_error_{likes_code}_{subs_code}", refreshed_oauth
 
     liked_tracks: List[dict] = []
     liked_channels: Set[str] = set()
@@ -2061,7 +2174,7 @@ async def build_youtube_user_music_feed(
         mix_tracks = enriched_mix
 
     if not liked_tracks and not sub_tracks and not mix_tracks:
-        return None
+        return None, "empty_account_history", refreshed_oauth
 
     # Step 4: Weighted interleaving — 40% Web Mix (8), 35% Subscriptions (7), 25% Liked (5) -> 16-20 videos
     target_total = 20
@@ -2110,7 +2223,7 @@ async def build_youtube_user_music_feed(
         final_tracks.append(picked)
 
     if not final_tracks:
-        return None
+        return None, "empty_account_history", refreshed_oauth
 
     payload = {
         "section": {
@@ -2122,7 +2235,7 @@ async def build_youtube_user_music_feed(
         "tracks": final_tracks,
     }
     _yt_user_music_feed_cache.set(cache_id, payload, USER_MUSIC_FEED_TTL)
-    return payload
+    return payload, None, refreshed_oauth
 
 
 async def fetch_oauth_user_sections(oauth_token: str) -> List[dict]:
@@ -2555,10 +2668,19 @@ async def fetch_initial_home(
     oauth_token: Optional[str] = None,
     refresh_token: Optional[str] = None,
     force_refresh: bool = False,
+    device_id: Optional[str] = None,
 ) -> dict:
     norm_cookie = normalize_cookie_header(cookie_header)
-    active_oauth, refreshed_oauth = await resolve_valid_oauth_token(oauth_token, refresh_token) if (oauth_token or refresh_token) else (None, None)
-    cache_key = _home_cache_key(mode, norm_cookie, active_oauth)
+    active_oauth, active_refresh, refreshed_oauth, resolved_email = await get_valid_google_access_token(
+        device_id=device_id,
+        header_access_token=oauth_token,
+        header_refresh_token=refresh_token,
+    )
+    cache_key = (
+        f"u:{resolved_email}:{mode}"
+        if resolved_email
+        else _home_cache_key(mode, norm_cookie, active_oauth)
+    )
     now = time.time()
     if not force_refresh:
         cached = _home_cache.get(cache_key)
@@ -2570,9 +2692,12 @@ async def fetch_initial_home(
             mode=mode,
             norm_cookie=norm_cookie,
             active_oauth=active_oauth,
+            active_refresh=active_refresh,
             refreshed_oauth=refreshed_oauth,
             cache_key=cache_key,
             force_refresh=force_refresh,
+            device_id=device_id,
+            user_email=resolved_email,
         )
 
     if force_refresh:
@@ -2584,35 +2709,52 @@ async def _fetch_initial_home_uncached(
     mode: str,
     norm_cookie: Optional[str],
     active_oauth: Optional[str],
+    active_refresh: Optional[str],
     refreshed_oauth: Optional[dict],
     cache_key: str,
     force_refresh: bool = False,
+    device_id: Optional[str] = None,
+    user_email: Optional[str] = None,
 ) -> dict:
     merged: List[dict] = []
     token: Optional[str] = None
     personalized = False
     cookie_expired = False
     recommendation_source = "youtube_vn_popular"
+    feed_source = "vn_trending_fallback"
+    fallback_reason: Optional[str] = None
+    personalized_tracks: List[dict] = []
 
     has_personalized_yt_feed = False
     if active_oauth:
         # 1. Build personalized YouTube Home -> Music feed strictly from user's YouTube account
         #    (Likes + Subscriptions + www.youtube.com RD Mix — no genre filtering, no generic VN charts)
         try:
-            yt_user_feed = await build_youtube_user_music_feed(
+            yt_user_feed, fb_reason, retry_refreshed = await build_youtube_user_music_feed(
                 access_token=active_oauth,
                 user_cache_key=cache_key,
                 force_refresh=force_refresh,
+                refresh_token=active_refresh,
+                device_id=device_id,
+                user_email=user_email,
             )
+            if retry_refreshed and retry_refreshed.get("access_token"):
+                refreshed_oauth = retry_refreshed
+                active_oauth = str(retry_refreshed["access_token"])
             if yt_user_feed and yt_user_feed.get("section"):
                 personalized = True
                 has_personalized_yt_feed = True
                 recommendation_source = yt_user_feed.get(
                     "recommendation_source", "youtube_account_music"
                 )
+                feed_source = "youtube_account_personalized"
+                fallback_reason = None
+                personalized_tracks = yt_user_feed.get("tracks") or []
                 merged = _merge_sections(merged, [yt_user_feed["section"]])
-        except Exception:
-            pass
+            else:
+                fallback_reason = fb_reason or "empty_account_history"
+        except Exception as exc:
+            fallback_reason = f"youtube_feed_exception:{type(exc).__name__}"
 
         # 2. Supplement with user's personal YouTube playlists (if any)
         try:
@@ -2623,6 +2765,8 @@ async def _fetch_initial_home_uncached(
                     merged = _merge_sections(merged, pl_only)
         except Exception:
             pass
+    else:
+        fallback_reason = "no_linked_token"
 
     # Only fall back to Vietnam YouTube Music when user is NOT logged in or has a brand-new empty YouTube account
     if not has_personalized_yt_feed:
@@ -2730,8 +2874,13 @@ async def _fetch_initial_home_uncached(
         "continuationToken": token,
         "personalized": personalized,
         "recommendation_source": recommendation_source,
+        "feed_source": feed_source,
+        "fallback_reason": fallback_reason,
         "cookieExpired": cookie_expired,
     }
+    if personalized_tracks:
+        result["recommendations"] = personalized_tracks
+        result["trending"] = personalized_tracks
     if refreshed_oauth and refreshed_oauth.get("access_token"):
         result["newAccessToken"] = refreshed_oauth["access_token"]
         result["expiresIn"] = refreshed_oauth.get("expires_in", 3600)

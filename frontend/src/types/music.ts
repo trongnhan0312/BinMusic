@@ -62,6 +62,8 @@ export interface HomeFeedPage {
   continuationToken: string | null;
   personalized?: boolean;
   recommendation_source?: string;
+  feed_source?: string;
+  fallback_reason?: string | null;
   cookieExpired?: boolean;
   newAccessToken?: string;
   expiresIn?: number;

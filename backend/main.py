@@ -430,7 +430,9 @@ async def cache_control_headers_middleware(request: Request, call_next):
         elif norm.startswith(("/home", "/trending", "/recommendations", "/collections")):
             is_explicit_refresh = request.query_params.get("refresh", "").lower() in ("1", "true")
             has_user_auth = bool(
-                request.headers.get("authorization") or request.headers.get("x-youtube-oauth")
+                request.headers.get("authorization")
+                or request.headers.get("x-youtube-oauth")
+                or request.headers.get("x-device-id")
             )
             if norm.startswith("/home/collections") and not is_explicit_refresh:
                 response.headers["Cache-Control"] = (
@@ -573,9 +575,23 @@ async def youtube_device_start() -> dict:
 
 
 @protected_router.post("/auth/youtube/device/poll")
-async def youtube_device_poll(payload: DevicePollPayload) -> dict:
+async def youtube_device_poll(request: Request, payload: DevicePollPayload) -> dict:
     try:
-        return await poll_youtube_device_login(payload.device_code)
+        res = await poll_youtube_device_login(payload.device_code)
+        dev_id = _resolve_request_device_id(request)
+        if dev_id and res.get("status") == "authorized" and res.get("access_token"):
+            try:
+                await asyncio.to_thread(
+                    licensing_store.save_device_google_tokens_sync,
+                    dev_id,
+                    res.get("email") or res.get("accountEmail"),
+                    res.get("access_token"),
+                    res.get("refresh_token"),
+                    int(res.get("expires_in") or 3600),
+                )
+            except Exception:
+                pass
+        return res
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Lỗi kiểm tra đăng nhập Google: {exc}") from exc
 
@@ -622,6 +638,14 @@ async def youtube_auth_status(
     email = result.get("email") or result.get("accountEmail")
     if dev_id and result.get("loggedIn") and email:
         try:
+            await asyncio.to_thread(
+                licensing_store.save_device_google_tokens_sync,
+                dev_id,
+                str(email),
+                result.get("newAccessToken") or oauth_tok,
+                x_youtube_refresh,
+                int(result.get("expiresIn") or 3600),
+            )
             await licensing_store.get_entitlement_async(
                 device_id=dev_id,
                 user_agent=request.headers.get("user-agent") or "",
@@ -1309,6 +1333,7 @@ async def api_home(
             oauth_token=oauth_tok,
             refresh_token=x_youtube_refresh,
             force_refresh=effective_refresh,
+            device_id=_resolve_request_device_id(request),
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Home feed failed: {exc}") from exc

@@ -135,7 +135,20 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
       setContinuationToken(null);
       try {
         const page = await fetchHomeFeed(feedMode, null, forceRefresh);
-        const incomingSections = page.sections ?? [];
+        if (page.fallback_reason) {
+          console.warn('[BinMusic Home]', page.fallback_reason, {
+            feed_source: page.feed_source,
+          });
+        }
+        const rawIncomingSections = page.sections ?? [];
+        const incomingSections =
+          page.feed_source === 'youtube_account_personalized'
+            ? rawIncomingSections.map((sec, idx) =>
+                idx === 0 || sec.title.toLowerCase() === 'thịnh hành'
+                  ? { ...sec, title: 'Đề xuất cho bạn' }
+                  : sec
+              )
+            : rawIncomingSections;
         let finalSections = incomingSections;
         if (forceRefresh) {
           refreshOffsetRef.current += 3;

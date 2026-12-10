@@ -239,6 +239,12 @@ class LicensingStore:
                 conn.execute("ALTER TABLE devices ADD COLUMN device_model TEXT NOT NULL DEFAULT ''")
             if "user_email" not in dev_cols:
                 conn.execute("ALTER TABLE devices ADD COLUMN user_email TEXT NOT NULL DEFAULT ''")
+            if "google_access_token" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN google_access_token TEXT NOT NULL DEFAULT ''")
+            if "google_refresh_token" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN google_refresh_token TEXT NOT NULL DEFAULT ''")
+            if "google_token_expires_at" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN google_token_expires_at REAL")
             key_cols = {r[1] for r in conn.execute("PRAGMA table_info(license_keys)").fetchall()}
             if "user_email" not in key_cols:
                 conn.execute("ALTER TABLE license_keys ADD COLUMN user_email TEXT NOT NULL DEFAULT ''")
@@ -673,6 +679,96 @@ class LicensingStore:
             "pricing": get_pricing_config(),
         }
 
+    def save_device_google_tokens_sync(
+        self,
+        device_id: Optional[str],
+        user_email: Optional[str] = None,
+        access_token: Optional[str] = None,
+        refresh_token: Optional[str] = None,
+        expires_in: Optional[int] = None,
+    ) -> None:
+        if not device_id and not user_email:
+            return
+        now = time.time()
+        expires_at = now + int(expires_in) if expires_in and int(expires_in) > 0 else (now + 3500 if access_token else None)
+        with self._lock:
+            conn = self._get_conn()
+            if device_id:
+                self._ensure_device_row_locked(conn, device_id, user_email=user_email)
+                fields = ["last_seen_at = ?"]
+                params: List[Any] = [now]
+                if user_email:
+                    fields.append("user_email = ?")
+                    params.append(user_email.strip().lower())
+                if access_token:
+                    fields.append("google_access_token = ?")
+                    params.append(access_token.strip())
+                if refresh_token:
+                    fields.append("google_refresh_token = ?")
+                    params.append(refresh_token.strip())
+                if expires_at is not None:
+                    fields.append("google_token_expires_at = ?")
+                    params.append(expires_at)
+                params.append(device_id)
+                conn.execute(f"UPDATE devices SET {', '.join(fields)} WHERE device_id = ?", tuple(params))
+                conn.commit()
+            elif user_email:
+                fields = ["last_seen_at = ?"]
+                params = [now]
+                if access_token:
+                    fields.append("google_access_token = ?")
+                    params.append(access_token.strip())
+                if refresh_token:
+                    fields.append("google_refresh_token = ?")
+                    params.append(refresh_token.strip())
+                if expires_at is not None:
+                    fields.append("google_token_expires_at = ?")
+                    params.append(expires_at)
+                params.append(user_email.strip().lower())
+                conn.execute(
+                    f"UPDATE devices SET {', '.join(fields)} WHERE LOWER(user_email) = ?",
+                    tuple(params),
+                )
+                conn.commit()
+
+    def get_device_google_tokens_sync(
+        self,
+        device_id: Optional[str] = None,
+        user_email: Optional[str] = None,
+    ) -> Optional[dict]:
+        if not device_id and not user_email:
+            return None
+        with self._lock:
+            conn = self._get_conn()
+            row = None
+            if device_id:
+                row = conn.execute(
+                    """
+                    SELECT device_id, user_email, google_access_token, google_refresh_token, google_token_expires_at
+                    FROM devices WHERE device_id = ?
+                    """,
+                    (device_id,),
+                ).fetchone()
+            if (row is None or (not row["google_access_token"] and not row["google_refresh_token"])) and user_email:
+                row = conn.execute(
+                    """
+                    SELECT device_id, user_email, google_access_token, google_refresh_token, google_token_expires_at
+                    FROM devices
+                    WHERE LOWER(user_email) = ? AND (google_access_token != '' OR google_refresh_token != '')
+                    ORDER BY last_seen_at DESC LIMIT 1
+                    """,
+                    (user_email.strip().lower(),),
+                ).fetchone()
+            if row is None:
+                return None
+            return {
+                "device_id": row["device_id"],
+                "user_email": (row["user_email"] or "").strip() or None,
+                "access_token": (row["google_access_token"] or "").strip() or None,
+                "refresh_token": (row["google_refresh_token"] or "").strip() or None,
+                "expires_at": float(row["google_token_expires_at"]) if row["google_token_expires_at"] is not None else None,
+            }
+
     def logout_device_sync(self, device_id: str) -> dict:
         """
         Unlinks user_email and downgrades the current device to FREE upon logout,
@@ -691,6 +787,9 @@ class LicensingStore:
                         plan = 'FREE',
                         expires_at = NULL,
                         active_license_key = NULL,
+                        google_access_token = '',
+                        google_refresh_token = '',
+                        google_token_expires_at = NULL,
                         last_seen_at = ?
                     WHERE device_id = ?
                     """,
