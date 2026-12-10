@@ -35,6 +35,7 @@ import {
   TrackSponsorTimeline,
   TransitionMode,
   addStoredRecentPlayedId,
+  cancelPendingVoiceRestore,
   clampCrossfadeSeconds,
   clearPersistedPlaybackState,
   computeSponsorTimeline,
@@ -1344,8 +1345,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         pendingSeekRef.current = resumeSeconds > 0 ? resumeSeconds : null;
 
         // Unlock both persistent decks on first user gesture and attach Web Audio graph
+        cancelPendingVoiceRestore();
         unlockPersistentAudioDecks(audio);
         const webAudioReady = ensureWebAudioGraph();
+        webAudioEngine.setActiveDeck(audio);
+        webAudioEngine.setPlaybackActive(true);
         if (webAudioReady && !corsDisabledRef.current) {
           audio.crossOrigin = 'anonymous';
         } else if (mode === 'proxy' && !corsDisabledRef.current) {
@@ -1938,6 +1942,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
     resetAudioElement(audioRef.current);
     stopAndResetNextDeck();
+    webAudioEngine.setPlaybackActive(false);
     webAudioEngine.stopKeepAlive();
     applyOutputGain(1);
     clearPersistedPlaybackState();
@@ -2029,7 +2034,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     unlockPersistentAudioDecks(audio);
     ensureWebAudioGraph();
-    webAudioEngine.resumeContext();
+    webAudioEngine.setActiveDeck(audio);
+    webAudioEngine.setPlaybackActive(true);
+    void webAudioEngine.resumeContext();
     webAudioEngine.startKeepAlive();
 
     const timeBeforePlay = Number.isFinite(audio.currentTime) ? audio.currentTime : savedTimeRef.current;
@@ -2079,6 +2086,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audio.pause();
     }
     stopAndResetNextDeck();
+    webAudioEngine.setPlaybackActive(false);
     webAudioEngine.stopKeepAlive();
     applyOutputGain(1);
     setIsPlaying(false);
@@ -2870,6 +2878,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   resetAudioElement(oldDeck, 'auto');
                   audioRef.current = newDeck;
                   nextDeckRef.current = oldDeck;
+                  webAudioEngine.setActiveDeck(newDeck);
                   activeStreamModeRef.current = nextDeckModeRef.current;
 
                   // Transfer precomputed SponsorBlock timeline from Deck B -> Active Deck

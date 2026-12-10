@@ -271,6 +271,10 @@ class WebAudioAutoMixEngine {
   private keepAliveGain: GainNode | null = null;
   private timeDomainBuf: Float32Array<ArrayBuffer> | null = null;
   private attached = false;
+  private activeDeck: HTMLAudioElement | null = null;
+  private playbackIntentActive = false;
+  private voiceSessionActive = false;
+  private visibilityListenerBound = false;
 
   isAttached(): boolean {
     return this.attached && this.ctx !== null;
@@ -284,10 +288,31 @@ class WebAudioAutoMixEngine {
     return this.analyser;
   }
 
+  setActiveDeck(deck: HTMLAudioElement | null): void {
+    this.activeDeck = deck;
+  }
+
+  getActiveDeck(): HTMLAudioElement | null {
+    return this.activeDeck;
+  }
+
+  setPlaybackActive(active: boolean): void {
+    this.playbackIntentActive = active;
+  }
+
+  setVoiceSessionActive(active: boolean): void {
+    this.voiceSessionActive = active;
+  }
+
   ensureGraph(deckA: HTMLAudioElement, deckB: HTMLAudioElement): boolean {
+    if (!this.activeDeck) {
+      this.activeDeck = deckA;
+    }
     if (this.attached && this.ctx) {
-      if (this.ctx.state === 'suspended') {
-        this.ctx.resume().catch(() => {});
+      if ((this.ctx.state as string) === 'suspended' || (this.ctx.state as string) === 'interrupted') {
+        if (!this.voiceSessionActive) {
+          this.ctx.resume().catch(() => {});
+        }
       }
       return true;
     }
@@ -332,12 +357,38 @@ class WebAudioAutoMixEngine {
       attachDeck(deckA, 1);
       attachDeck(deckB, 0);
 
+      // Auto-recover whenever iOS interrupts or suspends the AudioContext (calls, Siri, mic, route change)
+      ctx.onstatechange = () => {
+        const st = ctx.state as string;
+        if (
+          (st === 'interrupted' || st === 'suspended') &&
+          this.playbackIntentActive &&
+          !this.voiceSessionActive &&
+          typeof document !== 'undefined' &&
+          !document.hidden
+        ) {
+          ctx.resume().catch(() => {});
+        }
+      };
+
+      if (!this.visibilityListenerBound && typeof document !== 'undefined') {
+        this.visibilityListenerBound = true;
+        document.addEventListener('visibilitychange', () => {
+          if (!document.hidden && this.ctx && this.playbackIntentActive && !this.voiceSessionActive) {
+            const st = this.ctx.state as string;
+            if (st === 'interrupted' || st === 'suspended') {
+              this.ctx.resume().catch(() => {});
+            }
+          }
+        });
+      }
+
       this.ctx = ctx;
       this.analyser = analyser;
       this.timeDomainBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
       this.attached = true;
 
-      if (ctx.state === 'suspended') {
+      if ((ctx.state as string) === 'suspended' || (ctx.state as string) === 'interrupted') {
         ctx.resume().catch(() => {});
       }
       return true;
@@ -346,9 +397,40 @@ class WebAudioAutoMixEngine {
     }
   }
 
-  resumeContext(): void {
-    if (this.ctx && this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
+  async resumeContext(): Promise<void> {
+    if (!this.ctx) return;
+    const st = this.ctx.state as string;
+    if (st === 'suspended' || st === 'interrupted') {
+      try {
+        await this.ctx.resume();
+      } catch {
+        // ignore resume errors without user gesture
+      }
+    }
+  }
+
+  /**
+   * Smoothly restores a deck's GainNode to targetGain (default 1.0) using setTargetAtTime
+   * and resets high-pass filter to 20Hz.
+   */
+  restoreDeckGainSmooth(
+    deck: HTMLAudioElement | null,
+    targetGain = 1.0,
+    timeConstant = 0.08
+  ): boolean {
+    if (!deck || !this.ctx) return false;
+    const chain = this.chains.get(deck);
+    if (!chain) return false;
+    const clamped = Math.max(0.0, Math.min(1.0, targetGain));
+    try {
+      const now = this.ctx.currentTime;
+      chain.highpass.frequency.cancelScheduledValues(now);
+      chain.highpass.frequency.setValueAtTime(20, now);
+      chain.gain.gain.cancelScheduledValues(now);
+      chain.gain.gain.setTargetAtTime(clamped, now, timeConstant);
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -496,6 +578,99 @@ class WebAudioAutoMixEngine {
 }
 
 export const webAudioEngine = new WebAudioAutoMixEngine();
+
+// ---------------------------------------------------------------------------
+// Voice Search Audio Handoff (iOS HFP/PlayAndRecord -> Stereo A2DP Recovery)
+// ---------------------------------------------------------------------------
+
+let _wasPlayingBeforeVoice = false;
+let _voiceRestoreToken = 0;
+
+export function cancelPendingVoiceRestore(): void {
+  _voiceRestoreToken += 1;
+  _wasPlayingBeforeVoice = false;
+  webAudioEngine.setVoiceSessionActive(false);
+}
+
+/**
+ * Call immediately BEFORE starting SpeechRecognition / getUserMedia.
+ * Saves current playback state and pauses the active deck cleanly so iOS does not
+ * force the running <audio> stream into muffled 16kHz HFP voice-call mode.
+ */
+export function prepareAudioForVoiceSearch(
+  activeDeck: HTMLAudioElement | null,
+  isCurrentlyPlaying: boolean
+): boolean {
+  _voiceRestoreToken += 1;
+  const deck = activeDeck ?? webAudioEngine.getActiveDeck();
+  const wasPlaying = Boolean(isCurrentlyPlaying || (deck && !deck.paused));
+  _wasPlayingBeforeVoice = wasPlaying;
+  webAudioEngine.setVoiceSessionActive(true);
+  webAudioEngine.stopKeepAlive();
+
+  if (deck && !deck.paused) {
+    try {
+      deck.pause();
+    } catch {
+      // ignore
+    }
+  }
+  return wasPlaying;
+}
+
+/**
+ * Call AFTER the microphone / SpeechRecognition session has completely stopped.
+ * Waits 400ms for iOS to switch audio routing from HFP/PlayAndRecord back to Stereo A2DP,
+ * resumes suspended/interrupted AudioContext, smoothly restores GainNode to 1.0,
+ * and resumes playback if music was playing beforehand (or if auto-playing a new track).
+ */
+export async function restoreAudioAfterVoice(
+  shouldAutoPlayNewTrack = false,
+  activeDeck?: HTMLAudioElement | null,
+  onResume?: () => void
+): Promise<void> {
+  const token = ++_voiceRestoreToken;
+  const shouldResume = Boolean(shouldAutoPlayNewTrack || _wasPlayingBeforeVoice);
+  _wasPlayingBeforeVoice = false;
+  webAudioEngine.setVoiceSessionActive(false);
+
+  // Wait 400ms for iOS / Bluetooth / CarPlay to exit PlayAndRecord (HFP 16kHz) -> Stereo A2DP
+  await new Promise<void>((resolve) => {
+    window.setTimeout(resolve, 400);
+  });
+
+  // Abort if user already started a new track or reopened voice search during the 400ms window
+  if (token !== _voiceRestoreToken) return;
+
+  const deck = activeDeck ?? webAudioEngine.getActiveDeck();
+  await webAudioEngine.resumeContext();
+
+  if (deck) {
+    webAudioEngine.restoreDeckGainSmooth(deck, 1.0, 0.08);
+    try {
+      deck.muted = false;
+      if (!isIOSHardwareVolumeLocked()) {
+        deck.volume = 1.0;
+      }
+    } catch {
+      // ignore hardware volume lock on iOS
+    }
+  }
+
+  if (shouldResume) {
+    webAudioEngine.setPlaybackActive(true);
+    webAudioEngine.startKeepAlive();
+    if (onResume) {
+      onResume();
+    } else if (deck && deck.getAttribute('src')) {
+      try {
+        await deck.play();
+      } catch {
+        // ignore autoplay rejection if gesture expired
+      }
+    }
+  }
+}
 
 export interface NetworkConnectionLike {
   effectiveType?: string;

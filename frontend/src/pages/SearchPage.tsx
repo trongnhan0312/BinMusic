@@ -27,6 +27,11 @@ import {
   removeSearchHistoryItem,
   searchYouTube,
 } from '../services/api';
+import {
+  cancelPendingVoiceRestore,
+  prepareAudioForVoiceSearch,
+  restoreAudioAfterVoice,
+} from '../store/playerStore';
 import { Track } from '../types/music';
 
 interface BrowserSpeechRecognitionEvent {
@@ -84,7 +89,8 @@ function pickedItemToTrack(item: PickedSearchItem): Track {
 }
 
 export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackActions }) => {
-  const { currentTrack, isPlaying, playSingleTrackWithRadio } = usePlayer();
+  const { currentTrack, isPlaying, playSingleTrackWithRadio, pause, resume, getAudioElement } =
+    usePlayer();
 
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<Track[]>([]);
@@ -105,8 +111,73 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
   const searchAbortRef = useRef<AbortController | null>(null);
   const suggestTimerRef = useRef<number | null>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const voiceTimeoutRef = useRef<number | null>(null);
   const voiceTranscriptRef = useRef('');
   const voiceSubmittedRef = useRef(false);
+  const voiceRestoredRef = useRef(false);
+
+  const releaseVoiceSession = (options?: {
+    shouldAutoPlayNewTrack?: boolean;
+    skipRestore?: boolean;
+  }) => {
+    if (voiceTimeoutRef.current !== null) {
+      window.clearTimeout(voiceTimeoutRef.current);
+      voiceTimeoutRef.current = null;
+    }
+
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (rec) {
+      rec.onstart = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.stop();
+      } catch {
+        // ignore if already stopped
+      }
+      try {
+        rec.abort();
+      } catch {
+        // ignore if already aborted
+      }
+    }
+
+    // Release any active getUserMedia tracks so iOS immediately turns off the orange mic dot & exits PlayAndRecord
+    if (mediaStreamRef.current) {
+      try {
+        mediaStreamRef.current.getTracks().forEach((track) => {
+          try {
+            track.stop();
+          } catch {
+            // ignore
+          }
+        });
+      } catch {
+        // ignore
+      }
+      mediaStreamRef.current = null;
+    }
+
+    setIsListening(false);
+
+    if (options?.skipRestore) {
+      voiceRestoredRef.current = true;
+      cancelPendingVoiceRestore();
+      return;
+    }
+
+    if (!voiceRestoredRef.current) {
+      voiceRestoredRef.current = true;
+      void restoreAudioAfterVoice(
+        Boolean(options?.shouldAutoPlayNewTrack),
+        getAudioElement(),
+        resume
+      );
+    }
+  };
 
   // Live debounced (400ms) autocomplete with AbortController
   useEffect(() => {
@@ -154,13 +225,8 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
       if (suggestTimerRef.current !== null) {
         window.clearTimeout(suggestTimerRef.current);
       }
-      if (recognitionRef.current) {
-        try {
-          recognitionRef.current.abort();
-        } catch {
-          // ignore
-        }
-        recognitionRef.current = null;
+      if (recognitionRef.current || mediaStreamRef.current || voiceTimeoutRef.current !== null) {
+        releaseVoiceSession({ shouldAutoPlayNewTrack: false });
       }
     };
   }, []);
@@ -207,12 +273,8 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
   const handleToggleVoiceSearch = () => {
     setVoiceMessage(null);
 
-    if (isListening && recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch {
-        setIsListening(false);
-      }
+    if (isListening || recognitionRef.current) {
+      releaseVoiceSession({ shouldAutoPlayNewTrack: false });
       return;
     }
 
@@ -220,6 +282,14 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
     if (!SpeechCtor) {
       setVoiceMessage('Trình duyệt hiện tại chưa hỗ trợ tìm kiếm bằng giọng nói.');
       return;
+    }
+
+    // Step 1: Save playback state & cleanly pause active deck BEFORE opening mic
+    // so iOS Safari never forces running audio into muffled 16kHz HFP voice-call channel.
+    const activeDeck = getAudioElement();
+    const wasPlaying = prepareAudioForVoiceSearch(activeDeck, isPlaying);
+    if (wasPlaying) {
+      pause();
     }
 
     try {
@@ -231,6 +301,21 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
 
       voiceTranscriptRef.current = '';
       voiceSubmittedRef.current = false;
+      voiceRestoredRef.current = false;
+
+      // Safety timer (12s) so microphone session can never hang open on iOS
+      if (voiceTimeoutRef.current !== null) {
+        window.clearTimeout(voiceTimeoutRef.current);
+      }
+      voiceTimeoutRef.current = window.setTimeout(() => {
+        voiceTimeoutRef.current = null;
+        const fallback = voiceTranscriptRef.current.trim();
+        releaseVoiceSession({ shouldAutoPlayNewTrack: false });
+        if (fallback && !voiceSubmittedRef.current) {
+          voiceSubmittedRef.current = true;
+          performSearch(undefined, fallback);
+        }
+      }, 12000);
 
       recognition.onstart = () => {
         setIsListening(true);
@@ -257,15 +342,16 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
         }
         if (finalText.trim() && !voiceSubmittedRef.current) {
           voiceSubmittedRef.current = true;
-          setIsListening(false);
+          // Immediately terminate mic session & restore stereo A2DP playback after 400ms
+          releaseVoiceSession({ shouldAutoPlayNewTrack: false });
           // Populate query, save to history, and fetch results list ONLY (never auto-play)
           performSearch(undefined, finalText.trim());
         }
       };
 
       recognition.onerror = (event) => {
-        setIsListening(false);
         const code = event?.error || '';
+        releaseVoiceSession({ shouldAutoPlayNewTrack: false });
         if (code === 'not-allowed' || code === 'service-not-allowed') {
           setVoiceMessage('Vui lòng cấp quyền Micro cho trình duyệt để tìm kiếm bằng giọng nói.');
         } else if (code === 'no-speech') {
@@ -278,11 +364,8 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
       };
 
       recognition.onend = () => {
-        setIsListening(false);
-        if (recognitionRef.current === recognition) {
-          recognitionRef.current = null;
-        }
         const fallbackTranscript = voiceTranscriptRef.current.trim();
+        releaseVoiceSession({ shouldAutoPlayNewTrack: false });
         if (fallbackTranscript && !voiceSubmittedRef.current) {
           voiceSubmittedRef.current = true;
           performSearch(undefined, fallbackTranscript);
@@ -292,7 +375,7 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
       recognitionRef.current = recognition;
       recognition.start();
     } catch {
-      setIsListening(false);
+      releaseVoiceSession({ shouldAutoPlayNewTrack: false });
       setVoiceMessage('Vui lòng cấp quyền Micro cho trình duyệt để tìm kiếm bằng giọng nói.');
     }
   };
@@ -310,6 +393,11 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
   };
 
   const handleSelectTrack = (track: Track) => {
+    if (isListening || recognitionRef.current || mediaStreamRef.current) {
+      releaseVoiceSession({ skipRestore: true });
+    } else {
+      cancelPendingVoiceRestore();
+    }
     setPickedItems(recordPickedTrack(track));
     playSingleTrackWithRadio(track);
   };
