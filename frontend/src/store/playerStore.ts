@@ -377,3 +377,45 @@ export function isIOSHardwareVolumeLocked(): boolean {
   if (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) return true;
   return false;
 }
+
+/**
+ * Performs a short (~150ms) linear volume ramp to eliminate audio pop/click
+ * at ad <-> music transitions on desktop/Android (no-op on iOS where volume is hardware-locked).
+ */
+export function rampAudioVolume(
+  audio: HTMLAudioElement | null,
+  fromVolume: number,
+  toVolume: number,
+  durationMs = 150
+): void {
+  if (!audio || isIOSHardwareVolumeLocked()) return;
+  const startVol = Math.max(0, Math.min(1, fromVolume));
+  const endVol = Math.max(0, Math.min(1, toVolume));
+  try {
+    audio.volume = startVol;
+  } catch {
+    return;
+  }
+  if (durationMs <= 0 || Math.abs(endVol - startVol) < 0.01) {
+    try {
+      audio.volume = endVol;
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  const startedAt = performance.now();
+  const step = (now: number) => {
+    const progress = Math.min(1, (now - startedAt) / durationMs);
+    const val = startVol + (endVol - startVol) * progress;
+    try {
+      audio.volume = Math.max(0, Math.min(1, val));
+    } catch {
+      return;
+    }
+    if (progress < 1) {
+      window.requestAnimationFrame(step);
+    }
+  };
+  window.requestAnimationFrame(step);
+}
