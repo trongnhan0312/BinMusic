@@ -306,6 +306,26 @@ export function setStoredCrossfadeSeconds(seconds: number): void {
   }
 }
 
+const SPONSORBLOCK_ENABLED_KEY = 'binmusic_sponsorblock_enabled';
+
+export function getStoredSponsorBlockEnabled(): boolean {
+  try {
+    const raw = localStorage.getItem(SPONSORBLOCK_ENABLED_KEY);
+    if (raw === null) return true; // enabled by default
+    return raw !== '0' && raw !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function setStoredSponsorBlockEnabled(enabled: boolean): void {
+  try {
+    localStorage.setItem(SPONSORBLOCK_ENABLED_KEY, enabled ? '1' : '0');
+  } catch {
+    // ignore storage errors
+  }
+}
+
 /**
  * Detects iOS / iPadOS devices where HTMLAudioElement.volume is hardware-locked to 1.0.
  */

@@ -710,6 +710,58 @@ export async function fetchTrackLyrics(track: Track): Promise<TrackLyrics | null
   return data.lyrics ?? null;
 }
 
+export interface SponsorBlockSegment {
+  start: number;
+  end: number;
+  category: string;
+}
+
+export interface SponsorBlockResult {
+  videoID: string;
+  segments: SponsorBlockSegment[];
+  introSkipTo: number | null;
+  outroStartAt: number | null;
+}
+
+const _sponsorBlockCache = new Map<string, SponsorBlockResult>();
+
+export async function fetchSponsorBlockSegments(videoID: string): Promise<SponsorBlockResult> {
+  const empty: SponsorBlockResult = {
+    videoID,
+    segments: [],
+    introSkipTo: null,
+    outroStartAt: null,
+  };
+  if (!videoID) return empty;
+  const cached = _sponsorBlockCache.get(videoID);
+  if (cached) return cached;
+
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 1600);
+  try {
+    const data = await fetchJson<SponsorBlockResult>(
+      `/sponsorblock/${encodeURIComponent(videoID)}`,
+      { signal: controller.signal }
+    );
+    const normalized: SponsorBlockResult = {
+      videoID,
+      segments: Array.isArray(data?.segments) ? data.segments : [],
+      introSkipTo: typeof data?.introSkipTo === 'number' ? data.introSkipTo : null,
+      outroStartAt: typeof data?.outroStartAt === 'number' ? data.outroStartAt : null,
+    };
+    if (_sponsorBlockCache.size >= 300) {
+      const oldest = _sponsorBlockCache.keys().next().value;
+      if (oldest) _sponsorBlockCache.delete(oldest);
+    }
+    _sponsorBlockCache.set(videoID, normalized);
+    return normalized;
+  } catch {
+    return empty;
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
+
 export async function testBackendHealth(customUrl?: string): Promise<string> {
   const target = (customUrl ?? '').trim().replace(/\/+$/, '') || getApiBaseUrl();
   const res = await fetch(`${target}/health`);

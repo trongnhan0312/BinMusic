@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { Loader2, Pause, Play, SkipForward } from 'lucide-react';
 import { usePlayer, usePlayerProgress } from '../context/PlayerContext';
 import { getThumbnailFallback } from '../utils/time';
@@ -28,14 +28,51 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
     isBuffering,
     togglePlayPause,
     nextTrack,
+    previousTrack,
   } = usePlayer();
 
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const swipedRef = useRef(false);
+
   if (!currentTrack) return null;
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    const t = e.touches[0];
+    if (!t) return;
+    touchStartRef.current = { x: t.clientX, y: t.clientY };
+    swipedRef.current = false;
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    if (!start) return;
+    const t = e.changedTouches[0];
+    if (!t) return;
+    const dx = t.clientX - start.x;
+    const dy = t.clientY - start.y;
+    if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+      swipedRef.current = true;
+      if (dx < 0) {
+        nextTrack(true);
+      } else {
+        previousTrack();
+      }
+      window.setTimeout(() => {
+        swipedRef.current = false;
+      }, 260);
+    }
+  };
 
   return (
     <div
       className="mini-player"
-      onClick={onOpenFullPlayer}
+      onTouchStart={handleTouchStart}
+      onTouchEnd={handleTouchEnd}
+      onClick={() => {
+        if (swipedRef.current) return;
+        onOpenFullPlayer();
+      }}
       role="button"
       tabIndex={0}
       onKeyDown={(e) => {

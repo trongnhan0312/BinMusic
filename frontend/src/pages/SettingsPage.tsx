@@ -55,7 +55,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onShowToast,
 }) => {
   const { records, totalStorageFormatted, removeAllDownloads } = useOffline();
-  const { transitionMode, crossfadeSeconds, setTransitionMode, setCrossfadeSeconds } = usePlayer();
+  const {
+    transitionMode,
+    crossfadeSeconds,
+    sponsorBlockEnabled,
+    setTransitionMode,
+    setCrossfadeSeconds,
+    setSponsorBlockEnabled,
+  } = usePlayer();
   const { deviceId, entitlement, isPro, isTrial, trialDaysLeft, openUpgradeModal } =
     useEntitlement();
 
@@ -592,6 +599,34 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </div>
                 </div>
               )}
+            </div>
+            <div className="settings-divider" />
+            <div className="settings-toggle-row">
+              <div style={{ minWidth: 0, paddingRight: 10 }}>
+                <div style={{ fontSize: 14, fontWeight: 500 }}>
+                  Tự bỏ qua đoạn không có nhạc (SponsorBlock)
+                </div>
+                <div className="row-sub-text" style={{ marginTop: 2 }}>
+                  Bỏ qua intro nói chuyện &amp; nối AutoMix ngay trước đoạn outro của MV
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={sponsorBlockEnabled}
+                className={`bin-toggle-switch ${sponsorBlockEnabled ? 'is-on' : ''}`}
+                onClick={() => {
+                  const next = !sponsorBlockEnabled;
+                  setSponsorBlockEnabled(next);
+                  onShowToast(
+                    next
+                      ? 'Đã bật SponsorBlock (tự bỏ qua đoạn không có nhạc)'
+                      : 'Đã tắt SponsorBlock'
+                  );
+                }}
+              >
+                <span className="bin-toggle-knob" />
+              </button>
             </div>
             <div className="settings-divider" />
             <div className="settings-toggle-row">

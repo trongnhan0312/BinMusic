@@ -51,10 +51,12 @@ _home_cache: Dict[str, Tuple[dict, float]] = {}
 _search_cache: TTLCache[List[dict]] = TTLCache(max_entries=500)
 _suggestions_cache: TTLCache[List[str]] = TTLCache(max_entries=400)
 _lyrics_cache: TTLCache[dict] = TTLCache(max_entries=400)
+_sponsorblock_cache: TTLCache[dict] = TTLCache(max_entries=1000)
 _search_sf = SingleFlight()
 _suggestions_sf = SingleFlight()
 _home_sf = SingleFlight()
 _lyrics_sf = SingleFlight()
+_sponsorblock_sf = SingleFlight()
 _yt_shared_http_client: Optional[httpx.AsyncClient] = None
 
 
@@ -782,6 +784,7 @@ def clear_all_caches() -> None:
     _search_cache.clear()
     _suggestions_cache.clear()
     _lyrics_cache.clear()
+    _sponsorblock_cache.clear()
     persistent_cache.clear_all()
 
 
@@ -2773,6 +2776,27 @@ async def fetch_lyrics(
     return await _lyrics_sf.do(cache_key, _resolve_lyrics)
 
 
+def _scale_lrc_lines(lines: List[dict], ratio: float) -> List[dict]:
+    """Proportionally scales synced LRC line/word timestamps (e.g. for Remix / sped-up variants)."""
+    if not lines or abs(ratio - 1.0) < 0.005:
+        return lines
+    scaled: List[dict] = []
+    for ln in lines:
+        t = round(float(ln["time"]) * ratio, 3) if ln.get("time") is not None else None
+        et = round(float(ln["endTime"]) * ratio, 3) if ln.get("endTime") is not None else None
+        words = []
+        for w in ln.get("words") or []:
+            words.append(
+                {
+                    **w,
+                    "startTime": round(float(w["startTime"]) * ratio, 3),
+                    "endTime": round(float(w["endTime"]) * ratio, 3),
+                }
+            )
+        scaled.append({**ln, "time": t, "endTime": et, "words": words})
+    return scaled
+
+
 async def _fetch_lyrics_uncached(
     title: str,
     artist: str,
@@ -2798,33 +2822,7 @@ async def _fetch_lyrics_uncached(
     has_intro_risk = _has_video_intro_risk(title, artist)
     effective_duration = float(duration or 0.0)
 
-    # Step 2: Prefer official manual captions from the exact YouTube video (100% in sync even for Remixes/MVs)
-    if video_id:
-        yt_captions, yt_duration = await _fetch_youtube_manual_captions(video_id)
-        if effective_duration <= 0 and yt_duration > 0:
-            effective_duration = yt_duration
-        if _is_mashup_or_long_mix(title, effective_duration):
-            return _cache_and_return(
-                {
-                    "type": "none",
-                    "isSynced": False,
-                    "lines": [],
-                    "source": "BinMusic",
-                    "reason": "Không hỗ trợ lời bài hát cho bản Mix/Nonstop",
-                }
-            )
-        if yt_captions:
-            return _cache_and_return(
-                {
-                    "type": "synced",
-                    "isSynced": True,
-                    "lines": yt_captions,
-                    "source": "YouTube Captions",
-                    "isRemix": is_remix,
-                }
-            )
-
-    # Step 3: Extract clean core song title(s) and validate strictly against LRCLib trackName
+    # Step 2: Primary source — LRCLIB (with proportional time-scaling for Remix tracks)
     title_candidates = _extract_title_candidates(title, artist)
     cleaned_artist = _clean_lyrics_artist(artist)
     artist_is_remix_channel = bool(_CHANNEL_HINT_RE.search(_strip_diacritics(artist)))
@@ -2878,12 +2876,14 @@ async def _fetch_lyrics_uncached(
             # Sort by closest duration among strong title matches so exact audio version wins
             scored_hits.sort(key=lambda item: (item[1], -round(item[0], 2)))
 
-            # Step 4: Strict sync guard — NEVER allow synced lyrics when duration is unknown or drifts
-            # Studio/Topic tracks allow <= 1.5s diff; MV/Live/Video tracks (prone to intros) require <= 0.8s
+            # Synced lyrics from LRCLIB: exact match for studio tracks, proportional scaling for Remix tracks
             max_sync_diff = 0.8 if has_intro_risk else 1.5
-            if not is_remix and effective_duration > 0:
+            if effective_duration > 0:
                 for _, dur_diff, hit in scored_hits:
-                    if hit.get("syncedLyrics") and dur_diff <= max_sync_diff:
+                    if not hit.get("syncedLyrics"):
+                        continue
+                    h_dur = float(hit.get("duration") or 0)
+                    if not is_remix and dur_diff <= max_sync_diff:
                         lines = _parse_lrc(hit["syncedLyrics"])
                         if lines:
                             return _cache_and_return(
@@ -2895,8 +2895,22 @@ async def _fetch_lyrics_uncached(
                                     "isRemix": False,
                                 }
                             )
+                    elif is_remix and h_dur > 30:
+                        ratio = effective_duration / h_dur
+                        if 0.72 <= ratio <= 1.38:
+                            lines = _parse_lrc(hit["syncedLyrics"])
+                            if lines:
+                                return _cache_and_return(
+                                    {
+                                        "type": "synced",
+                                        "isSynced": True,
+                                        "lines": _scale_lrc_lines(lines, ratio),
+                                        "source": "LRCLib (Remix Sync)",
+                                        "isRemix": True,
+                                    }
+                                )
 
-            # Fallback to clean static plain lyrics (for Remix / MV intro / duration diff > threshold)
+            # Plain lyrics fallback from LRCLIB
             scored_hits.sort(key=lambda item: (-round(item[0], 2), item[1]))
             best_hit = scored_hits[0][2]
             raw_plain = best_hit.get("plainLyrics") or best_hit.get("syncedLyrics") or ""
@@ -2921,6 +2935,32 @@ async def _fetch_lyrics_uncached(
         except Exception:
             continue
 
+    # Step 3: Automatic fallback to YouTube Transcript / Captions when not found on LRCLIB
+    if video_id:
+        yt_captions, yt_duration = await _fetch_youtube_manual_captions(video_id)
+        if effective_duration <= 0 and yt_duration > 0:
+            effective_duration = yt_duration
+        if _is_mashup_or_long_mix(title, effective_duration):
+            return _cache_and_return(
+                {
+                    "type": "none",
+                    "isSynced": False,
+                    "lines": [],
+                    "source": "BinMusic",
+                    "reason": "Không hỗ trợ lời bài hát cho bản Mix/Nonstop",
+                }
+            )
+        if yt_captions:
+            return _cache_and_return(
+                {
+                    "type": "synced",
+                    "isSynced": True,
+                    "lines": yt_captions,
+                    "source": "YouTube Transcript",
+                    "isRemix": is_remix,
+                }
+            )
+
     return _cache_and_return(
         {
             "type": "none",
@@ -2930,3 +2970,86 @@ async def _fetch_lyrics_uncached(
             "reason": "Chưa tìm thấy lời cho bài hát này",
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# SponsorBlock API (music_offtopic, intro, outro — 1.5s timeout + 24h cache)
+# ---------------------------------------------------------------------------
+
+SPONSORBLOCK_CACHE_TTL = 24 * 60 * 60  # 24 hours
+SPONSORBLOCK_EMPTY_TTL = 30 * 60  # 30 minutes for 404/empty responses
+
+
+async def fetch_sponsorblock_segments(video_id: str) -> dict:
+    clean_vid = validate_video_id(video_id)
+    if not clean_vid:
+        return {"videoID": video_id, "segments": [], "introSkipTo": None, "outroStartAt": None}
+
+    cached = _sponsorblock_cache.get(clean_vid)
+    if cached is not None:
+        return cached
+
+    async def _do_fetch() -> dict:
+        empty = {"videoID": clean_vid, "segments": [], "introSkipTo": None, "outroStartAt": None}
+        try:
+            client = _get_yt_http_client()
+            resp = await client.get(
+                "https://sponsor.ajay.app/api/skipSegments",
+                params={
+                    "videoID": clean_vid,
+                    "categories": '["music_offtopic","intro","outro"]',
+                },
+                headers={"User-Agent": "BinMusic/2.4"},
+                timeout=1.5,
+            )
+            if resp.status_code == 404:
+                _sponsorblock_cache.set(clean_vid, empty, SPONSORBLOCK_EMPTY_TTL)
+                return empty
+            if resp.status_code != 200:
+                return empty
+
+            raw = resp.json()
+            if not isinstance(raw, list):
+                _sponsorblock_cache.set(clean_vid, empty, SPONSORBLOCK_EMPTY_TTL)
+                return empty
+
+            segments: List[dict] = []
+            intro_skip_to: Optional[float] = None
+            outro_start_at: Optional[float] = None
+
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                seg = item.get("segment")
+                cat = str(item.get("category") or "")
+                if not isinstance(seg, list) or len(seg) < 2:
+                    continue
+                try:
+                    start_s = float(seg[0])
+                    end_s = float(seg[1])
+                except (TypeError, ValueError):
+                    continue
+                if end_s <= start_s:
+                    continue
+                segments.append({"start": round(start_s, 2), "end": round(end_s, 2), "category": cat})
+
+                if cat in ("music_offtopic", "intro") and start_s <= 15.0 and 4.0 <= end_s <= 180.0:
+                    if intro_skip_to is None or end_s > intro_skip_to:
+                        intro_skip_to = round(end_s, 2)
+
+                if cat in ("outro", "music_offtopic") and start_s >= 30.0 and (end_s - start_s) >= 3.0:
+                    if outro_start_at is None or start_s < outro_start_at:
+                        outro_start_at = round(start_s, 2)
+
+            payload = {
+                "videoID": clean_vid,
+                "segments": segments,
+                "introSkipTo": intro_skip_to,
+                "outroStartAt": outro_start_at,
+            }
+            _sponsorblock_cache.set(clean_vid, payload, SPONSORBLOCK_CACHE_TTL)
+            return payload
+        except Exception:
+            return empty
+
+    return await _sponsorblock_sf.do(clean_vid, _do_fetch)

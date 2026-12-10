@@ -944,7 +944,13 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
               }}
             >
               <Moon size={18} />
-              <span>Hẹn giờ</span>
+              <span>
+                {sleepTimerRemaining !== null
+                  ? formatTime(sleepTimerRemaining)
+                  : stopAfterCurrentTrack
+                    ? 'Hết bài'
+                    : 'Hẹn giờ'}
+              </span>
             </button>
 
             {showSleepMenu && (

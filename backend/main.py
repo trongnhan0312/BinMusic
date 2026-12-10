@@ -62,6 +62,7 @@ try:
         fetch_radio_tracks,
         fetch_remote_playlist_tracks,
         fetch_search_suggestions,
+        fetch_sponsorblock_segments,
         normalize_cookie_header,
         poll_youtube_device_login,
         refresh_youtube_oauth_token,
@@ -110,6 +111,7 @@ except ImportError:
         fetch_radio_tracks,
         fetch_remote_playlist_tracks,
         fetch_search_suggestions,
+        fetch_sponsorblock_segments,
         normalize_cookie_header,
         poll_youtube_device_login,
         refresh_youtube_oauth_token,
@@ -1121,6 +1123,14 @@ async def api_lyrics_by_video(
 ) -> dict:
     result = await fetch_lyrics(title=title, artist=artist, duration=duration, video_id=video_id)
     return {"lyrics": result}
+
+
+@protected_router.get("/sponsorblock/{video_id}")
+async def api_sponsorblock(video_id: str) -> dict:
+    clean_id = validate_video_id(video_id)
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    return await fetch_sponsorblock_segments(clean_id)
 
 
 # ---------------------------------------------------------------------------

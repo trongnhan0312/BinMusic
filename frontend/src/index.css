@@ -112,12 +112,9 @@ body,
 
 .lg-pill,
 .liquid-glass-pill {
-  background: var(--lg-pill-bg);
-  backdrop-filter: var(--lg-blur-bar);
-  -webkit-backdrop-filter: var(--lg-blur-bar);
-  border: 1px solid var(--lg-border);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 9999px;
-  box-shadow: var(--lg-shadow-bar);
   transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background 200ms ease;
 }
 
@@ -2906,4 +2903,111 @@ button:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* SimpMusic-style 4-row Horizontal Scroll-Snap Quick Picks Grid */
+.quick-picks-grid {
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-rows: repeat(4, auto);
+  grid-auto-columns: minmax(268px, 84vw);
+  gap: 8px 12px;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: none;
+  margin: 0 -16px;
+  padding: 2px 16px 4px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.quick-picks-grid::-webkit-scrollbar {
+  display: none;
+}
+
+.quick-pick-item {
+  scroll-snap-align: start;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 6px 6px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  cursor: pointer;
+  min-width: 0;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background 180ms ease;
+}
+
+.quick-pick-item:active {
+  transform: scale(0.98);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.quick-pick-item.is-current {
+  background: rgba(0, 229, 163, 0.1);
+  border-color: rgba(0, 229, 163, 0.35);
+}
+
+.quick-pick-thumb {
+  width: 48px;
+  height: 48px;
+  border-radius: 9px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.quick-pick-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.quick-pick-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-pick-sub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Native-feel iOS Toggle Switch (SponsorBlock) */
+.bin-toggle-switch {
+  position: relative;
+  width: 46px;
+  height: 27px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  flex-shrink: 0;
+  transition: background 200ms ease, border-color 200ms ease;
+}
+
+.bin-toggle-switch.is-on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.bin-toggle-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 21px;
+  height: 21px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.32);
+  transform: translate3d(0, 0, 0);
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.bin-toggle-switch.is-on .bin-toggle-knob {
+  transform: translate3d(19px, 0, 0);
 }

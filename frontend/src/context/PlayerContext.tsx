@@ -10,6 +10,7 @@ import React, {
 import {
   abortPendingPrefetches,
   fetchRadioTracks,
+  fetchSponsorBlockSegments,
   getAudioStreamProxyUrl,
   invalidateDirectAudioCache,
   recordPickedTrack,
@@ -34,6 +35,7 @@ import {
   getStoredAudioQuality,
   getStoredAudioQualityMode,
   getStoredCrossfadeSeconds,
+  getStoredSponsorBlockEnabled,
   getStoredTransitionMode,
   isIOSHardwareVolumeLocked,
   loadPersistedPlaybackState,
@@ -44,6 +46,7 @@ import {
   setStoredAudioQuality,
   setStoredAudioQualityMode,
   setStoredCrossfadeSeconds,
+  setStoredSponsorBlockEnabled,
   setStoredTransitionMode,
   shouldUseFastStartSaverQuality,
 } from '../store/playerStore';
@@ -70,6 +73,7 @@ interface PlayerContextValue {
   audioQuality: AudioQuality;
   transitionMode: TransitionMode;
   crossfadeSeconds: number;
+  sponsorBlockEnabled: boolean;
   isRadioMode: boolean;
   isFetchingRadio: boolean;
   sleepTimerRemaining: number | null;
@@ -99,6 +103,7 @@ interface PlayerContextValue {
   setTransitionMode: (mode: TransitionMode) => void;
   cycleTransitionMode: () => void;
   setCrossfadeSeconds: (seconds: number) => void;
+  setSponsorBlockEnabled: (enabled: boolean) => void;
   setSleepTimer: (minutes: number) => void;
   setSleepTimerEndOfTrack: () => void;
   cancelSleepTimer: () => void;
@@ -167,6 +172,22 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [crossfadeSeconds, setCrossfadeSecondsState] = useState<number>(() =>
     getStoredCrossfadeSeconds()
   );
+  const [sponsorBlockEnabled, setSponsorBlockEnabledState] = useState<boolean>(() =>
+    getStoredSponsorBlockEnabled()
+  );
+  const sponsorBlockEnabledRef = useRef<boolean>(sponsorBlockEnabled);
+  const sponsorOutroAtRef = useRef<number | null>(null);
+  const sponsorIntroSkippedRef = useRef<boolean>(false);
+  sponsorBlockEnabledRef.current = sponsorBlockEnabled;
+
+  const setSponsorBlockEnabled = useCallback((enabled: boolean) => {
+    sponsorBlockEnabledRef.current = enabled;
+    setSponsorBlockEnabledState(enabled);
+    setStoredSponsorBlockEnabled(enabled);
+    if (!enabled) {
+      sponsorOutroAtRef.current = null;
+    }
+  }, []);
 
   // Persistent Dual-Deck HTMLAudioElements (deckA <-> deckB) for zero-stutter AutoMix/Crossfade handoff
   const deckARef = useRef<HTMLAudioElement | null>(null);
@@ -639,6 +660,42 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       finishHandledRef.current = false;
       shouldPlayRef.current = true;
+      sponsorOutroAtRef.current = null;
+      sponsorIntroSkippedRef.current = resumeSeconds > 0;
+
+      // Non-blocking SponsorBlock lookup (1.5s timeout, cached): auto-skip talking intro & trigger AutoMix before outro
+      if (sponsorBlockEnabledRef.current && track?.videoID) {
+        fetchSponsorBlockSegments(track.videoID)
+          .then((sb) => {
+            if (playRequestIdRef.current !== reqId || !sponsorBlockEnabledRef.current) return;
+            if (sb.outroStartAt && sb.outroStartAt > 20) {
+              sponsorOutroAtRef.current = sb.outroStartAt;
+            }
+            if (
+              !sponsorIntroSkippedRef.current &&
+              sb.introSkipTo &&
+              sb.introSkipTo >= 4 &&
+              resumeSeconds <= 0
+            ) {
+              sponsorIntroSkippedRef.current = true;
+              const curAudio = audioRef.current;
+              if (curAudio && curAudio.readyState >= 1) {
+                if (curAudio.currentTime < sb.introSkipTo - 1) {
+                  try {
+                    curAudio.currentTime = sb.introSkipTo;
+                    savedTimeRef.current = sb.introSkipTo;
+                    setCurrentTime(sb.introSkipTo);
+                  } catch {
+                    pendingSeekRef.current = sb.introSkipTo;
+                  }
+                }
+              } else {
+                pendingSeekRef.current = sb.introSkipTo;
+              }
+            }
+          })
+          .catch(() => {});
+      }
 
       if (!forceCacheBust && resumeSeconds <= 0) {
         errorGuardRef.current.reset();
@@ -1642,10 +1699,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           persistPlaybackSnapshot(true);
         }
 
-        // Guard against overshooting authoritative duration + Apple Music AutoMix / 1-12s Crossfade engine
+        // Guard against overshooting authoritative duration + Apple Music AutoMix / 1-12s Crossfade + SponsorBlock Outro
         const authDur = authoritativeDurationRef.current;
         const rawDur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
-        const effectiveDur = authDur > 1 && (rawDur <= 0 || rawDur > authDur + 5) ? authDur : rawDur;
+        const baseDur = authDur > 1 && (rawDur <= 0 || rawDur > authDur + 5) ? authDur : rawDur;
+        const sbOutro =
+          sponsorBlockEnabledRef.current &&
+          sponsorOutroAtRef.current !== null &&
+          sponsorOutroAtRef.current > 20 &&
+          (baseDur <= 0 || sponsorOutroAtRef.current < baseDur - 1.5)
+            ? sponsorOutroAtRef.current
+            : null;
+        const effectiveDur = sbOutro !== null ? sbOutro : baseDur;
         const mode = transitionModeRef.current;
         const cfSec = clampCrossfadeSeconds(crossfadeSecondsRef.current);
         const curIdx = indexRef.current;
@@ -1890,7 +1955,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           applyOutputGain(1);
         }
 
-        if (authDur > 1 && t >= authDur - 0.35 && !audio.paused) {
+        if (
+          ((authDur > 1 && t >= authDur - 0.35) || (sbOutro !== null && t >= sbOutro - 0.3)) &&
+          !audio.paused
+        ) {
           stopAndResetNextDeck();
           handleTrackFinish();
           return;
@@ -2177,6 +2245,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audioQuality,
       transitionMode,
       crossfadeSeconds,
+      sponsorBlockEnabled,
       isRadioMode,
       isFetchingRadio,
       sleepTimerRemaining,
@@ -2206,6 +2275,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setTransitionMode,
       cycleTransitionMode,
       setCrossfadeSeconds,
+      setSponsorBlockEnabled,
       setSleepTimer,
       setSleepTimerEndOfTrack,
       cancelSleepTimer,
@@ -2229,6 +2299,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audioQuality,
       transitionMode,
       crossfadeSeconds,
+      sponsorBlockEnabled,
       isRadioMode,
       isFetchingRadio,
       sleepTimerRemaining,
@@ -2258,6 +2329,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setTransitionMode,
       cycleTransitionMode,
       setCrossfadeSeconds,
+      setSponsorBlockEnabled,
       setSleepTimer,
       setSleepTimerEndOfTrack,
       cancelSleepTimer,

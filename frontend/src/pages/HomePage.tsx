@@ -441,27 +441,85 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
         </div>
       ) : (
         <div className="home-sections">
-          {displayedSections.map((section) => {
-            const sectionTracks = section.items
-              .filter((i): i is { kind: 'track'; id: string; track: Track } => i.kind === 'track')
-              .map((i) => i.track);
+          {(() => {
+            const quickPickSectionId =
+              displayedSections.find((sec) => {
+                if (sec.id.startsWith('video-')) return false;
+                const trackCount = sec.items.filter((i) => i.kind === 'track').length;
+                return trackCount >= 4 && trackCount >= Math.ceil(sec.items.length * 0.7);
+              })?.id ?? null;
 
-            return (
-              <section key={section.id} className="home-shelf">
-                <div className="shelf-header">
-                  <h2>{section.title}</h2>
-                  {sectionTracks.length > 0 && (
-                    <button
-                      type="button"
-                      className="text-btn accent-text"
-                      onClick={() => playPlaylist(sectionTracks, 0, false)}
-                    >
-                      Phát tất cả
-                    </button>
-                  )}
-                </div>
+            return displayedSections.map((section) => {
+              const sectionTracks = section.items
+                .filter((i): i is { kind: 'track'; id: string; track: Track } => i.kind === 'track')
+                .map((i) => i.track);
+              const isQuickPicksGrid = section.id === quickPickSectionId && sectionTracks.length >= 4;
 
-                <div className="shelf-scroll">
+              return (
+                <section key={section.id} className="home-shelf">
+                  <div className="shelf-header">
+                    <h2>{section.title}</h2>
+                    {sectionTracks.length > 0 && (
+                      <button
+                        type="button"
+                        className="text-btn accent-text"
+                        onClick={() => playPlaylist(sectionTracks, 0, false)}
+                      >
+                        Phát tất cả
+                      </button>
+                    )}
+                  </div>
+
+                  {isQuickPicksGrid ? (
+                    <div className="quick-picks-grid">
+                      {sectionTracks.map((tr, trackIdx) => {
+                        const isCurrent = currentTrack?.videoID === tr.videoID;
+                        return (
+                          <div
+                            key={`${section.id}-${tr.videoID}-${trackIdx}`}
+                            className={`quick-pick-item ${isCurrent ? 'is-current' : ''}`}
+                            role="button"
+                            tabIndex={0}
+                            onPointerDown={() => {
+                              prefetchTrackStreams([tr.videoID], true).catch(() => {});
+                            }}
+                            onClick={() => playPlaylist(sectionTracks, trackIdx, false)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') playPlaylist(sectionTracks, trackIdx, false);
+                            }}
+                          >
+                            <img
+                              src={getThumbnailFallback(tr.videoID, tr.thumbnailURL)}
+                              alt={tr.title}
+                              className="quick-pick-thumb"
+                              loading="lazy"
+                            />
+                            <div className="quick-pick-meta">
+                              <div className={`quick-pick-title ${isCurrent ? 'accent-text' : ''}`}>
+                                {tr.title}
+                              </div>
+                              <div className="quick-pick-sub">
+                                {tr.channelName}
+                                {tr.duration > 0 ? ` • ${formatTime(tr.duration)}` : ''}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="icon-hit-btn-sm"
+                              aria-label="Tùy chọn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenTrackActions(tr);
+                              }}
+                            >
+                              <MoreHorizontal size={16} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="shelf-scroll">
                   {section.items.map((item) => {
                     const useWideCard =
                       section.id.startsWith('video-') ||
@@ -562,9 +620,11 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                     );
                   })}
                 </div>
+                  )}
               </section>
-            );
-          })}
+              );
+            });
+          })()}
 
           <div ref={sentinelRef} className="load-more-sentinel">
             {isLoadingMore && (
