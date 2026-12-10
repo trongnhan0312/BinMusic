@@ -95,10 +95,13 @@ export const RemotePlaylistPage: React.FC<RemotePlaylistPageProps> = ({
     currentTrack !== null &&
     tracks.some((t) => t.videoID === currentTrack.videoID);
 
+  const hasTrackCountInSubtitle = /\b(bài\s*hát|songs?|tracks?)\b/i.test(resolvedSubtitle);
   const combinedSubtitle =
     tracks.length > 0
       ? resolvedSubtitle
-        ? `${resolvedSubtitle} • ${tracks.length} bài hát`
+        ? hasTrackCountInSubtitle
+          ? resolvedSubtitle
+          : `${resolvedSubtitle} • ${tracks.length} bài hát`
         : `${tracks.length} bài hát`
       : resolvedSubtitle || (playlist.isMix ? 'YouTube Mix' : 'Tuyển tập & Album');
 

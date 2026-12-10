@@ -254,14 +254,49 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
   }, [loadMore]);
 
   const displayedSections = useMemo(() => {
-    if (filterMode === 'all') return sections;
-    return sections
-      .map((sec) => ({
-        ...sec,
-        items: sec.items.filter((it) => it.kind === 'playlist'),
-      }))
+    const chartRe =
+      /(?:\btop\s*(?:10|20|25|40|50|100)\b|\bglobal\s*charts?\b|\bbảng\s*xếp\s*hạng\b|\bvideo\s*nhạc\s*hàng\s*đầu\b|\btop\s*music\s*videos?\b)/i;
+
+    const colIds = new Set<string>();
+    const colTitles = new Set<string>();
+    for (const c of collections) {
+      for (const raw of [c.id, c.playlistId, c.browseId]) {
+        if (!raw) continue;
+        const s = raw.trim();
+        colIds.add(s);
+        if (s.startsWith('VL')) colIds.add(s.slice(2));
+      }
+      const normTitle = c.title.trim().toLowerCase();
+      if (normTitle) colTitles.add(normTitle);
+    }
+
+    const deduped = sections
+      .map((sec) => {
+        const filteredItems = sec.items.filter((it) => {
+          if (filterMode === 'playlistsOnly' && it.kind !== 'playlist') return false;
+          if (it.kind !== 'playlist') return true;
+          const pl = it.playlist;
+          const ids = [pl.id, pl.playlistId, pl.browseId].filter(Boolean) as string[];
+          for (const raw of ids) {
+            const s = raw.trim();
+            if (colIds.has(s) || (s.startsWith('VL') && colIds.has(s.slice(2)))) {
+              return false;
+            }
+            if (s.replace(/^VL/, '').startsWith('PL4fGSI1pDJn')) {
+              return false;
+            }
+          }
+          const normTitle = (pl.title || '').trim().toLowerCase();
+          if (normTitle && colTitles.has(normTitle)) return false;
+          if (chartRe.test(`${pl.title || ''} ${pl.subtitle || ''}`)) return false;
+          return true;
+        });
+        return { ...sec, items: filteredItems };
+      })
       .filter((sec) => sec.items.length > 0);
-  }, [filterMode, sections]);
+
+    return deduped;
+  }, [filterMode, sections, collections]);
 
   const handleQuickPlayPlaylist = async (e: React.MouseEvent, playlist: RemotePlaylist) => {
     e.stopPropagation();

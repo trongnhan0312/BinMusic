@@ -2350,6 +2350,28 @@ async def _fetch_initial_home_uncached(
                     except Exception:
                         pass
 
+    # Sanitize home sections: strip mixed YouTube chart playlists & deduplicate against curated collections
+    collection_ids: Set[str] = set()
+    collection_titles: Set[str] = set()
+    try:
+        curated_cols = _collections_cache.get("vn_collections")
+        if curated_cols is None:
+            curated_cols = await fetch_home_collections(limit=16)
+        for col in curated_cols or []:
+            for k in (col.get("id"), col.get("playlistId"), col.get("browseId")):
+                if k:
+                    s = str(k).strip()
+                    collection_ids.add(s)
+                    if s.startswith("VL"):
+                        collection_ids.add(s[2:])
+            ct = _clean_radio_title(str(col.get("title") or ""))
+            if ct:
+                collection_titles.add(ct)
+    except Exception:
+        pass
+
+    merged = _filter_home_sections(merged, collection_ids, collection_titles)
+
     result = {
         "sections": merged,
         "continuationToken": token,
@@ -3213,16 +3235,90 @@ async def fetch_sponsorblock_segments(video_id: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Curated Multi-Artist Collections / Albums (Spotify-style Home & Detail)
+# Chart Blacklist & Curated Multi-Artist Collections / Albums (Spotify-style)
 # ---------------------------------------------------------------------------
 
-_CURATED_COLLECTION_QUERIES: List[Tuple[str, str]] = [
-    ("V-Pop Hotlist playlist", "V-Pop Thịnh Hành"),
-    ("Nhạc Trẻ Remix Vinahouse playlist", "Remix & Vinahouse"),
-    ("Ballad Việt buồn hay nhất playlist", "Ballad Việt"),
-    ("Indie Chill Việt Nam playlist", "Indie & Chill"),
-    ("Nhạc Lái Xe Chill Việt playlist", "Nhạc Lái Xe"),
-    ("US-UK Hits 2025 playlist", "US-UK Hits"),
+_MIXED_CHART_KEYWORDS_RE = re.compile(
+    r"(?:\btop\s*(?:10|20|25|40|50|100)\b|\bglobal\s*charts?\b|\bcharts?\b|"
+    r"\bthịnh\s*hành\b|\bthinh\s*hanh\b|\bbảng\s*xếp\s*hạng\b|\bbang\s*xep\s*hang\b|"
+    r"\bvideo\s*nhạc\s*hàng\s*đầu\b|\bvideo\s*nhac\s*hang\s*dau\b|"
+    r"\btop\s*music\s*videos?\b|\btrending\b|\bdaily\s*top\b|\bmost\s*popular\b|"
+    r"\btuyển\s*tập\s*tổng\s*hợp\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_mixed_chart_playlist(title: str, subtitle: str = "", playlist_id: str = "") -> bool:
+    """Rejects mixed YouTube Charts (Top 20, Top 100, Global Charts, Bảng xếp hạng) that mix unrelated genres."""
+    pid = (playlist_id or "").strip()
+    if pid.startswith("VL"):
+        pid = pid[2:]
+    # YouTube Music auto-generated Top 100 / Top 20 Country & Global Charts prefix
+    if pid.startswith("PL4fGSI1pDJn"):
+        return True
+    combined = f"{title or ''} {subtitle or ''}"
+    if _MIXED_CHART_KEYWORDS_RE.search(combined):
+        return True
+    if _MIXED_CHART_KEYWORDS_RE.search(_strip_diacritics(combined)):
+        return True
+    return False
+
+
+def _filter_home_sections(
+    sections: List[dict],
+    collection_ids: Set[str],
+    collection_titles: Set[str],
+) -> List[dict]:
+    """Removes mixed chart playlists and any playlist overlapping with curated collections from Home recommendations."""
+    cleaned_sections: List[dict] = []
+    for sec in sections:
+        sec_title = str(sec.get("title") or "")
+        # Drop entire shelf if it's purely a generic Charts shelf
+        if _MIXED_CHART_KEYWORDS_RE.search(sec_title) or _MIXED_CHART_KEYWORDS_RE.search(_strip_diacritics(sec_title)):
+            # Keep track-only items if any, drop chart playlists
+            filtered_items = [it for it in (sec.get("items") or []) if it.get("kind") == "track"]
+        else:
+            filtered_items = []
+            for it in sec.get("items") or []:
+                if it.get("kind") != "playlist":
+                    filtered_items.append(it)
+                    continue
+                pl = it.get("playlist") or {}
+                pl_title = str(pl.get("title") or "")
+                pl_sub = str(pl.get("subtitle") or "")
+                pl_ids = [
+                    str(v).strip()
+                    for v in (pl.get("id"), pl.get("playlistId"), pl.get("browseId"))
+                    if v
+                ]
+                if any(_is_mixed_chart_playlist(pl_title, pl_sub, pid) for pid in (pl_ids or [""])):
+                    continue
+                # Deduplicate against curated collections by ID or normalized title
+                normalized_ids = set()
+                for pid in pl_ids:
+                    normalized_ids.add(pid)
+                    if pid.startswith("VL"):
+                        normalized_ids.add(pid[2:])
+                if normalized_ids & collection_ids:
+                    continue
+                norm_title = _clean_radio_title(pl_title)
+                if norm_title and norm_title in collection_titles:
+                    continue
+                filtered_items.append(it)
+        if filtered_items:
+            cleaned_sections.append({**sec, "items": filtered_items})
+    return cleaned_sections
+
+
+_CURATED_COLLECTION_QUERIES: List[Tuple[str, str, Tuple[str, ...]]] = [
+    ("Nhạc Trẻ V-Pop Hay Nhất", "V-Pop · Sơn Tùng M-TP, HIEUTHUHAI, Wren Evans", ("v-pop", "vpop", "nhac tre", "viet", "pop viet")),
+    ("Ballad Việt buồn hay nhất", "Ballad Việt · Hà Anh Tuấn, Vũ., Phan Mạnh Quỳnh", ("ballad", "nhac buon", "tinh ca", "viet")),
+    ("Nhạc Remix Vinahouse", "Remix & Vinahouse · Sôi động, cuốn tai", ("remix", "vinahouse", "nonstop", "dj", "edm")),
+    ("Indie Việt Chill", "Indie & Chill · Ngọt, Chillies, Cá Hồi Hoang", ("indie", "chill", "acoustic", "viet")),
+    ("Nhạc Lái Xe Chill", "Nhạc Lái Xe · Thư giãn trên mọi cung đường", ("lai xe", "road", "drive", "chill")),
+    ("Rap Việt Hip Hop", "Rap Việt · Đen, Binz, Karik, tlinh, HIEUTHUHAI", ("rap", "hip hop", "hip-hop", "underground")),
+    ("US-UK Pop Hits", "US-UK Hits · The Weeknd, Taylor Swift, Bruno Mars", ("pop", "us-uk", "us uk", "hits", "english", "quoc te")),
+    ("Lofi Chill Beats", "Lofi Chill · Nhẹ nhàng tập trung & thư giãn", ("lofi", "lo-fi", "chill", "beats", "study", "instrumental")),
 ]
 
 
@@ -3348,7 +3444,7 @@ def _extract_collections_from_node(node: Any, out: List[dict], seen_ids: Set[str
 
 async def fetch_home_collections(limit: int = 12, force_refresh: bool = False) -> List[dict]:
     """
-    Fetches curated multi-artist playlists/albums popular in Vietnam via YouTube Music InnerTube.
+    Fetches genre-matched curated playlists via YouTube Music InnerTube Search (no mixed Top 100/Top 20 charts).
     Cached for 60 minutes in RAM with Singleflight deduplication.
     """
     if not force_refresh:
@@ -3360,57 +3456,72 @@ async def fetch_home_collections(limit: int = 12, force_refresh: bool = False) -
 
     async def _load() -> List[dict]:
         seen_ids: Set[str] = set()
+        seen_titles: Set[str] = set()
         collected: List[dict] = []
 
-        async def _browse_source(browse_id: str) -> List[dict]:
-            items: List[dict] = []
-            try:
-                data = await post_innertube(
-                    "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false",
-                    "https://music.youtube.com",
-                    "WEB_REMIX",
-                    "1.20250602.01.00",
-                    {"browseId": browse_id},
-                )
-                _extract_collections_from_node(data, items, set())
-            except Exception:
-                pass
-            return items
+        async def _search_genre_playlists(
+            query: str,
+            fallback_sub: str,
+            match_keywords: Tuple[str, ...],
+        ) -> List[dict]:
+            raw_items: List[dict] = []
+            # Search Community & Featured playlists on YouTube Music
+            for search_params in (
+                "EgeKAQQoADgBagwQDhAKEAMQBBAJEAU%3D",  # Community / Curated playlists
+                "EgWKAQIoAWoMEAoQAxAEEAkQBRAK",       # Featured playlists
+            ):
+                try:
+                    data = await post_innertube(
+                        "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
+                        "https://music.youtube.com",
+                        "WEB_REMIX",
+                        "1.20250602.01.00",
+                        {"query": query, "params": search_params},
+                    )
+                    _extract_collections_from_node(data, raw_items, set())
+                except Exception:
+                    continue
+                if len(raw_items) >= 6:
+                    break
 
-        async def _search_playlists(query: str, fallback_sub: str) -> List[dict]:
-            items: List[dict] = []
-            try:
-                data = await post_innertube(
-                    "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
-                    "https://music.youtube.com",
-                    "WEB_REMIX",
-                    "1.20250602.01.00",
-                    {
-                        "query": query,
-                        "params": "EgeKAQQoADgBagwQDhAKEAMQBBAJEAU%3D",
-                    },
-                )
-                _extract_collections_from_node(data, items, set())
-                for it in items:
-                    if not it.get("subtitle") or it["subtitle"].lower().startswith("danh sách phát"):
-                        it["subtitle"] = fallback_sub
-            except Exception:
-                pass
-            return items[:3]
+            clean_items: List[dict] = []
+            local_seen: Set[str] = set()
+            for it in raw_items:
+                cid = str(it.get("id") or "").strip()
+                title = str(it.get("title") or "").strip()
+                sub = str(it.get("subtitle") or "").strip()
+                if not cid or cid in local_seen:
+                    continue
+                if _is_mixed_chart_playlist(title, sub, cid):
+                    continue
+                # Ensure the playlist title actually belongs to the requested genre/vibe
+                title_ascii = _strip_diacritics(title)
+                if match_keywords and not any(kw in title_ascii for kw in match_keywords):
+                    continue
+                local_seen.add(cid)
+                # Prefer clean genre/artist subtitle over generic "Danh sách phát • ..."
+                if (
+                    not sub
+                    or sub.lower().startswith(("danh sách phát", "playlist", "bảng xếp hạng"))
+                    or "youtube music" in sub.lower()
+                ):
+                    it["subtitle"] = fallback_sub
+                clean_items.append(it)
+                if len(clean_items) >= 2:
+                    break
+            return clean_items
 
-        tasks = [
-            _browse_source("FEmusic_explore"),
-            _browse_source("FEmusic_home"),
-            *(_search_playlists(q, label) for q, label in _CURATED_COLLECTION_QUERIES),
-        ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        tasks = [_search_genre_playlists(q, label, kws) for q, label, kws in _CURATED_COLLECTION_QUERIES]
+        genre_buckets = await asyncio.gather(*tasks, return_exceptions=True)
 
-        seen_titles: Set[str] = set()
-        for res in results:
-            if not isinstance(res, list):
-                continue
-            for item in res:
-                cid = str(item.get("id") or "")
+        # Round-robin across genres so the first 8 cards cover 8 distinct vibes
+        max_depth = 2
+        for depth in range(max_depth):
+            for bucket in genre_buckets:
+                if not isinstance(bucket, list) or depth >= len(bucket):
+                    continue
+                item = bucket[depth]
+                cid = str(item.get("id") or "").strip()
                 title_norm = _clean_radio_title(item.get("title", ""))
                 if not cid or cid in seen_ids or (title_norm and title_norm in seen_titles):
                     continue
