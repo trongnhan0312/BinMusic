@@ -823,6 +823,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const lastPersistStampRef = useRef<number>(0);
   const lastPausedAtRef = useRef<number>(0);
   const carplayResumeWatchdogRef = useRef<number | null>(null);
+  const pausedByDeviceDisconnectRef = useRef<boolean>(false);
+  const knownOutputDeviceIdsRef = useRef<Set<string> | null>(null);
+  const deviceReconnectTimerRef = useRef<number | null>(null);
   const authoritativeDurationRef = useRef<number>(duration);
   const finishHandledRef = useRef(false);
   const errorGuardRef = useRef(new AudioErrorGuard());
@@ -834,7 +837,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const playRequestIdRef = useRef(0);
   const activeBlobUrlRef = useRef<string | null>(null);
   const mediaActionsRef = useRef<{
-    resume: () => void;
+    resume: (fromMediaSession?: boolean) => void;
     pause: () => void;
     previousTrack: (fromMediaSession?: boolean) => void;
     nextTrack: (userInitiated?: boolean, fromMediaSession?: boolean) => void;
@@ -989,10 +992,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const handlers: Array<[MediaSessionAction, MediaSessionActionHandler | null]> = [
       [
         'play',
-        async () => {
+        () => {
+          // Zero-Await synchronous resume in the same CarPlay / Bluetooth AVRCP 'play' tick!
           setBrowserAudioSessionType('playback');
-          await webAudioEngine.resumeContext({ force: true });
-          mediaActionsRef.current.resume();
+          void webAudioEngine.resumeContext({ force: true });
+          mediaActionsRef.current.resume(true);
         },
       ],
       ['pause', () => mediaActionsRef.current.pause()],
@@ -2106,133 +2110,173 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Transport & Seek
   // -------------------------------------------------------------------------
 
-  const resume = useCallback(() => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    shouldPlayRef.current = true;
+  const resume = useCallback(
+    (fromMediaSession = false) => {
+      const audio = audioRef.current;
+      if (!audio) return;
+      pausedByDeviceDisconnectRef.current = false;
+      shouldPlayRef.current = true;
+      webAudioEngine.markUserPaused(false);
 
-    // If iOS / Apple CarPlay is still tearing down the Speech/HFP voice channel,
-    // defer resume cleanly until cooldown finishes so CarPlay never disconnects.
-    const voiceCooldownMs = getVoiceCooldownRemainingMs();
-    if (voiceCooldownMs > 0) {
-      if (voiceResumeTimerRef.current !== null) {
-        window.clearTimeout(voiceResumeTimerRef.current);
-      }
-      voiceResumeTimerRef.current = window.setTimeout(() => {
-        voiceResumeTimerRef.current = null;
-        if (shouldPlayRef.current) {
-          mediaActionsRef.current.resume();
+      // If iOS / Apple CarPlay is still tearing down the Speech/HFP voice channel,
+      // defer resume cleanly until cooldown finishes so CarPlay never disconnects.
+      const voiceCooldownMs = getVoiceCooldownRemainingMs();
+      if (voiceCooldownMs > 0) {
+        if (voiceResumeTimerRef.current !== null) {
+          window.clearTimeout(voiceResumeTimerRef.current);
         }
-      }, voiceCooldownMs);
-      return;
-    }
-
-    // CarPlay / iOS cold wake: restore last queue & position from localStorage if memory was cleared
-    if (indexRef.current === null || !queueRef.current.length) {
-      const saved = loadPersistedPlaybackState();
-      if (saved) {
-        queueRef.current = saved.lastQueue;
-        setQueue(saved.lastQueue);
-        playTrackAt(saved.lastIndex, saved.lastQueue, false, saved.lastPosition, 0);
+        voiceResumeTimerRef.current = window.setTimeout(() => {
+          voiceResumeTimerRef.current = null;
+          if (shouldPlayRef.current) {
+            mediaActionsRef.current.resume(fromMediaSession);
+          }
+        }, voiceCooldownMs);
+        return;
       }
-      return;
-    }
 
-    const idx = indexRef.current;
-    const pausedDurationMs = lastPausedAtRef.current > 0 ? Date.now() - lastPausedAtRef.current : 0;
-    const isStaleAfterLongPark = pausedDurationMs > 10 * 60 * 1000 && !activeBlobUrlRef.current;
-    const hasValidSrc =
-      !isStaleAfterLongPark &&
-      Boolean(audio.getAttribute('src')) &&
-      !audio.error &&
-      audio.networkState !== HTMLMediaElement.NETWORK_NO_SOURCE &&
-      audio.readyState > 0;
+      // CarPlay / Bluetooth cold wake: restore last queue & position from localStorage if memory was cleared
+      if (indexRef.current === null || !queueRef.current.length) {
+        const saved = loadPersistedPlaybackState();
+        if (saved) {
+          queueRef.current = saved.lastQueue;
+          setQueue(saved.lastQueue);
+          playTrackAt(
+            saved.lastIndex,
+            saved.lastQueue,
+            false,
+            saved.lastPosition,
+            0,
+            false,
+            false,
+            fromMediaSession
+          );
+        }
+        return;
+      }
 
-    if (!hasValidSrc) {
-      const resumeAt = savedTimeRef.current || audio.currentTime || 0;
-      playTrackAt(idx, queueRef.current, isStaleAfterLongPark, resumeAt, 0);
-      return;
-    }
+      const idx = indexRef.current;
+      const pausedDurationMs = lastPausedAtRef.current > 0 ? Date.now() - lastPausedAtRef.current : 0;
+      const isStaleAfterLongPark = pausedDurationMs > 10 * 60 * 1000 && !activeBlobUrlRef.current;
+      const hasValidSrc =
+        !isStaleAfterLongPark &&
+        Boolean(audio.getAttribute('src')) &&
+        !audio.error &&
+        audio.networkState !== HTMLMediaElement.NETWORK_NO_SOURCE &&
+        audio.readyState > 0;
 
-    cancelPendingVoiceRestore();
-    setBrowserAudioSessionType('playback');
-    unlockPersistentAudioDecks(audio);
-    ensureWebAudioGraph();
-    webAudioEngine.setActiveDeck(audio);
-    webAudioEngine.setPlaybackActive(true);
-    if (!isCrossfadingRef.current) {
-      webAudioEngine.enforceStandardDeckGains(audio);
-    }
+      if (!hasValidSrc) {
+        const resumeAt = savedTimeRef.current || audio.currentTime || 0;
+        // Pass fromMediaSession so CarPlay / Bluetooth reconnect uses Zero-Await Sync Play!
+        playTrackAt(
+          idx,
+          queueRef.current,
+          isStaleAfterLongPark,
+          resumeAt,
+          0,
+          false,
+          false,
+          fromMediaSession
+        );
+        return;
+      }
 
-    const timeBeforePlay = Number.isFinite(audio.currentTime) ? audio.currentTime : savedTimeRef.current;
-    if (carplayResumeWatchdogRef.current !== null) {
-      window.clearTimeout(carplayResumeWatchdogRef.current);
-      carplayResumeWatchdogRef.current = null;
-    }
+      cancelPendingVoiceRestore();
+      setBrowserAudioSessionType('playback');
+      unlockPersistentAudioDecks(audio);
+      ensureWebAudioGraph();
+      webAudioEngine.setActiveDeck(audio);
+      webAudioEngine.setPlaybackActive(true);
+      if (!isCrossfadingRef.current) {
+        webAudioEngine.enforceStandardDeckGains(audio);
+      }
 
-    const startPlayback = () => {
-      if (!shouldPlayRef.current || audioRef.current !== audio) return;
-      audio
-        .play()
-        .then(() => {
-          if (webAudioEngine.isAttached()) {
-            void webAudioEngine.resumeContext({ force: true });
+      const timeBeforePlay = Number.isFinite(audio.currentTime) ? audio.currentTime : savedTimeRef.current;
+      if (carplayResumeWatchdogRef.current !== null) {
+        window.clearTimeout(carplayResumeWatchdogRef.current);
+        carplayResumeWatchdogRef.current = null;
+      }
+
+      const startPlayback = () => {
+        if (!shouldPlayRef.current || audioRef.current !== audio) return;
+        audio
+          .play()
+          .then(() => {
+            if (webAudioEngine.isAttached()) {
+              void webAudioEngine.resumeContext({ force: true });
+              if (!isCrossfadingRef.current) {
+                webAudioEngine.enforceStandardDeckGains(audio);
+              }
+              webAudioEngine.startKeepAlive();
+            }
+            setIsPlaying(true);
+            syncMediaSessionPlaybackState(true);
+            scheduleMediaSessionPlaybackSync(audio, authoritativeDurationRef.current);
+            persistPlaybackSnapshot(true);
+            // CarPlay short-stop watchdog: if TCP socket died silently while parked, reload stream at saved position after 2.5s
+            if (!activeBlobUrlRef.current) {
+              carplayResumeWatchdogRef.current = window.setTimeout(() => {
+                carplayResumeWatchdogRef.current = null;
+                const curAudio = audioRef.current;
+                if (!curAudio || !shouldPlayRef.current || curAudio.paused) return;
+                const nowPos = Number.isFinite(curAudio.currentTime) ? curAudio.currentTime : 0;
+                if (Math.abs(nowPos - timeBeforePlay) < 0.05 && indexRef.current !== null) {
+                  playTrackAt(
+                    indexRef.current,
+                    queueRef.current,
+                    true,
+                    timeBeforePlay,
+                    0,
+                    false,
+                    false,
+                    fromMediaSession
+                  );
+                }
+              }, 2500);
+            }
+          })
+          .catch((err) => {
+            if (err?.name === 'AbortError') return;
+            // Never wipe <audio> or reload stream on iOS autoplay gesture rejection
+            if (err?.name === 'NotAllowedError') {
+              shouldPlayRef.current = false;
+              isBufferingRef.current = false;
+              setIsBuffering(false);
+              setIsLoading(false);
+              setIsPlaying(false);
+              webAudioEngine.setPlaybackActive(false);
+              syncMediaSessionPlaybackState(false);
+              return;
+            }
+            // Stream expired or audio session interrupted (e.g. car ignition cycled) -> reload at saved position
+            const resumeAt = savedTimeRef.current || audio.currentTime || 0;
+            playTrackAt(idx, queueRef.current, true, resumeAt, 0, false, false, fromMediaSession);
+          });
+      };
+
+      const ctx = webAudioEngine.getContext();
+      if (ctx && (ctx.state as string) !== 'running') {
+        if (fromMediaSession || document.hidden) {
+          // On CarPlay / Bluetooth lock-screen reconnect, call audio.play() synchronously in the same tick!
+          void webAudioEngine.resumeContext({ force: true });
+          startPlayback();
+        } else {
+          void webAudioEngine.resumeContext({ force: true }).finally(() => {
             if (!isCrossfadingRef.current) {
               webAudioEngine.enforceStandardDeckGains(audio);
             }
-            webAudioEngine.startKeepAlive();
-          }
-          setIsPlaying(true);
-          syncMediaSessionPlaybackState(true);
-          scheduleMediaSessionPlaybackSync(audio, authoritativeDurationRef.current);
-          persistPlaybackSnapshot(true);
-          // CarPlay short-stop watchdog: if TCP socket died silently while parked, reload stream at saved position after 2.5s
-          if (!activeBlobUrlRef.current) {
-            carplayResumeWatchdogRef.current = window.setTimeout(() => {
-              carplayResumeWatchdogRef.current = null;
-              const curAudio = audioRef.current;
-              if (!curAudio || !shouldPlayRef.current || curAudio.paused) return;
-              const nowPos = Number.isFinite(curAudio.currentTime) ? curAudio.currentTime : 0;
-              if (Math.abs(nowPos - timeBeforePlay) < 0.05 && indexRef.current !== null) {
-                playTrackAt(indexRef.current, queueRef.current, true, timeBeforePlay, 0);
-              }
-            }, 2500);
-          }
-        })
-        .catch((err) => {
-          if (err?.name === 'AbortError') return;
-          // Never wipe <audio> or reload stream on iOS autoplay gesture rejection
-          if (err?.name === 'NotAllowedError') {
-            shouldPlayRef.current = false;
-            isBufferingRef.current = false;
-            setIsBuffering(false);
-            setIsLoading(false);
-            setIsPlaying(false);
-            webAudioEngine.setPlaybackActive(false);
-            syncMediaSessionPlaybackState(false);
-            return;
-          }
-          // Stream expired or audio session interrupted (e.g. car ignition cycled) -> reload at saved position
-          const resumeAt = savedTimeRef.current || audio.currentTime || 0;
-          playTrackAt(idx, queueRef.current, true, resumeAt, 0);
-        });
-    };
-
-    const ctx = webAudioEngine.getContext();
-    if (ctx && (ctx.state as string) !== 'running') {
-      void webAudioEngine.resumeContext({ force: true }).finally(() => {
-        if (!isCrossfadingRef.current) {
-          webAudioEngine.enforceStandardDeckGains(audio);
+            startPlayback();
+          });
         }
+      } else {
         startPlayback();
-      });
-    } else {
-      startPlayback();
-    }
-  }, [ensureWebAudioGraph, persistPlaybackSnapshot, playTrackAt, syncMediaSessionPlaybackState]);
+      }
+    },
+    [ensureWebAudioGraph, persistPlaybackSnapshot, playTrackAt, syncMediaSessionPlaybackState]
+  );
 
   const pause = useCallback(() => {
     const audio = audioRef.current;
+    pausedByDeviceDisconnectRef.current = false;
     shouldPlayRef.current = false;
     webAudioEngine.markUserPaused(true);
     isSwitchingTrackRef.current = false;
@@ -3600,9 +3644,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (idx !== null && queueRef.current[idx]) {
         syncMediaSessionMetadata(queueRef.current[idx]);
       }
-      // Only auto-resume on wake if the user actively initiated playback in this session
-      // (never auto-play on cold reload without user gesture, and never race active post-call rebuildAudioEngine)
+      // Only auto-resume on wake if the user actively initiated playback in this session,
+      // NOT if playback was paused because the user exited the car / disconnected Bluetooth!
       if (
+        !pausedByDeviceDisconnectRef.current &&
         !webAudioEngine.isRecoveringFromInterruption() &&
         shouldPlayRef.current &&
         (audio.paused || !audio.getAttribute('src') || audio.error || audio.readyState === 0)
@@ -3610,6 +3655,95 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         mediaActionsRef.current.resume();
       }
     };
+
+    // Bluetooth / CarPlay hardware audio output connect & disconnect listener
+    const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    const readOutputDeviceIds = async (): Promise<Set<string> | null> => {
+      if (!mediaDevices || typeof mediaDevices.enumerateDevices !== 'function') return null;
+      try {
+        const devices = await mediaDevices.enumerateDevices();
+        const ids = new Set<string>();
+        for (const d of devices) {
+          if (d.kind === 'audiooutput' && d.deviceId) {
+            ids.add(d.deviceId);
+          }
+        }
+        return ids;
+      } catch {
+        return null;
+      }
+    };
+
+    if (knownOutputDeviceIdsRef.current === null) {
+      void readOutputDeviceIds().then((ids) => {
+        if (ids && knownOutputDeviceIdsRef.current === null) {
+          knownOutputDeviceIdsRef.current = ids;
+        }
+      });
+    }
+
+    const handleAudioDeviceChange = () => {
+      if (webAudioEngine.isVoiceSessionActive() || getVoiceCooldownRemainingMs() > 0) return;
+      void readOutputDeviceIds().then((currentIds) => {
+        if (!currentIds) return;
+        const prevIds = knownOutputDeviceIdsRef.current;
+        knownOutputDeviceIdsRef.current = currentIds;
+        if (!prevIds) return;
+
+        let added = false;
+        let removed = false;
+        for (const id of currentIds) {
+          if (!prevIds.has(id)) added = true;
+        }
+        for (const id of prevIds) {
+          if (!currentIds.has(id)) removed = true;
+        }
+
+        const activeEl = audioRef.current;
+        if (removed && !added) {
+          // CarPlay / Bluetooth disconnected -> pause immediately & remember so reconnect auto-resumes
+          if (activeEl && (!activeEl.paused || shouldPlayRef.current)) {
+            if (Number.isFinite(activeEl.currentTime) && activeEl.currentTime > 0) {
+              savedTimeRef.current = activeEl.currentTime;
+            }
+            pausedByDeviceDisconnectRef.current = true;
+            shouldPlayRef.current = false;
+            webAudioEngine.markUserPaused(true);
+            webAudioEngine.setPlaybackActive(false);
+            webAudioEngine.stopKeepAlive();
+            try {
+              activeEl.pause();
+            } catch {
+              // ignore
+            }
+            setIsPlaying(false);
+            syncMediaSessionPlaybackState(false);
+            persistPlaybackSnapshot(true);
+          }
+          return;
+        }
+
+        if (added) {
+          // CarPlay / Bluetooth connected -> auto-resume if paused by disconnect or previously playing
+          const saved = loadPersistedPlaybackState();
+          const shouldAutoResume =
+            pausedByDeviceDisconnectRef.current ||
+            (Boolean(activeEl?.paused) && Boolean(saved?.wasPlayingBeforeSuspend) && queueRef.current.length > 0);
+          if (shouldAutoResume) {
+            if (deviceReconnectTimerRef.current !== null) {
+              window.clearTimeout(deviceReconnectTimerRef.current);
+            }
+            deviceReconnectTimerRef.current = window.setTimeout(() => {
+              deviceReconnectTimerRef.current = null;
+              if (webAudioEngine.isVoiceSessionActive()) return;
+              mediaActionsRef.current.resume(true);
+            }, 350);
+          }
+        }
+      });
+    };
+
+    mediaDevices?.addEventListener?.('devicechange', handleAudioDeviceChange);
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
@@ -3741,6 +3875,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       window.removeEventListener('pageshow', handlePageWake);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       netConn?.removeEventListener?.('change', handleNetworkRecovered);
+      mediaDevices?.removeEventListener?.('devicechange', handleAudioDeviceChange);
+      if (deviceReconnectTimerRef.current !== null) {
+        window.clearTimeout(deviceReconnectTimerRef.current);
+        deviceReconnectTimerRef.current = null;
+      }
     };
   }, [
     deckEpoch,
