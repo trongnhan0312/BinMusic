@@ -39,6 +39,8 @@ import {
   testBackendHealth,
 } from '../services/api';
 import { YouTubeAuthStatus } from '../types/music';
+import { applyAppUpdateNow, isNewerVersion } from '../utils/autoUpdate';
+import { APP_VERSION } from '../version';
 
 interface SettingsPageProps {
   isYoutubeLoggedIn: boolean;
@@ -74,6 +76,24 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [showAccountSheet, setShowAccountSheet] = useState(false);
   const [avatarLoadFailed, setAvatarLoadFailed] = useState(false);
   const [copiedDeviceId, setCopiedDeviceId] = useState(false);
+  const [serverVersion, setServerVersion] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch(`/api/version?t=${Date.now()}`, { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { version?: string } | null) => {
+        if (!active || !data?.version) return;
+        const ver = String(data.version).trim();
+        if (ver && isNewerVersion(ver, APP_VERSION)) {
+          setServerVersion(ver);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
   const copyTimerRef = useRef<number | null>(null);
 
   const isSignedIn = isYoutubeLoggedIn && !isYoutubeSessionExpired;
@@ -694,8 +714,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 />
                 <div className="settings-modern-row-body">
                   <div className="settings-modern-row-title">BinMusic</div>
-                  <div className="settings-modern-row-sub">Phiên bản {__APP_VERSION__}</div>
+                  <div className="settings-modern-row-sub">Phiên bản v{APP_VERSION}</div>
                 </div>
+                {serverVersion && (
+                  <button
+                    type="button"
+                    className="pill-accent"
+                    style={{ padding: '6px 12px', fontSize: 12, flexShrink: 0 }}
+                    onClick={() => void applyAppUpdateNow()}
+                  >
+                    Tải lại v{serverVersion}
+                  </button>
+                )}
               </div>
             </div>
           </section>

@@ -157,6 +157,40 @@ mimetypes.add_type("application/manifest+json", ".webmanifest")
 mimetypes.add_type("application/javascript", ".js")
 
 _START_TIME = time.time()
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_BOOT_APP_VERSION: str = "1.0.0"
+
+
+def _run_boot_version_bump() -> str:
+    global _BOOT_APP_VERSION
+    scripts_dir = str(_PROJECT_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        from bump_version import bump_version as _bump_ver
+        _BOOT_APP_VERSION = _bump_ver(_PROJECT_ROOT, lock_by_ppid=True)
+        logger.info("BinMusic boot version: v%s", _BOOT_APP_VERSION)
+    except Exception as exc:
+        logger.warning("Boot version bump skipped: %s", exc)
+        ver_path = _PROJECT_ROOT / "version.json"
+        if ver_path.exists():
+            try:
+                _BOOT_APP_VERSION = str(json.loads(ver_path.read_text(encoding="utf-8")).get("version") or "1.0.0")
+            except Exception:
+                pass
+    return _BOOT_APP_VERSION
+
+
+def _read_current_app_version() -> str:
+    ver_path = _PROJECT_ROOT / "version.json"
+    if ver_path.exists():
+        try:
+            ver = str(json.loads(ver_path.read_text(encoding="utf-8")).get("version") or "").strip()
+            if ver:
+                return ver
+        except Exception:
+            pass
+    return _BOOT_APP_VERSION
 
 
 def get_configured_passcode() -> str:
@@ -252,6 +286,7 @@ async def verify_admin(
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    _run_boot_version_bump()
     licensing_store.init_db()
     http_client = httpx.AsyncClient(
         http2=True,
@@ -336,6 +371,7 @@ _EXEMPT_RATE_LIMIT_PREFIXES = (
     "/admin",
     "/cover",
     "/health",
+    "/version",
     "/sponsorblock",
 )
 _STRICT_RATE_LIMITED_PREFIXES = (
@@ -542,6 +578,15 @@ def health() -> dict:
         "persistent_cache": persistent_cache.get_stats(),
         "passcode_required": bool(get_configured_passcode()),
     }
+
+
+@public_router.get("/version")
+async def get_server_version() -> Response:
+    ver = _read_current_app_version()
+    return JSONResponse(
+        content={"version": ver},
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 @public_router.get("/auth/status")
@@ -943,6 +988,42 @@ async def cors_proxy_audio_stream(
     if await request.is_disconnected():
         return Response(status_code=499)
 
+    has_range, start, req_end = _parse_range_header(raw_range)
+    total: Optional[int] = info.get("filesize")
+    duration = float(info.get("duration") or 0)
+    long_track = is_long_track(total, duration)
+
+    if has_range and total is not None and start >= total:
+        return Response(
+            status_code=416,
+            headers={
+                **cors_headers,
+                "Content-Range": f"bytes */{total}",
+                "Accept-Ranges": "bytes",
+            },
+        )
+
+    # Compute exact upstream Range header so iOS Safari always receives clean 206 Partial Content
+    upstream_range_hdr: Optional[str] = None
+    expected_resp_range: Optional[str] = None
+    expected_content_len: Optional[int] = None
+    if has_range:
+        resolved_end = _compute_resolved_end(start, req_end, total, long_track)
+        if resolved_end is not None:
+            upstream_range_hdr = f"bytes={start}-{resolved_end}"
+            if total is not None:
+                expected_resp_range = f"bytes {start}-{resolved_end}/{total}"
+            expected_content_len = resolved_end - start + 1
+        else:
+            upstream_range_hdr = raw_range
+    elif total is not None and total > 0:
+        # Even without explicit Range, request bytes=0-... to guarantee fast chunked transfer
+        resolved_end = _compute_resolved_end(0, None, total, long_track)
+        if resolved_end is not None:
+            upstream_range_hdr = f"bytes=0-{resolved_end}"
+            expected_resp_range = f"bytes 0-{resolved_end}/{total}"
+            expected_content_len = resolved_end + 1
+
     slot_cm = acquire_stream_slot(timeout_seconds=5.0)
     try:
         await slot_cm.__aenter__()
@@ -955,8 +1036,8 @@ async def cors_proxy_audio_stream(
     upstream_resp = None
     try:
         req_headers = dict(info.get("http_headers") or {})
-        if raw_range:
-            req_headers["Range"] = raw_range
+        if upstream_range_hdr:
+            req_headers["Range"] = upstream_range_hdr
 
         up_req = http_client.build_request("GET", info["stream_url"], headers=req_headers)
         upstream_resp = await http_client.send(up_req, stream=True)
@@ -971,8 +1052,8 @@ async def cors_proxy_audio_stream(
                 quality=q,
             )
             req_headers = dict(info.get("http_headers") or {})
-            if raw_range:
-                req_headers["Range"] = raw_range
+            if upstream_range_hdr:
+                req_headers["Range"] = upstream_range_hdr
             up_req = http_client.build_request("GET", info["stream_url"], headers=req_headers)
             upstream_resp = await http_client.send(up_req, stream=True)
 
@@ -990,23 +1071,34 @@ async def cors_proxy_audio_stream(
         raise HTTPException(status_code=502, detail=f"CORS proxy stream error: {exc}") from exc
 
     final_ct = info.get("content_type") or upstream_resp.headers.get("Content-Type") or "audio/mp4"
+    final_content_range = upstream_resp.headers.get("Content-Range") or expected_resp_range
+    up_len_hdr = upstream_resp.headers.get("Content-Length")
+    final_content_length = (
+        int(up_len_hdr) if (up_len_hdr and up_len_hdr.isdigit()) else expected_content_len
+    )
+    if final_content_range and "/" in final_content_range:
+        total_part = final_content_range.rsplit("/", 1)[-1].strip()
+        if total_part.isdigit():
+            update_cached_filesize(clean_id, int(total_part), quality=q)
+
+    # Guarantee HTTP 206 Partial Content whenever Range was requested (required by iOS Safari)
+    final_status = 206 if (has_range or final_content_range) else upstream_resp.status_code
+
     resp_headers = dict(cors_headers)
     resp_headers["Content-Type"] = final_ct
-    resp_headers["Accept-Ranges"] = upstream_resp.headers.get("Accept-Ranges") or "bytes"
+    resp_headers["Accept-Ranges"] = "bytes"
     resp_headers["Cache-Control"] = "private, max-age=3600"
-    if upstream_resp.headers.get("Content-Range"):
-        resp_headers["Content-Range"] = upstream_resp.headers["Content-Range"]
-    if upstream_resp.headers.get("Content-Length"):
-        resp_headers["Content-Length"] = upstream_resp.headers["Content-Length"]
-    duration = float(info.get("duration") or 0)
+    if final_content_range:
+        resp_headers["Content-Range"] = final_content_range
+    if final_content_length is not None:
+        resp_headers["Content-Length"] = str(final_content_length)
     if duration > 0:
         resp_headers["X-Audio-Duration"] = str(duration)
 
     if request.method == "HEAD":
-        status_code = upstream_resp.status_code
         await upstream_resp.aclose()
         await slot_cm.__aexit__(None, None, None)
-        return Response(status_code=status_code, headers=resp_headers, media_type=final_ct)
+        return Response(status_code=final_status, headers=resp_headers, media_type=final_ct)
 
     async def _relay_chunks():
         try:
@@ -1020,7 +1112,7 @@ async def cors_proxy_audio_stream(
 
     return StreamingResponse(
         _relay_chunks(),
-        status_code=upstream_resp.status_code,
+        status_code=final_status,
         headers=resp_headers,
         media_type=final_ct,
     )

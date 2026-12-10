@@ -60,7 +60,6 @@ import {
   loadPersistedPlaybackState,
   prefetchUpcomingQueueTracks,
   rampAudioVolume,
-  releaseInactiveAudioDeck,
   resetAudioElement,
   savePersistedPlaybackState,
   scheduleMediaSessionPlaybackSync,
@@ -589,7 +588,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     nextDeckPreSeekedRef.current = false;
     applyDeckHighPass('active', 20);
     if (nextDeckRef.current) {
-      releaseInactiveAudioDeck(nextDeckRef.current);
+      // Only pause standby deck if it was actually loaded/playing; never call .load() to avoid flipping CarPlay icon
+      if (!nextDeckRef.current.paused) {
+        try {
+          nextDeckRef.current.pause();
+        } catch {
+          // ignore
+        }
+      }
       applyDeckGain('next', 0);
       applyDeckHighPass('next', 20);
     }
@@ -1047,7 +1053,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       if (!upcomingYtIds.length && !upcomingSpotifyTracks.length) return;
       const activeQuality = audioQualityRef.current;
-      // Warm next 4 tracks in RAM + localStorage via POST /api/stream/prefetch-batch for 0ms CarPlay skips
+      // Wait >5s (5200ms) into the new track before prefetching queue JSON so the first 5s have 100% bandwidth
       nextPrefetchTimerRef.current = window.setTimeout(() => {
         nextPrefetchTimerRef.current = null;
         if (!shouldPlayRef.current || isPlayingAdRef.current) return;
@@ -1085,7 +1091,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             })
             .catch(() => {});
         }
-      }, 1200);
+      }, 5200);
     },
     [cancelScheduledPrefetch]
   );
@@ -1760,6 +1766,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               }
 
               const startSeekTo = timeline.effectiveStart > 0 ? timeline.effectiveStart : 0;
+              // Guard against late SponsorBlock intro seeks: ONLY seek if activeDeck.currentTime < 1.5s
+              // so slow API responses never cause a 2s-5s stutter/jump!
               if (
                 !sponsorIntroSkippedRef.current &&
                 startSeekTo > 0 &&
@@ -1768,7 +1776,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               ) {
                 sponsorIntroSkippedRef.current = true;
                 if (curAudio && curAudio.readyState >= 1) {
-                  if (curAudio.currentTime < startSeekTo - 0.5) {
+                  if (curAudio.currentTime < 1.5 && curAudio.currentTime < startSeekTo - 0.5) {
                     try {
                       curAudio.currentTime = startSeekTo;
                       savedTimeRef.current = startSeekTo;
@@ -1777,7 +1785,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                       pendingSeekRef.current = startSeekTo;
                     }
                   }
-                } else {
+                } else if (!curAudio || curAudio.currentTime < 1.5) {
                   pendingSeekRef.current = startSeekTo;
                 }
               }
@@ -2226,6 +2234,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const pause = useCallback(() => {
     const audio = audioRef.current;
     shouldPlayRef.current = false;
+    webAudioEngine.markUserPaused(true);
     isSwitchingTrackRef.current = false;
     webAudioEngine.setSwitchingTrack(false);
     clearSkipDebounceTimer();
@@ -2721,6 +2730,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       // Strictly never advance timeline while buffering or paused
       if (isBufferingRef.current || audio.paused) return;
 
+      // Self-heal CarPlay / Lock Screen Play/Pause icon if iOS drifted while activeDeck is actually playing
+      if ('mediaSession' in navigator && navigator.mediaSession.playbackState !== 'playing') {
+        try {
+          navigator.mediaSession.playbackState = 'playing';
+        } catch {
+          // ignore
+        }
+      }
+
       const t = audio.currentTime;
       if (Number.isFinite(t) && t >= 0) {
         savedTimeRef.current = t;
@@ -2813,8 +2831,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         ) {
           const remaining = effectiveEnd - t;
 
-          // Step A: Pre-buffer & pre-seek Deck B (~12s before effectiveEnd) on BOTH iOS and Desktop
-          if (remaining <= 12.5 && remaining > 1.2 && nextDeckVideoIdRef.current !== upcomingTrack.videoID) {
+          // Step A: Pre-buffer & pre-seek Deck B at effectiveEnd - 15s (never during first 5s of active track!)
+          if (
+            t >= 5.0 &&
+            remaining <= 15.0 &&
+            remaining > 1.2 &&
+            nextDeckVideoIdRef.current !== upcomingTrack.videoID
+          ) {
             nextDeckVideoIdRef.current = upcomingTrack.videoID;
             nextDeckPreSeekedRef.current = false;
             nextDeckSponsorRawRef.current = [];
@@ -3027,7 +3050,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 if (oldDeck && newDeck && nextIdx !== null && !newDeck.paused && newDeck.readyState >= 2) {
                   isDeckPromotingRef.current = true;
                   try {
-                    resetAudioElement(oldDeck, 'auto');
+                    // NEVER call oldDeck.load() after newDeck is running — only pause() to keep CarPlay icon synced!
+                    oldDeck.pause();
+                  } catch {
+                    // ignore
                   } finally {
                     isDeckPromotingRef.current = false;
                   }
@@ -3094,6 +3120,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   syncMediaSessionMetadata(promotedTrack);
                   syncMediaSessionPlaybackState(true);
                   syncMediaSessionPosition(savedTimeRef.current, newDur, newDeck.playbackRate);
+                  // Re-assert MediaSession playbackState='playing' + positionState 300ms after oldDeck.pause()
+                  window.setTimeout(() => {
+                    if (audioRef.current === newDeck && !newDeck.paused) {
+                      syncMediaSessionPlaybackState(true);
+                      syncMediaSessionPosition(
+                        Number.isFinite(newDeck.currentTime) ? newDeck.currentTime : 0,
+                        newDur,
+                        newDeck.playbackRate
+                      );
+                    }
+                  }, 300);
                   scheduleMediaSessionPlaybackSync(newDeck, newDur);
                   recordPickedTrack(promotedTrack);
                   prefetchUpcoming(capturedQueue, nextIdx);
@@ -3108,12 +3145,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 handleTrackFinish();
               };
 
+              const targetStart =
+                isSponsorProActive && nextDeckSponsorTimelineRef.current
+                  ? nextDeckSponsorTimelineRef.current.effectiveStart
+                  : 0;
+
               try {
-                // Respect pre-seeked effectiveStart on Deck B instead of resetting to 0
-                const targetStart =
-                  isSponsorProActive && nextDeckSponsorTimelineRef.current
-                    ? nextDeckSponsorTimelineRef.current.effectiveStart
-                    : 0;
                 if (!nextDeckPreSeekedRef.current && Math.abs(inDeck.currentTime - targetStart) > 0.35) {
                   inDeck.currentTime = targetStart;
                 }
@@ -3127,66 +3164,65 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
               cancelFadeRaf();
 
-              // Lock-Screen / Background Mode (document.hidden === true):
-              // Use Web Audio linearRampToValueAtTime() running on iOS's native C++ audio thread
-              // because requestAnimationFrame is throttled/paused when the screen is off!
-              if (document.hidden && webAudioEngine.isAttached()) {
-                webAudioEngine.scheduleLockScreenCrossfade(
-                  outDeck,
-                  inDeck,
-                  fadeMs / 1000,
-                  capturedAutoMix
-                );
-                nextDeckLockScreenTimerRef.current = window.setTimeout(() => {
-                  nextDeckLockScreenTimerRef.current = null;
-                  completeDeckPromotion();
-                }, fadeMs);
-              } else {
-                // Foreground 60fps Equal-Power Curve + Bass Swap (20Hz -> 130Hz highpass sweep on Deck A)
-                let handedOffToLockScreen = false;
-                const runFadeFrame = (now: number) => {
-                  if (!nextDeckStartedRef.current || !nextDeckRef.current || !audioRef.current) return;
-                  const elapsed = now - nextDeckFadeStartAtRef.current;
-                  const progress = Math.max(0, Math.min(1, elapsed / fadeMs));
+              // Wait until Deck B is genuinely outputting audio (readyState >= 3 && currentTime > targetStart + 0.05)
+              // before triggering the 64-point hardware setValueCurveAtTime Equal-Power + Bass Swap fade!
+              const startHardwareOrRafFade = () => {
+                if (!nextDeckStartedRef.current || nextDeckRef.current !== inDeck || audioRef.current !== outDeck) {
+                  return;
+                }
+                const liveRemaining = Math.max(0.8, effectiveEnd - (outDeck.currentTime || t) - 0.1);
+                const actualFadeMs = Math.max(1000, Math.min(fadeMs, liveRemaining * 1000));
+                nextDeckFadeStartAtRef.current = performance.now();
 
-                  // If user locks phone mid-crossfade, hand off remaining fade to C++ linearRampToValueAtTime!
-                  if (document.hidden && !handedOffToLockScreen && webAudioEngine.isAttached()) {
-                    handedOffToLockScreen = true;
-                    nextDeckFadeRafRef.current = null;
-                    const remainSec = Math.max(0.3, (fadeMs - elapsed) / 1000);
-                    webAudioEngine.scheduleLockScreenCrossfade(
-                      audioRef.current,
-                      nextDeckRef.current,
-                      remainSec,
-                      capturedAutoMix
-                    );
+                if (webAudioEngine.isAttached()) {
+                  const scheduled = webAudioEngine.scheduleHardwareAutoMixCurve(
+                    outDeck,
+                    inDeck,
+                    actualFadeMs / 1000,
+                    capturedAutoMix
+                  );
+                  if (scheduled) {
                     nextDeckLockScreenTimerRef.current = window.setTimeout(() => {
                       nextDeckLockScreenTimerRef.current = null;
                       completeDeckPromotion();
-                    }, Math.round(remainSec * 1000));
+                    }, actualFadeMs);
                     return;
                   }
+                }
 
-                  const outVol = Math.cos(progress * Math.PI * 0.5);
-                  const inVol = Math.sin(progress * Math.PI * 0.5);
-                  applyDeckGain('active', outVol);
-                  applyDeckGain('next', inVol);
-
-                  // Bass Swap: in the second half (t > 0.5), sweep Deck A highpass 20Hz -> 130Hz
-                  if (capturedAutoMix) {
-                    const hpFreq = progress > 0.5 ? 20 + ((progress - 0.5) / 0.5) * 110 : 20;
-                    applyDeckHighPass('active', hpFreq);
-                  }
-
+                // Fallback RAF Equal-Power fade when Web Audio is not attached (desktop/Android native volume)
+                const runFadeFrame = (now: number) => {
+                  if (!nextDeckStartedRef.current || !nextDeckRef.current || !audioRef.current) return;
+                  const elapsed = now - nextDeckFadeStartAtRef.current;
+                  const progress = Math.max(0, Math.min(1, elapsed / actualFadeMs));
+                  applyDeckGain('active', Math.cos(progress * Math.PI * 0.5));
+                  applyDeckGain('next', Math.sin(progress * Math.PI * 0.5));
                   if (progress >= 1) {
                     completeDeckPromotion();
                     return;
                   }
-
                   nextDeckFadeRafRef.current = window.requestAnimationFrame(runFadeFrame);
                 };
                 nextDeckFadeRafRef.current = window.requestAnimationFrame(runFadeFrame);
-              }
+              };
+
+              const waitStartedAt = performance.now();
+              const waitForDeckBAudioReady = () => {
+                if (!nextDeckStartedRef.current || nextDeckRef.current !== inDeck || audioRef.current !== outDeck) {
+                  return;
+                }
+                const isEmittingAudio =
+                  !inDeck.paused &&
+                  inDeck.readyState >= 3 &&
+                  inDeck.currentTime > targetStart + 0.05;
+                const timedOut = performance.now() - waitStartedAt >= 2000;
+                if (isEmittingAudio || timedOut) {
+                  startHardwareOrRafFade();
+                } else {
+                  nextDeckLockScreenTimerRef.current = window.setTimeout(waitForDeckBAudioReady, 40);
+                }
+              };
+              waitForDeckBAudioReady();
             } else if (!nextDeckStartedRef.current && !isMidSkippingRef.current) {
               applyDeckGain('active', 1);
               applyDeckHighPass('active', 20);

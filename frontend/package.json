@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host",
+    "prebuild": "python3 ../scripts/bump_version.py",
     "build": "tsc -b && vite build",
     "preview": "vite preview --host"
   },

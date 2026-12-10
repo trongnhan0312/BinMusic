@@ -189,6 +189,26 @@ let _persistentDeckA: HTMLAudioElement | null = null;
 let _persistentDeckB: HTMLAudioElement | null = null;
 let _decksUnlocked = false;
 
+function mountDeckInBody(el: HTMLAudioElement): void {
+  if (typeof document === 'undefined') return;
+  el.style.display = 'none';
+  if (document.body) {
+    if (!el.parentNode) {
+      document.body.appendChild(el);
+    }
+  } else {
+    document.addEventListener(
+      'DOMContentLoaded',
+      () => {
+        if (document.body && !el.parentNode) {
+          document.body.appendChild(el);
+        }
+      },
+      { once: true }
+    );
+  }
+}
+
 function createFreshAudioDeck(id: 'A' | 'B'): HTMLAudioElement {
   const el =
     typeof document !== 'undefined'
@@ -199,6 +219,7 @@ function createFreshAudioDeck(id: 'A' | 'B'): HTMLAudioElement {
   el.setAttribute('playsinline', 'true');
   el.setAttribute('webkit-playsinline', 'true');
   (el as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+  mountDeckInBody(el);
   return el;
 }
 
@@ -301,12 +322,11 @@ export interface RebuildAudioEngineResult {
 export interface RebuildAudioEngineOptions {
   attachWebAudio?: boolean;
   reason?: string;
+  forcePlay?: boolean;
+  savedTimeOverride?: number;
 }
 
-const POST_CALL_HFP_A2DP_WAIT_MS = 600;
-const SILENT_WATCHDOG_POLL_MS = 300;
-const SILENT_WATCHDOG_THRESHOLD_MS = 1500;
-const SILENT_WATCHDOG_COOLDOWN_MS = 15000;
+const POST_CALL_HFP_A2DP_WAIT_MS = 1200;
 
 class WebAudioAutoMixEngine {
   private ctx: AudioContext | null = null;
@@ -321,15 +341,17 @@ class WebAudioAutoMixEngine {
   private deckB: HTMLAudioElement | null = null;
   private activeDeck: HTMLAudioElement | null = null;
   private playbackIntentActive = false;
+  private userInitiatedPause = false;
   private voiceSessionActive = false;
   private crossfadingActive = false;
   private wasInterrupted = false;
+  private interruptedWhilePlaying = false;
+  private savedTimeBeforeInterruption = 0;
   private interruptionRecoveryToken = 0;
   private interruptionRecoveryTimer: number | null = null;
   private isRebuildingEngine = false;
   private isRebindingCoreAudio = false;
   private switchingTrack = false;
-  private lastRebuildAt = 0;
   private boundDeckHandlers: Array<{
     deck: HTMLAudioElement;
     onPlay: () => void;
@@ -337,10 +359,6 @@ class WebAudioAutoMixEngine {
     onPause: () => void;
   }> = [];
   private lifecycleListenersBound = false;
-  private silentWatchdogTimer: number | null = null;
-  private silentSinceMs = 0;
-  private lastWatchedTime = -1;
-  private silentWatchdogTriggeredForSrc: string | null = null;
   private onPlaybackSyncCallback: ((playing: boolean) => void) | null = null;
   private onBeforeRebuildCallback: (() => void) | null = null;
   private onEngineRebuiltCallback: ((result: RebuildAudioEngineResult) => void) | null = null;
@@ -381,18 +399,21 @@ class WebAudioAutoMixEngine {
 
   setPlaybackActive(active: boolean): void {
     this.playbackIntentActive = active;
-    if (active && this.attached) {
-      this.startSilentWatchdog();
-    } else if (!active) {
-      this.stopSilentWatchdog();
+    if (active) {
+      this.userInitiatedPause = false;
+    }
+  }
+
+  markUserPaused(paused: boolean): void {
+    this.userInitiatedPause = paused;
+    if (paused) {
+      this.interruptedWhilePlaying = false;
+      this.wasInterrupted = false;
     }
   }
 
   setCrossfading(active: boolean): void {
     this.crossfadingActive = active;
-    if (active) {
-      this.silentSinceMs = 0;
-    }
   }
 
   isCrossfading(): boolean {
@@ -414,6 +435,7 @@ class WebAudioAutoMixEngine {
   isRecoveringFromInterruption(): boolean {
     return (
       this.wasInterrupted ||
+      this.interruptedWhilePlaying ||
       this.interruptionRecoveryTimer !== null ||
       this.isRebuildingEngine
     );
@@ -526,12 +548,18 @@ class WebAudioAutoMixEngine {
 
       if (this.isRebindingCoreAudio || this.isRebuildingEngine) return;
 
+      if (this.interruptedWhilePlaying || this.wasInterrupted) {
+        void this.recoverFromInterruption();
+        return;
+      }
+
       if (this.attached && this.ctx) {
         const st = this.ctx.state as string;
         if (st === 'interrupted') {
           this.wasInterrupted = true;
-        }
-        if (this.wasInterrupted) {
+          this.interruptedWhilePlaying = true;
+          this.savedTimeBeforeInterruption =
+            Number.isFinite(deck.currentTime) && deck.currentTime > 0 ? deck.currentTime : 0;
           void this.recoverFromInterruption();
           return;
         }
@@ -549,7 +577,6 @@ class WebAudioAutoMixEngine {
           this.enforceStandardDeckGains(deck);
         }
         this.startKeepAlive();
-        this.startSilentWatchdog();
       }
     };
 
@@ -569,12 +596,22 @@ class WebAudioAutoMixEngine {
           this.isRebindingCoreAudio ||
           this.isRebuildingEngine
         ) {
-          // Inactive deck pausing/cleaning up can cause iOS Safari to flip Lock Screen / CarPlay to ▶;
-          // force MediaSession playbackState back to 'playing' if activeDeck is actually playing.
           if (this.activeDeck && !this.activeDeck.paused) {
             scheduleMediaSessionPlaybackSync(this.activeDeck);
           }
           return;
+        }
+        // Detect involuntary OS / CarPlay phone-call interruption pause
+        if (
+          !this.userInitiatedPause &&
+          !this.voiceSessionActive &&
+          this.playbackIntentActive &&
+          !deck.ended
+        ) {
+          this.interruptedWhilePlaying = true;
+          this.wasInterrupted = true;
+          this.savedTimeBeforeInterruption =
+            Number.isFinite(deck.currentTime) && deck.currentTime > 0 ? deck.currentTime : 0;
         }
         this.onPlaybackSyncCallback?.(false);
         syncMediaSessionPlaybackState(deck);
@@ -620,110 +657,19 @@ class WebAudioAutoMixEngine {
     return Boolean(this.ctx && (this.ctx.state as string) === 'running');
   }
 
-  /**
-   * Returns true if the AnalyserNode attached after GainNode outputs absolute digital silence
-   * (all samples === 0) — the signature symptom of iOS WebKit's dead CoreAudio binding after a call.
-   */
-  private isAnalyserAbsoluteSilence(): boolean {
-    if (!this.analyser || !this.timeDomainBuf || !this.ctx) return false;
-    if ((this.ctx.state as string) !== 'running') return true;
-    try {
-      this.analyser.getFloatTimeDomainData(this.timeDomainBuf);
-      const len = this.timeDomainBuf.length;
-      for (let i = 0; i < len; i++) {
-        if (Math.abs(this.timeDomainBuf[i]) > 1e-6) {
-          return false;
-        }
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * Backup silent-output watchdog: while isPlaying === true and activeDeck.currentTime is advancing,
-   * if AudioContext.state !== 'running' OR AnalyserNode outputs absolute silence (0) continuously
-   * for > 1.5s, triggers rebuildAudioEngine() ONCE to self-heal CarPlay audio output.
-   */
+  // AnalyserNode silent watchdog is intentionally disabled so quiet intros never trigger false resets.
   startSilentWatchdog(): void {
-    if (!this.attached || !this.ctx) return;
-    if (this.silentWatchdogTimer !== null) return;
-    this.silentSinceMs = 0;
-    this.lastWatchedTime = -1;
-
-    this.silentWatchdogTimer = window.setInterval(() => {
-      if (
-        !this.attached ||
-        !this.ctx ||
-        this.voiceSessionActive ||
-        this.isRebuildingEngine ||
-        this.isRebindingCoreAudio ||
-        this.crossfadingActive ||
-        this.interruptionRecoveryTimer !== null ||
-        getVoiceCooldownRemainingMs() > 0
-      ) {
-        this.silentSinceMs = 0;
-        return;
-      }
-
-      const active = this.activeDeck;
-      const providerState = this.playbackStateProvider?.();
-      const playingNow = Boolean(
-        active && !active.paused && (this.playbackIntentActive || providerState?.isPlaying)
-      );
-      if (!playingNow || !active || active.readyState < 3) {
-        this.silentSinceMs = 0;
-        this.lastWatchedTime = active && Number.isFinite(active.currentTime) ? active.currentTime : -1;
-        return;
-      }
-
-      const nowTime = Number.isFinite(active.currentTime) ? active.currentTime : 0;
-      const isAdvancing = this.lastWatchedTime >= 0 && nowTime > this.lastWatchedTime + 0.05;
-      this.lastWatchedTime = nowTime;
-
-      if (!isAdvancing) {
-        this.silentSinceMs = 0;
-        return;
-      }
-
-      const ctxNotRunning = (this.ctx.state as string) !== 'running';
-      const absoluteSilence = this.isAnalyserAbsoluteSilence();
-
-      if (ctxNotRunning || absoluteSilence) {
-        const now = Date.now();
-        if (this.silentSinceMs === 0) {
-          this.silentSinceMs = now;
-        } else if (now - this.silentSinceMs >= SILENT_WATCHDOG_THRESHOLD_MS) {
-          const curSrc = active.getAttribute('src') || active.currentSrc || '';
-          const cooledDown = now - this.lastRebuildAt >= SILENT_WATCHDOG_COOLDOWN_MS;
-          if (curSrc && cooledDown && this.silentWatchdogTriggeredForSrc !== curSrc) {
-            this.silentWatchdogTriggeredForSrc = curSrc;
-            this.silentSinceMs = 0;
-            void this.rebuildAudioEngine({ reason: 'silent-watchdog' });
-          }
-        }
-      } else {
-        // Real audible signal confirmed -> reset silence counter and re-arm watchdog for future calls
-        this.silentSinceMs = 0;
-        this.silentWatchdogTriggeredForSrc = null;
-      }
-    }, SILENT_WATCHDOG_POLL_MS);
+    // no-op
   }
 
   stopSilentWatchdog(): void {
-    if (this.silentWatchdogTimer !== null) {
-      window.clearInterval(this.silentWatchdogTimer);
-      this.silentWatchdogTimer = null;
-    }
-    this.silentSinceMs = 0;
-    this.lastWatchedTime = -1;
+    // no-op
   }
 
   /**
-   * Completely destroys old <audio> decks + old AudioContext (whose 1-to-1 WebKit CoreAudio
-   * binding was broken by a CarPlay phone call) and creates brand-new HTMLAudioElements +
-   * a fresh AudioContext, restoring src, currentTime, playbackRate, and playback state.
+   * Completely destroys old <audio> decks (removing them from DOM) + old AudioContext
+   * and creates brand-new DOM-mounted HTMLAudioElements + a fresh 48kHz AudioContext,
+   * restoring src, currentTime, playbackRate, and automatically resuming playback.
    */
   async rebuildAudioEngine(
     options?: RebuildAudioEngineOptions
@@ -734,21 +680,27 @@ class WebAudioAutoMixEngine {
     this.isRebuildingEngine = true;
     this.isRebindingCoreAudio = true;
     this.wasInterrupted = false;
+    this.interruptedWhilePlaying = false;
     const token = ++this.interruptionRecoveryToken;
     if (this.interruptionRecoveryTimer !== null) {
       window.clearTimeout(this.interruptionRecoveryTimer);
       this.interruptionRecoveryTimer = null;
     }
-    this.stopSilentWatchdog();
 
     try {
       // 1. Capture exact live playback state from old activeDeck
       const oldActive = this.activeDeck ?? this.deckA ?? _persistentDeckA;
       const savedSrc = oldActive?.getAttribute('src') || oldActive?.currentSrc || '';
-      const savedTime =
+      const rawTime =
         oldActive && Number.isFinite(oldActive.currentTime) && oldActive.currentTime > 0
           ? oldActive.currentTime
           : 0;
+      const savedTime =
+        options?.savedTimeOverride !== undefined && options.savedTimeOverride > 0
+          ? options.savedTimeOverride
+          : rawTime > 0
+            ? rawTime
+            : this.savedTimeBeforeInterruption;
       const savedPlaybackRate =
         oldActive && Number.isFinite(oldActive.playbackRate) && oldActive.playbackRate > 0
           ? oldActive.playbackRate
@@ -757,7 +709,8 @@ class WebAudioAutoMixEngine {
 
       const providerState = this.playbackStateProvider?.();
       const shouldPlay = Boolean(
-        (oldActive && !oldActive.paused) ||
+        options?.forcePlay ||
+          (oldActive && !oldActive.paused) ||
           providerState?.isPlaying ||
           this.playbackIntentActive
       );
@@ -766,7 +719,7 @@ class WebAudioAutoMixEngine {
           ? Boolean(options.attachWebAudio)
           : Boolean(providerState?.autoMixEnabled ?? this.autoMixEnabled);
 
-      // 2. Detach listeners, stop keep-alive, destroy old decks & close old AudioContext
+      // 2. Detach listeners, stop keep-alive, destroy & remove old decks from DOM, close old AudioContext
       this.onBeforeRebuildCallback?.();
       this.stopKeepAlive();
       this.detachBoundDeckListeners();
@@ -782,7 +735,7 @@ class WebAudioAutoMixEngine {
           oldDeck.pause();
           oldDeck.src = '';
           oldDeck.removeAttribute('src');
-          oldDeck.load();
+          oldDeck.remove();
         } catch {
           // ignore
         }
@@ -805,7 +758,7 @@ class WebAudioAutoMixEngine {
         }
       }
 
-      // 3. Create brand-new <audio playsInline preload="auto"> elements & optional fresh AudioContext
+      // 3. Create brand-new DOM-mounted <audio playsInline preload="auto"> elements & fresh 48kHz AudioContext
       const { deckA: newDeckA, deckB: newDeckB } = replacePersistentAudioDecks();
       this.deckA = newDeckA;
       this.deckB = newDeckB;
@@ -880,10 +833,10 @@ class WebAudioAutoMixEngine {
           try {
             await newDeckA.play();
             this.playbackIntentActive = true;
+            this.userInitiatedPause = false;
             if (attachedWebAudio) {
               this.enforceStandardDeckGains(newDeckA);
               this.startKeepAlive();
-              this.startSilentWatchdog();
             }
             this.onPlaybackSyncCallback?.(true);
             syncMediaSessionPlaybackState(newDeckA);
@@ -896,7 +849,7 @@ class WebAudioAutoMixEngine {
         }
       }
 
-      this.lastRebuildAt = Date.now();
+      this.savedTimeBeforeInterruption = 0;
       return result;
     } finally {
       this.isRebindingCoreAudio = false;
@@ -906,23 +859,24 @@ class WebAudioAutoMixEngine {
 
   /**
    * Post-call iOS Safari & CarPlay AudioContext interruption recovery:
-   * 1. Clears wasInterrupted flag.
-   * 2. Waits 600ms for CarPlay Bluetooth HFP (phone call) -> A2DP (music) route switch.
-   * 3. Calls rebuildAudioEngine() to replace the broken <audio> + AudioContext hardware link
-   *    (works even when phone screen is locked).
+   * 1. Clears interruptedWhilePlaying / wasInterrupted flags.
+   * 2. Waits exactly 1200ms (1.2s) for CarPlay Bluetooth HFP (16kHz) -> Stereo A2DP (48kHz) route switch.
+   * 3. Calls rebuildAudioEngine() to recreate 48kHz AudioContext + DOM <audio> decks and auto-play.
    */
   async recoverFromInterruption(): Promise<void> {
-    if (!this.wasInterrupted || !this.attached || !this.ctx) return;
+    if (!this.wasInterrupted && !this.interruptedWhilePlaying) return;
     if (this.voiceSessionActive || getVoiceCooldownRemainingMs() > 0) return;
 
+    const savedPos = this.savedTimeBeforeInterruption;
     this.wasInterrupted = false;
+    this.interruptedWhilePlaying = false;
     const token = ++this.interruptionRecoveryToken;
     if (this.interruptionRecoveryTimer !== null) {
       window.clearTimeout(this.interruptionRecoveryTimer);
       this.interruptionRecoveryTimer = null;
     }
 
-    // Wait 600ms for CarPlay / Bluetooth to switch from HFP (call) back to A2DP (stereo music)
+    // Wait 1200ms so CarPlay Bluetooth finishes disconnecting 16kHz HFP -> 48kHz Stereo A2DP
     await new Promise<void>((resolve) => {
       this.interruptionRecoveryTimer = window.setTimeout(() => {
         this.interruptionRecoveryTimer = null;
@@ -930,11 +884,15 @@ class WebAudioAutoMixEngine {
       }, POST_CALL_HFP_A2DP_WAIT_MS);
     });
 
-    if (token !== this.interruptionRecoveryToken || this.voiceSessionActive || !this.attached) {
+    if (token !== this.interruptionRecoveryToken || this.voiceSessionActive || this.userInitiatedPause) {
       return;
     }
 
-    await this.rebuildAudioEngine({ reason: 'interruption-recovery' });
+    await this.rebuildAudioEngine({
+      reason: 'interruption-recovery',
+      forcePlay: true,
+      savedTimeOverride: savedPos,
+    });
   }
 
   ensureGraph(
@@ -970,7 +928,13 @@ class WebAudioAutoMixEngine {
         (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtxCtor) return false;
 
-      const ctx = new AudioCtxCtor();
+      // Create 48kHz AudioContext for crisp stereo A2DP / CarPlay output (safe fallback if unsupported)
+      let ctx: AudioContext;
+      try {
+        ctx = new AudioCtxCtor({ sampleRate: 48000 });
+      } catch {
+        ctx = new AudioCtxCtor();
+      }
       const compressor = ctx.createDynamicsCompressor();
       compressor.threshold.setValueAtTime(-12, ctx.currentTime);
       compressor.knee.setValueAtTime(18, ctx.currentTime);
@@ -1017,12 +981,23 @@ class WebAudioAutoMixEngine {
         if (st === 'interrupted') {
           if (!this.voiceSessionActive) {
             this.wasInterrupted = true;
+            if (this.playbackIntentActive && !this.userInitiatedPause) {
+              this.interruptedWhilePlaying = true;
+              const cur = this.activeDeck;
+              if (cur && Number.isFinite(cur.currentTime) && cur.currentTime > 0) {
+                this.savedTimeBeforeInterruption = cur.currentTime;
+              }
+            }
           }
           return;
         }
 
-        // Exited 'interrupted' state -> wait 600ms for HFP->A2DP then rebuildAudioEngine()
-        if (this.wasInterrupted && !this.voiceSessionActive && getVoiceCooldownRemainingMs() === 0) {
+        // Exited 'interrupted' state -> wait 1200ms for HFP->A2DP 48kHz then rebuildAudioEngine()
+        if (
+          (this.wasInterrupted || this.interruptedWhilePlaying) &&
+          !this.voiceSessionActive &&
+          getVoiceCooldownRemainingMs() === 0
+        ) {
           void this.recoverFromInterruption();
           return;
         }
@@ -1046,14 +1021,16 @@ class WebAudioAutoMixEngine {
       if (!this.lifecycleListenersBound && typeof document !== 'undefined') {
         this.lifecycleListenersBound = true;
         const triggerPostCallCheck = () => {
-          if (!this.attached || !this.ctx || this.voiceSessionActive || getVoiceCooldownRemainingMs() > 0) {
+          if (this.voiceSessionActive || getVoiceCooldownRemainingMs() > 0) {
             return;
           }
-          if (this.wasInterrupted) {
+          if (this.wasInterrupted || this.interruptedWhilePlaying) {
             void this.recoverFromInterruption();
             return;
           }
           if (
+            this.attached &&
+            this.ctx &&
             !document.hidden &&
             this.playbackIntentActive &&
             ((this.ctx.state as string) === 'interrupted' || (this.ctx.state as string) === 'suspended')
@@ -1219,10 +1196,11 @@ class WebAudioAutoMixEngine {
   }
 
   /**
-   * Hardware C++ thread crossfade via linearRampToValueAtTime for iOS lock-screen
-   * (document.hidden === true) where requestAnimationFrame is throttled or paused.
+   * Hardware C++ thread Equal-Power crossfade using 64-point setValueCurveAtTime (cos/sin)
+   * + optional Bass Swap (highpass filter sweeping 20Hz -> 130Hz on outgoing deck).
+   * Runs natively on iOS audio thread — 100% smooth in foreground AND lock screen!
    */
-  scheduleLockScreenCrossfade(
+  scheduleHardwareAutoMixCurve(
     outDeck: HTMLAudioElement,
     inDeck: HTMLAudioElement,
     durationSec: number,
@@ -1233,36 +1211,55 @@ class WebAudioAutoMixEngine {
     const inChain = this.chains.get(inDeck);
     if (!outChain || !inChain) return false;
     try {
-      this.resumeContext();
+      void this.resumeContext();
       const now = this.ctx.currentTime;
       const dur = Math.max(0.5, durationSec);
-      const mid = now + dur * 0.5;
-      const end = now + dur;
+      const POINTS = 64;
+      const outCurve = new Float32Array(POINTS);
+      const inCurve = new Float32Array(POINTS);
+      for (let i = 0; i < POINTS; i++) {
+        const t = i / (POINTS - 1);
+        outCurve[i] = Math.max(0.0001, Math.cos(t * Math.PI * 0.5));
+        inCurve[i] = Math.max(0.0001, Math.sin(t * Math.PI * 0.5));
+      }
+      outCurve[POINTS - 1] = 0.0001;
+      inCurve[0] = 0.0001;
+      inCurve[POINTS - 1] = 1.0;
 
-      // Outgoing deck: ramp gain 1 -> 0
+      // Outgoing deck: 64-point Equal-Power cos curve
       outChain.gain.gain.cancelScheduledValues(now);
-      outChain.gain.gain.setValueAtTime(1.0, now);
-      outChain.gain.gain.linearRampToValueAtTime(0.0001, end);
+      outChain.gain.gain.setValueCurveAtTime(outCurve, now, dur);
 
-      // Outgoing deck bass swap: raise highpass 20Hz -> 130Hz in second half
+      // Outgoing deck Bass Swap: raise high-pass filter from 20Hz -> 130Hz
       outChain.highpass.frequency.cancelScheduledValues(now);
       outChain.highpass.frequency.setValueAtTime(20, now);
       if (withBassSwap) {
-        outChain.highpass.frequency.setValueAtTime(20, mid);
-        outChain.highpass.frequency.linearRampToValueAtTime(130, end);
+        outChain.highpass.frequency.setValueAtTime(20, now + dur * 0.35);
+        outChain.highpass.frequency.linearRampToValueAtTime(130, now + dur);
       }
 
-      // Incoming deck: ramp gain 0 -> 1 with flat 20Hz highpass
+      // Incoming deck: 64-point Equal-Power sin curve with flat 20Hz high-pass
       inChain.highpass.frequency.cancelScheduledValues(now);
       inChain.highpass.frequency.setValueAtTime(20, now);
       inChain.gain.gain.cancelScheduledValues(now);
-      inChain.gain.gain.setValueAtTime(0.0001, now);
-      inChain.gain.gain.linearRampToValueAtTime(1.0, end);
+      inChain.gain.gain.setValueCurveAtTime(inCurve, now, dur);
 
       return true;
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Hardware C++ thread crossfade via 64-point Equal-Power curve (delegates to scheduleHardwareAutoMixCurve).
+   */
+  scheduleLockScreenCrossfade(
+    outDeck: HTMLAudioElement,
+    inDeck: HTMLAudioElement,
+    durationSec: number,
+    withBassSwap: boolean
+  ): boolean {
+    return this.scheduleHardwareAutoMixCurve(outDeck, inDeck, durationSec, withBassSwap);
   }
 
   /**

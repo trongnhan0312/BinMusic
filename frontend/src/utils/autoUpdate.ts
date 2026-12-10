@@ -1,5 +1,21 @@
+import { APP_VERSION } from '../version';
+
 const CURRENT_BUILD_ID =
   typeof __APP_BUILD_ID__ !== 'undefined' ? String(__APP_BUILD_ID__) : '';
+const CURRENT_APP_VERSION = APP_VERSION || (typeof __APP_VERSION__ !== 'undefined' ? String(__APP_VERSION__) : '1.0.0');
+
+export function isNewerVersion(remote: string, current: string): boolean {
+  const r = remote.trim().split('.').map((n) => parseInt(n, 10));
+  const c = current.trim().split('.').map((n) => parseInt(n, 10));
+  if (r.length !== 3 || c.length !== 3 || r.some(Number.isNaN) || c.some(Number.isNaN)) {
+    return Boolean(remote && remote !== current);
+  }
+  for (let i = 0; i < 3; i++) {
+    if (r[i] > c[i]) return true;
+    if (r[i] < c[i]) return false;
+  }
+  return false;
+}
 
 let _isReloading = false;
 
@@ -63,6 +79,25 @@ export function startAutoUpdateWatcher(options: AutoUpdateWatcherOptions): () =>
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     checking = true;
     try {
+      // 1. Check backend /api/version (bumped on every server boot)
+      try {
+        const apiResp = await fetch(`/api/version?t=${Date.now()}`, {
+          cache: 'no-store',
+          headers: { 'Cache-Control': 'no-cache, no-store', Pragma: 'no-cache' },
+        });
+        if (apiResp.ok) {
+          const apiData = (await apiResp.json()) as { version?: string };
+          const serverVer = typeof apiData?.version === 'string' ? apiData.version.trim() : '';
+          if (serverVer && isNewerVersion(serverVer, CURRENT_APP_VERSION)) {
+            await triggerUpdateFlow();
+            return;
+          }
+        }
+      } catch {
+        // ignore transient /api/version errors and fall back to /version.json
+      }
+
+      // 2. Also check static /version.json
       const resp = await fetch(`/version.json?t=${Date.now()}`, {
         cache: 'no-store',
         headers: {
@@ -73,9 +108,13 @@ export function startAutoUpdateWatcher(options: AutoUpdateWatcherOptions): () =>
       if (!resp.ok) return;
       const contentType = resp.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) return;
-      const data = (await resp.json()) as { buildId?: string };
+      const data = (await resp.json()) as { buildId?: string; version?: string };
+      const remoteVer = typeof data?.version === 'string' ? data.version.trim() : '';
       const remoteId = typeof data?.buildId === 'string' ? data.buildId.trim() : '';
-      if (remoteId && remoteId !== CURRENT_BUILD_ID) {
+      if (
+        (remoteVer && isNewerVersion(remoteVer, CURRENT_APP_VERSION)) ||
+        (remoteId && remoteId !== CURRENT_BUILD_ID)
+      ) {
         await triggerUpdateFlow();
       }
     } catch {
