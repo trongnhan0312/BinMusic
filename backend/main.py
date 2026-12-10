@@ -349,9 +349,25 @@ async def lifespan(application: FastAPI):
         await http_client.aclose()
 
 
+class SmartGZipMiddleware:
+    """Applies GZip compression only to JSON/text/JS/CSS responses, strictly bypassing binary audio & cover streams."""
+
+    def __init__(self, app, minimum_size: int = 500) -> None:
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") == "http":
+            path = str(scope.get("path") or "")
+            if path.startswith(("/api/stream", "/stream", "/api/cover", "/cover", "/ads/")):
+                await self.app(scope, receive, send)
+                return
+        await self.gzip(scope, receive, send)
+
+
 app = FastAPI(title="BinMusic Self-Host Server", version="2.4.1", lifespan=lifespan)
 
-app.add_middleware(GZipMiddleware, minimum_size=500)
+app.add_middleware(SmartGZipMiddleware, minimum_size=500)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -2238,9 +2254,19 @@ async def api_billing_webhook(
 # Admin API (/api/admin/* — protected by ADMIN_ACCESS_TOKEN)
 # ---------------------------------------------------------------------------
 
+_admin_stats_cache: Tuple[float, Optional[dict]] = (0.0, None)
+
+
 @admin_router.get("/stats")
 async def api_admin_stats() -> dict:
-    return await asyncio.to_thread(licensing_store.admin_stats_sync, time.time() - _START_TIME)
+    global _admin_stats_cache
+    now = time.monotonic()
+    cached_at, cached_payload = _admin_stats_cache
+    if cached_payload is not None and now - cached_at < 2.5:
+        return cached_payload
+    payload = await asyncio.to_thread(licensing_store.admin_stats_sync, time.time() - _START_TIME)
+    _admin_stats_cache = (now, payload)
+    return payload
 
 
 @admin_router.get("/devices")

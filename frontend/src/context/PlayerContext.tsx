@@ -23,6 +23,11 @@ import {
   sendDeviceOfflineBeacon,
 } from '../services/api';
 import { detachTrack } from '../services/libraryStore';
+import {
+  cacheTrackAudioInBackground,
+  getLruAudioBlobUrl,
+  hasLruCachedAudioSync,
+} from '../services/lruAudioCache';
 import { getOfflineBlobUrl, hasOfflineTrackSync } from '../services/offlineStore';
 import { useEntitlement } from './EntitlementContext';
 import {
@@ -833,6 +838,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const radioAbortRef = useRef<AbortController | null>(null);
   const activeStreamAbortRef = useRef<AbortController | null>(null);
   const activeSponsorAbortRef = useRef<AbortController | null>(null);
+  const lruCacheTimerRef = useRef<number | null>(null);
+  const lruCacheAbortRef = useRef<AbortController | null>(null);
   const nextPrefetchTimerRef = useRef<number | null>(null);
   const playRequestIdRef = useRef(0);
   const activeBlobUrlRef = useRef<string | null>(null);
@@ -1034,6 +1041,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       window.clearTimeout(nextPrefetchTimerRef.current);
       nextPrefetchTimerRef.current = null;
     }
+    if (lruCacheTimerRef.current !== null) {
+      window.clearTimeout(lruCacheTimerRef.current);
+      lruCacheTimerRef.current = null;
+    }
+    lruCacheAbortRef.current?.abort();
+    lruCacheAbortRef.current = null;
   }, []);
 
   const prefetchUpcoming = useCallback(
@@ -1716,6 +1729,22 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
         if (!forceCacheBust && hasOfflineTrackSync(track.videoID)) {
           getOfflineBlobUrl(track.videoID)
+            .then((blobUrl) => {
+              if (playRequestIdRef.current !== reqId) {
+                if (blobUrl) URL.revokeObjectURL(blobUrl);
+                return;
+              }
+              if (blobUrl) {
+                startAudioSrc(blobUrl, 'offline');
+                return;
+              }
+              startDirectOrProxyFallback();
+            })
+            .catch(() => {
+              startDirectOrProxyFallback();
+            });
+        } else if (!forceCacheBust && hasLruCachedAudioSync(track.videoID)) {
+          getLruAudioBlobUrl(track.videoID)
             .then((blobUrl) => {
               if (playRequestIdRef.current !== reqId) {
                 if (blobUrl) URL.revokeObjectURL(blobUrl);
@@ -3469,6 +3498,31 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       persistPlaybackSnapshot(true);
       if (idx !== null) {
         prefetchUpcoming(queueRef.current, idx);
+        // Silently cache current track into 12-track IndexedDB Auto-LRU after 10s of stable playback
+        const playingTrack = queueRef.current[idx];
+        if (
+          playingTrack?.videoID &&
+          !isPlayingAdRef.current &&
+          !activeBlobUrlRef.current &&
+          !hasOfflineTrackSync(playingTrack.videoID) &&
+          !hasLruCachedAudioSync(playingTrack.videoID)
+        ) {
+          if (lruCacheTimerRef.current !== null) {
+            window.clearTimeout(lruCacheTimerRef.current);
+          }
+          const cacheVid = playingTrack.videoID;
+          const cacheQual = audioQualityRef.current;
+          lruCacheTimerRef.current = window.setTimeout(() => {
+            lruCacheTimerRef.current = null;
+            if (!shouldPlayRef.current || isPlayingAdRef.current) return;
+            const cur = indexRef.current !== null ? queueRef.current[indexRef.current] : null;
+            if (!cur || cur.videoID !== cacheVid) return;
+            lruCacheAbortRef.current?.abort();
+            const ctrl = new AbortController();
+            lruCacheAbortRef.current = ctrl;
+            void cacheTrackAudioInBackground(cacheVid, cacheQual, ctrl.signal);
+          }, 10_000);
+        }
       }
     };
 
