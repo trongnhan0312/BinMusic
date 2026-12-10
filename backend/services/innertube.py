@@ -10,9 +10,27 @@ logger = logging.getLogger("binmusic.innertube")
 
 INNERTUBE_PLAYER_URL = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
 INNERTUBE_VISITOR_URL = "https://youtubei.googleapis.com/youtubei/v1/visitor_id?prettyPrint=false"
-INNERTUBE_TIMEOUT_SECONDS = 2.0
+INNERTUBE_TIMEOUT_SECONDS = 3.5
+CORS_PROBE_TIMEOUT_SECONDS = 1.2
 
 _INNERTUBE_PROFILES: List[Dict[str, Any]] = [
+    {
+        "name": "IOS",
+        "client_id": "5",
+        "version": "21.26.4",
+        "user_agent": "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        "client": {
+            "clientName": "IOS",
+            "clientVersion": "21.26.4",
+            "deviceMake": "Apple",
+            "deviceModel": "iPhone16,2",
+            "osName": "iPhone",
+            "osVersion": "18.3.2.22D82",
+            "hl": "vi",
+            "gl": "VN",
+            "originalUrl": "https://www.youtube.com/",
+        },
+    },
     {
         "name": "ANDROID_VR",
         "client_id": "28",
@@ -31,22 +49,7 @@ _INNERTUBE_PROFILES: List[Dict[str, Any]] = [
             "osVersion": "12L",
             "hl": "vi",
             "gl": "VN",
-        },
-    },
-    {
-        "name": "IOS",
-        "client_id": "5",
-        "version": "21.26.4",
-        "user_agent": "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-        "client": {
-            "clientName": "IOS",
-            "clientVersion": "21.26.4",
-            "deviceMake": "Apple",
-            "deviceModel": "iPhone16,2",
-            "osName": "iPhone",
-            "osVersion": "18.3.2.22D82",
-            "hl": "vi",
-            "gl": "VN",
+            "originalUrl": "https://www.youtube.com/",
         },
     },
 ]
@@ -186,6 +189,8 @@ async def _fetch_profile(
     headers = {
         "User-Agent": profile["user_agent"],
         "Content-Type": "application/json",
+        "Origin": "https://www.youtube.com",
+        "Referer": "https://www.youtube.com/",
         "X-YouTube-Client-Name": profile["client_id"],
         "X-YouTube-Client-Version": profile["version"],
     }
@@ -194,7 +199,7 @@ async def _fetch_profile(
 
     try:
         resp = await client.post(
-            INNERTUBE_PLAYER_URL,
+            f"{INNERTUBE_PLAYER_URL}&origin=https://www.youtube.com",
             json=body,
             headers=headers,
             timeout=INNERTUBE_TIMEOUT_SECONDS,
@@ -257,6 +262,8 @@ async def _fetch_profile(
         else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
     )
 
+    cors_ok = await check_stream_cors_ok(stream_url, client=client, user_agent=profile["user_agent"])
+
     return {
         "stream_url": stream_url,
         "http_headers": {"User-Agent": profile["user_agent"]},
@@ -270,9 +277,41 @@ async def _fetch_profile(
         "ext": ext,
         "itag": selected.get("itag"),
         "quality": _normalize_quality(quality),
+        "cors_ok": cors_ok,
         "resolver": f"innertube:{profile['name'].lower()}",
         "cached": False,
     }
+
+
+async def check_stream_cors_ok(
+    stream_url: str,
+    client: Optional[httpx.AsyncClient] = None,
+    user_agent: Optional[str] = None,
+) -> bool:
+    """
+    Lightweight HEAD probe (1.2s cap) checking whether googlevideo.com returns
+    Access-Control-Allow-Origin for Web Audio GainNode compatibility on iOS Safari.
+    Result is cached for 4 hours alongside the stream URL.
+    """
+    if not stream_url:
+        return False
+    http = client or _get_http_client()
+    headers = {
+        "Origin": "https://binmusic.app",
+        "Range": "bytes=0-0",
+    }
+    if user_agent:
+        headers["User-Agent"] = user_agent
+    try:
+        resp = await http.head(
+            stream_url,
+            headers=headers,
+            timeout=CORS_PROBE_TIMEOUT_SECONDS,
+        )
+        acao = (resp.headers.get("access-control-allow-origin") or "").strip()
+        return acao == "*" or acao.lower() == "https://binmusic.app"
+    except Exception:
+        return False
 
 
 async def resolve_via_innertube(
@@ -282,7 +321,8 @@ async def resolve_via_innertube(
 ) -> Optional[dict]:
     """
     Fast-path direct audio stream extractor (~150-350ms) calling youtubei.googleapis.com
-    with IOS and ANDROID_VR contexts and a strict 2.0s timeout.
+    with IOS and ANDROID_VR contexts and a strict 3.5s timeout.
+    Prioritizes audio/mp4 (itag=140 AAC-LC) for Apple CoreAudio hardware decoding.
     """
     client = http_client or _get_http_client()
     visitor_data = await get_visitor_data(client)

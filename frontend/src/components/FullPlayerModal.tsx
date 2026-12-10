@@ -317,6 +317,10 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
     const smoothBars = new Float32Array(BAR_COUNT);
 
     const tick = (now: number) => {
+      if (document.hidden) {
+        rafId = null;
+        return;
+      }
       let targetIntensity = 0;
       let hasLiveAudio = false;
 
@@ -511,12 +515,32 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
       rafId = window.requestAnimationFrame(tick);
     };
 
-    rafId = window.requestAnimationFrame(tick);
+    const startVizLoop = () => {
+      if (rafId !== null || document.hidden) return;
+      rafId = window.requestAnimationFrame(tick);
+    };
 
-    return () => {
+    const stopVizLoop = () => {
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
+        rafId = null;
       }
+    };
+
+    const onVizVisibilityChange = () => {
+      if (document.hidden) {
+        stopVizLoop();
+      } else {
+        startVizLoop();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVizVisibilityChange);
+    startVizLoop();
+
+    return () => {
+      stopVizLoop();
+      document.removeEventListener('visibilitychange', onVizVisibilityChange);
       clearCanvas();
       if (vinylWrapperRef.current) {
         vinylWrapperRef.current.style.transform = 'translate3d(0, 0, 0) scale(1)';

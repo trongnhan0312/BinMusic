@@ -249,9 +249,27 @@ export function getAudioStreamProxyUrl(
   return `${base}/stream/${encodeURIComponent(videoID)}${query ? `?${query}` : ''}`;
 }
 
+export function getAudioCorsProxyUrl(
+  videoID: string,
+  options?: { retry?: boolean; cacheBust?: number; quality?: AudioQuality }
+): string {
+  const base = getApiBaseUrl();
+  const params = new URLSearchParams();
+  const quality = options?.quality ?? readActiveAudioQuality();
+  params.set('quality', quality);
+  const passcode = getStoredPasscode();
+  if (passcode) params.set('passcode', passcode);
+  if (options?.retry) params.set('retry', '1');
+  if (options?.cacheBust) params.set('_cb', String(options.cacheBust));
+  const query = params.toString();
+  return `${base}/stream/cors-proxy/${encodeURIComponent(videoID)}${query ? `?${query}` : ''}`;
+}
+
 export interface DirectAudioInfo {
   stream_url: string;
+  url?: string;
   duration: number;
+  cors_ok?: boolean;
   title: string;
   channelName: string;
   thumbnailURL: string;
@@ -462,8 +480,8 @@ export async function prefetchAudioInfo(
 }
 
 /**
- * Batch-prefetches up to 3 upcoming tracks via POST /api/stream/prefetch and stores
- * their resolved direct URLs in both RAM and localStorage for instant 0ms skips.
+ * Batch-prefetches up to 5 upcoming tracks via POST /api/stream/prefetch-batch and stores
+ * their resolved direct URLs + cors_ok flags in both RAM and localStorage for instant 0ms skips.
  */
 export async function prefetchBatchDirectStreams(
   videoIDs: string[],
@@ -476,24 +494,33 @@ export async function prefetchBatchDirectStreams(
     if (!id || uncached.includes(id)) continue;
     if (getCachedDirectAudioInfo(id, quality)) continue;
     uncached.push(id);
-    if (uncached.length >= 3) break;
+    if (uncached.length >= 5) break;
   }
   if (!uncached.length) return {};
 
   try {
-    const data = await fetchJson<{
-      streams?: Record<string, DirectAudioInfo>;
-      urls?: Record<string, string>;
-    }>('/stream/prefetch', {
+    const data = await fetchJson<Record<string, DirectAudioInfo>>('/stream/prefetch-batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ video_ids: uncached, quality }),
       signal,
     });
-    const streams = data?.streams ?? {};
+    const streams: Record<string, DirectAudioInfo> = {};
     let storedAny = false;
-    for (const [vid, info] of Object.entries(streams)) {
-      if (!info?.stream_url) continue;
+    for (const [vid, rawInfo] of Object.entries(data || {})) {
+      const resolvedUrl = rawInfo?.stream_url || rawInfo?.url;
+      if (!resolvedUrl) continue;
+      const info: DirectAudioInfo = {
+        ...rawInfo,
+        stream_url: resolvedUrl,
+        url: resolvedUrl,
+        duration: Number(rawInfo.duration) || 0,
+        cors_ok: Boolean(rawInfo.cors_ok),
+        title: rawInfo.title || '',
+        channelName: rawInfo.channelName || 'YouTube',
+        thumbnailURL: rawInfo.thumbnailURL || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+      };
+      streams[vid] = info;
       const key = `${vid}_${quality}`;
       if (_directStreamCache.size >= DIRECT_STREAM_CACHE_MAX) {
         const oldestKey = _directStreamCache.keys().next().value;
@@ -501,7 +528,7 @@ export async function prefetchBatchDirectStreams(
       }
       _directStreamCache.set(key, {
         info,
-        expiresAt: computeDirectExpiryMs(info.stream_url),
+        expiresAt: computeDirectExpiryMs(resolvedUrl),
       });
       storedAny = true;
     }
@@ -1044,7 +1071,8 @@ export async function fetchCollectionDetail(playlistId: string): Promise<Collect
 export async function fetchRadioTracks(
   seedTrack: Track,
   excludeVideoIDs: string[],
-  limit = 20
+  limit = 20,
+  signal?: AbortSignal
 ): Promise<Track[]> {
   const params = new URLSearchParams({
     title: seedTrack.title,
@@ -1053,7 +1081,8 @@ export async function fetchRadioTracks(
     limit: String(limit),
   });
   const data = await fetchJson<{ tracks: Track[] }>(
-    `/radio/${encodeURIComponent(seedTrack.videoID)}?${params.toString()}`
+    `/radio/${encodeURIComponent(seedTrack.videoID)}?${params.toString()}`,
+    { signal }
   );
   return data.tracks ?? [];
 }

@@ -1,15 +1,501 @@
-import { prefetchTrackStreams } from '../services/api';
+import {
+  DirectAudioInfo,
+  getAudioCorsProxyUrl,
+  getCachedDirectAudioInfo,
+  prefetchBatchDirectStreams,
+} from '../services/api';
 import { AudioQuality, AudioQualityMode, Track } from '../types/music';
 
 export const AUDIO_QUALITY_KEY = 'binmusic_audio_quality';
 export const AUDIO_QUALITY_MODE_KEY = 'binmusic_audio_quality_mode';
 export const PLAYBACK_STATE_KEY = 'binmusic_last_playback_state';
+export const PRE_RESOLVED_STREAMS_KEY = 'binmusic_preresolved_streams_v1';
 
-export const SKIP_DEBOUNCE_MS = 250;
+export const SKIP_DEBOUNCE_MS = 180;
 export const AUTO_DOWNGRADE_STALL_MS = 3500;
 export const STALL_RECOVERY_DELAY_MS = 5000;
 export const PERSIST_INTERVAL_MS = 3000;
 export const RETRY_BACKOFF_DELAYS_MS = [1000, 2000, 4000, 8000, 8000] as const;
+
+// ---------------------------------------------------------------------------
+// Pre-Resolved Stream Map (RAM + localStorage) for 0ms Lock-Screen / CarPlay Skip
+// ---------------------------------------------------------------------------
+
+export interface PreResolvedStreamEntry {
+  videoId: string;
+  url: string;
+  duration: number;
+  corsOk: boolean;
+  expiresAt: number;
+}
+
+const PRE_RESOLVED_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
+const PRE_RESOLVED_MAX = 80;
+
+export const preResolvedStreams = new Map<string, PreResolvedStreamEntry>();
+let _preResolvedHydrated = false;
+
+function hydratePreResolvedStreams(): void {
+  if (_preResolvedHydrated) return;
+  _preResolvedHydrated = true;
+  try {
+    const raw = localStorage.getItem(PRE_RESOLVED_STREAMS_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, PreResolvedStreamEntry>;
+    if (!parsed || typeof parsed !== 'object') return;
+    const now = Date.now();
+    for (const [key, entry] of Object.entries(parsed)) {
+      if (entry && entry.url && typeof entry.expiresAt === 'number' && entry.expiresAt > now) {
+        preResolvedStreams.set(key, entry);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function persistPreResolvedStreams(): void {
+  try {
+    const now = Date.now();
+    const valid: Array<[string, PreResolvedStreamEntry]> = [];
+    for (const [key, entry] of preResolvedStreams.entries()) {
+      if (entry.expiresAt > now && entry.url) {
+        valid.push([key, entry]);
+      } else {
+        preResolvedStreams.delete(key);
+      }
+    }
+    const trimmed = valid.slice(-PRE_RESOLVED_MAX);
+    const serialized: Record<string, PreResolvedStreamEntry> = {};
+    for (const [k, v] of trimmed) {
+      serialized[k] = v;
+    }
+    localStorage.setItem(PRE_RESOLVED_STREAMS_KEY, JSON.stringify(serialized));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function computeStreamExpiry(url: string): number {
+  const now = Date.now();
+  let exp = now + PRE_RESOLVED_TTL_MS;
+  try {
+    const u = new URL(url);
+    const expParam = u.searchParams.get('expire');
+    if (expParam) {
+      const sec = Number(expParam);
+      if (Number.isFinite(sec) && sec > 0) {
+        const safe = (sec - 120) * 1000;
+        if (safe > now) exp = Math.min(exp, safe);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return exp;
+}
+
+export function setPreResolvedStream(
+  videoId: string,
+  quality: AudioQuality,
+  info: { url: string; duration?: number; corsOk?: boolean }
+): void {
+  hydratePreResolvedStreams();
+  if (!videoId || !info.url) return;
+  const key = `${videoId}_${quality}`;
+  const entry: PreResolvedStreamEntry = {
+    videoId,
+    url: info.url,
+    duration: Number(info.duration) || 0,
+    corsOk: Boolean(info.corsOk),
+    expiresAt: computeStreamExpiry(info.url),
+  };
+  preResolvedStreams.delete(key);
+  preResolvedStreams.set(key, entry);
+  if (preResolvedStreams.size > PRE_RESOLVED_MAX) {
+    const oldest = preResolvedStreams.keys().next().value;
+    if (oldest) preResolvedStreams.delete(oldest);
+  }
+  persistPreResolvedStreams();
+}
+
+export function getPreResolvedStreamSync(
+  videoId: string,
+  quality: AudioQuality = getStoredAudioQuality()
+): PreResolvedStreamEntry | null {
+  hydratePreResolvedStreams();
+  const key = `${videoId}_${quality}`;
+  const hit = preResolvedStreams.get(key);
+  if (hit && hit.expiresAt > Date.now() && hit.url) {
+    return hit;
+  }
+  if (hit) {
+    preResolvedStreams.delete(key);
+  }
+  // Fallback to api.ts direct stream cache synchronously (0ms)
+  const apiCached = getCachedDirectAudioInfo(videoId, quality);
+  if (apiCached?.stream_url) {
+    const entry: PreResolvedStreamEntry = {
+      videoId,
+      url: apiCached.stream_url,
+      duration: Number(apiCached.duration) || 0,
+      corsOk: Boolean(apiCached.cors_ok),
+      expiresAt: computeStreamExpiry(apiCached.stream_url),
+    };
+    preResolvedStreams.set(key, entry);
+    return entry;
+  }
+  return null;
+}
+
+export function invalidatePreResolvedStream(videoId: string, quality?: AudioQuality): void {
+  hydratePreResolvedStreams();
+  if (quality) {
+    preResolvedStreams.delete(`${videoId}_${quality}`);
+  } else {
+    preResolvedStreams.delete(`${videoId}_high`);
+    preResolvedStreams.delete(`${videoId}_saver`);
+  }
+  persistPreResolvedStreams();
+}
+
+/**
+ * Resolves the optimal playback URL for a given DirectAudioInfo / PreResolvedStreamEntry:
+ * If Web Audio API graph is active and the direct googlevideo.com URL lacks CORS headers,
+ * routes through the lightweight Range-only /api/stream/cors-proxy/{video_id} so iOS
+ * Safari GainNode never outputs silence.
+ */
+export function selectPlayableStreamUrl(
+  videoId: string,
+  quality: AudioQuality,
+  directUrl: string | null,
+  corsOk: boolean,
+  requireCorsForWebAudio: boolean
+): { src: string; mode: 'direct' | 'proxy' } {
+  if (directUrl && (!requireCorsForWebAudio || corsOk)) {
+    return { src: directUrl, mode: 'direct' };
+  }
+  return {
+    src: getAudioCorsProxyUrl(videoId, { quality }),
+    mode: 'proxy',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Dual-Deck <audio> Elements (Created ONCE for entire app lifetime)
+// ---------------------------------------------------------------------------
+
+let _persistentDeckA: HTMLAudioElement | null = null;
+let _persistentDeckB: HTMLAudioElement | null = null;
+let _decksUnlocked = false;
+
+export function getPersistentAudioDecks(): {
+  deckA: HTMLAudioElement;
+  deckB: HTMLAudioElement;
+} | null {
+  if (typeof document === 'undefined' && typeof Audio === 'undefined') return null;
+  if (!_persistentDeckA || !_persistentDeckB) {
+    const createPersistentDeck = (id: string) => {
+      const el =
+        typeof document !== 'undefined'
+          ? document.createElement('audio')
+          : new Audio();
+      el.dataset.binmusicDeck = id;
+      el.preload = 'auto';
+      el.crossOrigin = 'anonymous';
+      el.setAttribute('playsinline', 'true');
+      el.setAttribute('webkit-playsinline', 'true');
+      (el as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+      return el;
+    };
+    _persistentDeckA = createPersistentDeck('A');
+    _persistentDeckB = createPersistentDeck('B');
+  }
+  return { deckA: _persistentDeckA, deckB: _persistentDeckB };
+}
+
+// Tiny valid silent WAV (44 bytes) used once to unlock standby deck on iOS first user gesture
+const SILENT_UNLOCK_WAV =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
+export function unlockPersistentAudioDecks(activeDeck?: HTMLAudioElement | null): void {
+  if (_decksUnlocked) return;
+  const decks = getPersistentAudioDecks();
+  if (!decks) return;
+  _decksUnlocked = true;
+
+  for (const deck of [decks.deckA, decks.deckB]) {
+    if (deck === activeDeck || deck.getAttribute('src')) continue;
+    try {
+      const prevMuted = deck.muted;
+      deck.muted = true;
+      deck.src = SILENT_UNLOCK_WAV;
+      const p = deck.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          deck.pause();
+          deck.removeAttribute('src');
+          deck.load();
+          deck.muted = prevMuted;
+        }).catch(() => {
+          deck.removeAttribute('src');
+          deck.muted = prevMuted;
+        });
+      } else {
+        deck.pause();
+        deck.removeAttribute('src');
+        deck.muted = prevMuted;
+      }
+    } catch {
+      // ignore unlock errors
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Apple Music Style Web Audio AutoMix Graph + Silent Keep-Alive Oscillator
+// Deck -> MediaElementAudioSource -> Highpass BiquadFilter -> Gain -> Compressor -> Analyser -> Destination
+// ---------------------------------------------------------------------------
+
+interface DeckAudioChain {
+  source: MediaElementAudioSourceNode;
+  highpass: BiquadFilterNode;
+  gain: GainNode;
+}
+
+class WebAudioAutoMixEngine {
+  private ctx: AudioContext | null = null;
+  private analyser: AnalyserNode | null = null;
+  private chains = new WeakMap<HTMLAudioElement, DeckAudioChain>();
+  private keepAliveOsc: OscillatorNode | null = null;
+  private keepAliveGain: GainNode | null = null;
+  private timeDomainBuf: Float32Array<ArrayBuffer> | null = null;
+  private attached = false;
+
+  isAttached(): boolean {
+    return this.attached && this.ctx !== null;
+  }
+
+  getContext(): AudioContext | null {
+    return this.ctx;
+  }
+
+  getAnalyser(): AnalyserNode | null {
+    return this.analyser;
+  }
+
+  ensureGraph(deckA: HTMLAudioElement, deckB: HTMLAudioElement): boolean {
+    if (this.attached && this.ctx) {
+      if (this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+      return true;
+    }
+    try {
+      const AudioCtxCtor =
+        window.AudioContext ||
+        (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtxCtor) return false;
+
+      const ctx = new AudioCtxCtor();
+      const compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.setValueAtTime(-12, ctx.currentTime);
+      compressor.knee.setValueAtTime(18, ctx.currentTime);
+      compressor.ratio.setValueAtTime(3.5, ctx.currentTime);
+      compressor.attack.setValueAtTime(0.005, ctx.currentTime);
+      compressor.release.setValueAtTime(0.18, ctx.currentTime);
+
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0.68;
+
+      compressor.connect(analyser);
+      analyser.connect(ctx.destination);
+
+      const attachDeck = (deck: HTMLAudioElement, initialGain: number) => {
+        const source = ctx.createMediaElementSource(deck);
+        const highpass = ctx.createBiquadFilter();
+        highpass.type = 'highpass';
+        highpass.frequency.setValueAtTime(20, ctx.currentTime);
+        highpass.Q.setValueAtTime(0.707, ctx.currentTime);
+
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(initialGain, ctx.currentTime);
+
+        source.connect(highpass);
+        highpass.connect(gain);
+        gain.connect(compressor);
+
+        this.chains.set(deck, { source, highpass, gain });
+      };
+
+      attachDeck(deckA, 1);
+      attachDeck(deckB, 0);
+
+      this.ctx = ctx;
+      this.analyser = analyser;
+      this.timeDomainBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+      this.attached = true;
+
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  resumeContext(): void {
+    if (this.ctx && this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+  }
+
+  /**
+   * Maintains an inaudible 0.0001-gain oscillator while playing so iOS never puts
+   * the Web Audio session to sleep between tracks or during lock-screen skips.
+   */
+  startKeepAlive(): void {
+    if (!this.ctx) return;
+    this.resumeContext();
+    if (this.keepAliveOsc) return;
+    try {
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(24, this.ctx.currentTime);
+      gain.gain.setValueAtTime(0.0001, this.ctx.currentTime);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start();
+      this.keepAliveOsc = osc;
+      this.keepAliveGain = gain;
+    } catch {
+      // ignore
+    }
+  }
+
+  stopKeepAlive(): void {
+    if (this.keepAliveOsc) {
+      try {
+        this.keepAliveOsc.stop();
+        this.keepAliveOsc.disconnect();
+      } catch {
+        // ignore
+      }
+      this.keepAliveOsc = null;
+    }
+    if (this.keepAliveGain) {
+      try {
+        this.keepAliveGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.keepAliveGain = null;
+    }
+  }
+
+  setDeckGain(deck: HTMLAudioElement | null, level: number): boolean {
+    if (!deck || !this.ctx) return false;
+    const chain = this.chains.get(deck);
+    if (!chain) return false;
+    const clamped = Math.max(0.0, Math.min(1.0, level));
+    try {
+      const now = this.ctx.currentTime;
+      chain.gain.gain.cancelScheduledValues(now);
+      chain.gain.gain.setValueAtTime(clamped, now);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  setDeckHighPass(deck: HTMLAudioElement | null, freqHz: number): void {
+    if (!deck || !this.ctx) return;
+    const chain = this.chains.get(deck);
+    if (!chain) return;
+    const safeHz = Math.max(20, Math.min(400, freqHz));
+    try {
+      const now = this.ctx.currentTime;
+      chain.highpass.frequency.cancelScheduledValues(now);
+      chain.highpass.frequency.setValueAtTime(safeHz, now);
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * Hardware C++ thread crossfade via linearRampToValueAtTime for iOS lock-screen
+   * (document.hidden === true) where requestAnimationFrame is throttled or paused.
+   */
+  scheduleLockScreenCrossfade(
+    outDeck: HTMLAudioElement,
+    inDeck: HTMLAudioElement,
+    durationSec: number,
+    withBassSwap: boolean
+  ): boolean {
+    if (!this.ctx) return false;
+    const outChain = this.chains.get(outDeck);
+    const inChain = this.chains.get(inDeck);
+    if (!outChain || !inChain) return false;
+    try {
+      this.resumeContext();
+      const now = this.ctx.currentTime;
+      const dur = Math.max(0.5, durationSec);
+      const mid = now + dur * 0.5;
+      const end = now + dur;
+
+      // Outgoing deck: ramp gain 1 -> 0
+      outChain.gain.gain.cancelScheduledValues(now);
+      outChain.gain.gain.setValueAtTime(1.0, now);
+      outChain.gain.gain.linearRampToValueAtTime(0.0001, end);
+
+      // Outgoing deck bass swap: raise highpass 20Hz -> 130Hz in second half
+      outChain.highpass.frequency.cancelScheduledValues(now);
+      outChain.highpass.frequency.setValueAtTime(20, now);
+      if (withBassSwap) {
+        outChain.highpass.frequency.setValueAtTime(20, mid);
+        outChain.highpass.frequency.linearRampToValueAtTime(130, end);
+      }
+
+      // Incoming deck: ramp gain 0 -> 1 with flat 20Hz highpass
+      inChain.highpass.frequency.cancelScheduledValues(now);
+      inChain.highpass.frequency.setValueAtTime(20, now);
+      inChain.gain.gain.cancelScheduledValues(now);
+      inChain.gain.gain.setValueAtTime(0.0001, now);
+      inChain.gain.gain.linearRampToValueAtTime(1.0, end);
+
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Computes current time-domain RMS amplitude (0.0 .. 1.0) from AnalyserNode
+   * for Smart Tail/Head Silence Trim during the last 12s / first 8s.
+   */
+  getCurrentRMS(): number | null {
+    if (!this.analyser || !this.timeDomainBuf || !this.ctx || this.ctx.state !== 'running') {
+      return null;
+    }
+    try {
+      this.analyser.getFloatTimeDomainData(this.timeDomainBuf);
+      let sumSq = 0;
+      const len = this.timeDomainBuf.length;
+      for (let i = 0; i < len; i++) {
+        const s = this.timeDomainBuf[i];
+        sumSq += s * s;
+      }
+      return Math.sqrt(sumSq / len);
+    } catch {
+      return null;
+    }
+  }
+}
+
+export const webAudioEngine = new WebAudioAutoMixEngine();
 
 export interface NetworkConnectionLike {
   effectiveType?: string;
@@ -231,17 +717,38 @@ export class AudioErrorGuard {
 export function prefetchUpcomingQueueTracks(
   queue: Track[],
   activeIndex: number,
-  quality: AudioQuality = getStoredAudioQuality()
+  quality: AudioQuality = getStoredAudioQuality(),
+  signal?: AbortSignal
 ): void {
   const upcomingIds: string[] = [];
-  for (let offset = 1; offset <= 2; offset++) {
+  for (let offset = 1; offset <= 4; offset++) {
     const idx = activeIndex + offset;
-    if (idx < queue.length && queue[idx]?.videoID) {
-      upcomingIds.push(queue[idx].videoID);
+    const item = queue[idx];
+    if (
+      item?.videoID &&
+      !item.videoID.startsWith('dz_track_') &&
+      !item.videoID.startsWith('sp_') &&
+      !item.needsResolve &&
+      !upcomingIds.includes(item.videoID)
+    ) {
+      upcomingIds.push(item.videoID);
     }
   }
   if (upcomingIds.length > 0) {
-    prefetchTrackStreams(upcomingIds, true, quality).catch(() => {});
+    prefetchBatchDirectStreams(upcomingIds, quality, signal)
+      .then((streams: Record<string, DirectAudioInfo>) => {
+        for (const [vid, info] of Object.entries(streams)) {
+          const url = info.stream_url || info.url;
+          if (url) {
+            setPreResolvedStream(vid, quality, {
+              url,
+              duration: info.duration,
+              corsOk: Boolean(info.cors_ok),
+            });
+          }
+        }
+      })
+      .catch(() => {});
   }
 }
 

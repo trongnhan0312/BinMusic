@@ -12,7 +12,7 @@ import {
   abortPendingPrefetches,
   fetchRadioTracks,
   fetchSponsorBlockSegments,
-  getAudioStreamProxyUrl,
+  getAudioCorsProxyUrl,
   getCachedDirectAudioInfo,
   invalidateDirectAudioCache,
   prefetchBatchDirectStreams,
@@ -42,6 +42,8 @@ import {
   formatAudioErrorMessage,
   getNetworkConnection,
   getNextTransitionMode,
+  getPersistentAudioDecks,
+  getPreResolvedStreamSync,
   getStoredAudioQuality,
   getStoredAudioQualityMode,
   getStoredCrossfadeSeconds,
@@ -50,6 +52,7 @@ import {
   getStoredSongsSinceLastAd,
   getStoredSponsorBlockEnabled,
   getStoredTransitionMode,
+  invalidatePreResolvedStream,
   isIOSHardwareVolumeLocked,
   loadPersistedPlaybackState,
   prefetchUpcomingQueueTracks,
@@ -57,6 +60,8 @@ import {
   releaseInactiveAudioDeck,
   resetAudioElement,
   savePersistedPlaybackState,
+  selectPlayableStreamUrl,
+  setPreResolvedStream,
   setStoredAudioQuality,
   setStoredAudioQualityMode,
   setStoredCrossfadeSeconds,
@@ -65,6 +70,8 @@ import {
   setStoredSponsorBlockEnabled,
   setStoredTransitionMode,
   shouldUseFastStartSaverQuality,
+  unlockPersistentAudioDecks,
+  webAudioEngine,
 } from '../store/playerStore';
 import { AudioQuality, AudioQualityMode, RepeatMode, Track } from '../types/music';
 import { getAdPlaybackUrl, preloadAudioAds } from '../utils/adPreloader';
@@ -483,10 +490,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const outroEnergySamplesRef = useRef(0);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
-  const nextGainNodeRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
-  const nextMediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
   const corsDisabledRef = useRef(false);
   const activeStreamModeRef = useRef<'offline' | 'direct' | 'proxy'>('direct');
   const nextDeckModeRef = useRef<'offline' | 'direct' | 'proxy'>('direct');
@@ -495,6 +500,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const crossfadeSecondsRef = useRef<number>(crossfadeSeconds);
   const crossfadeIncomingRef = useRef(false);
   const nextDeckFadeRafRef = useRef<number | null>(null);
+  const nextDeckLockScreenTimerRef = useRef<number | null>(null);
+  const outroSilenceStreakRef = useRef(0);
   const tempoEaseUntilRef = useRef(0);
   const iosVolumeLockedRef = useRef<boolean>(isIOSHardwareVolumeLocked());
 
@@ -505,6 +512,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (nextDeckFadeRafRef.current !== null) {
       window.cancelAnimationFrame(nextDeckFadeRafRef.current);
       nextDeckFadeRafRef.current = null;
+    }
+    if (nextDeckLockScreenTimerRef.current !== null) {
+      window.clearTimeout(nextDeckLockScreenTimerRef.current);
+      nextDeckLockScreenTimerRef.current = null;
     }
   }, []);
 
@@ -518,18 +529,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const applyDeckGain = useCallback((which: 'active' | 'next', level: number) => {
     const clamped = Math.max(0.0, Math.min(1, level));
-    const gainNode = which === 'active' ? gainNodeRef.current : nextGainNodeRef.current;
-    const ctx = audioCtxRef.current;
-    if (gainNode && ctx && ctx.state === 'running') {
-      try {
-        gainNode.gain.cancelScheduledValues(ctx.currentTime);
-        gainNode.gain.setValueAtTime(clamped, ctx.currentTime);
-      } catch {
-        // fallback below
-      }
-    }
     const el = which === 'active' ? audioRef.current : nextDeckRef.current;
-    if (el && !iosVolumeLockedRef.current) {
+    const controlledByWebAudio = webAudioEngine.setDeckGain(el, clamped);
+    if (!controlledByWebAudio && el && !iosVolumeLockedRef.current) {
       try {
         el.volume = clamped;
       } catch {
@@ -538,11 +540,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, []);
 
+  const applyDeckHighPass = useCallback((which: 'active' | 'next', freqHz: number) => {
+    const el = which === 'active' ? audioRef.current : nextDeckRef.current;
+    webAudioEngine.setDeckHighPass(el, freqHz);
+  }, []);
+
   const applyOutputGain = useCallback(
     (level: number) => {
       applyDeckGain('active', level);
+      applyDeckHighPass('active', 20);
     },
-    [applyDeckGain]
+    [applyDeckGain, applyDeckHighPass]
   );
 
   const stopAndResetNextDeck = useCallback(() => {
@@ -555,16 +563,19 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     nextDeckTempoNudgeRef.current = 1;
     outroEnergyAvgRef.current = 0;
     outroEnergySamplesRef.current = 0;
+    outroSilenceStreakRef.current = 0;
     nextDeckSponsorAbortRef.current?.abort();
     nextDeckSponsorAbortRef.current = null;
     nextDeckSponsorRawRef.current = [];
     nextDeckSponsorTimelineRef.current = null;
     nextDeckPreSeekedRef.current = false;
+    applyDeckHighPass('active', 20);
     if (nextDeckRef.current) {
       releaseInactiveAudioDeck(nextDeckRef.current);
       applyDeckGain('next', 0);
+      applyDeckHighPass('next', 20);
     }
-  }, [applyDeckGain, cancelFadeRaf]);
+  }, [applyDeckGain, applyDeckHighPass, cancelFadeRaf]);
 
   /**
    * 120ms micro-fade down -> seek past mid-track non-music segment -> 120ms micro-fade up
@@ -693,83 +704,35 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [openUpgradeModal]
   );
 
-  if (!deckARef.current && typeof Audio !== 'undefined') {
-    const createDeck = () => {
-      const el = new Audio();
-      // Default to metadata so idle standby deck never competes for iOS hardware decoder or bandwidth
-      el.preload = 'metadata';
-      // Do not set crossOrigin by default so direct googlevideo.com streams play on client IP without CORS block.
-      // crossOrigin='anonymous' is only applied when falling back to same-origin proxy streams on desktop.
-      el.setAttribute('playsinline', 'true');
-      el.setAttribute('webkit-playsinline', 'true');
-      return el;
-    };
-    deckARef.current = createDeck();
-    deckBRef.current = createDeck();
-    audioRef.current = deckARef.current;
-    nextDeckRef.current = deckBRef.current;
+  if (!deckARef.current) {
+    const persistentDecks = getPersistentAudioDecks();
+    if (persistentDecks) {
+      deckARef.current = persistentDecks.deckA;
+      deckBRef.current = persistentDecks.deckB;
+      audioRef.current = persistentDecks.deckA;
+      nextDeckRef.current = persistentDecks.deckB;
+    }
   }
 
-  const getAnalyserNode = useCallback((): AnalyserNode | null => {
-    // CRITICAL FOR iOS / CarPlay & Direct Client-IP Streaming:
-    // 1. Never attach AudioContext.createMediaElementSource on iOS (iOS suspends AudioContext on lock screen).
-    // 2. Never attach createMediaElementSource while playing direct googlevideo.com URLs (missing CORS headers would mute audio).
-    if (iosVolumeLockedRef.current || activeStreamModeRef.current !== 'proxy') return null;
-
+  const ensureWebAudioGraph = useCallback((): boolean => {
     const deckA = deckARef.current;
     const deckB = deckBRef.current;
-    if (!deckA || corsDisabledRef.current) return null;
-
-    if (analyserRef.current && audioCtxRef.current) {
-      if (audioCtxRef.current.state === 'suspended') {
-        audioCtxRef.current.resume().catch(() => {});
-      }
-      return analyserRef.current;
+    if (!deckA || !deckB || corsDisabledRef.current) return false;
+    const ok = webAudioEngine.ensureGraph(deckA, deckB);
+    if (ok) {
+      audioCtxRef.current = webAudioEngine.getContext();
+      analyserRef.current = webAudioEngine.getAnalyser();
     }
-
-    try {
-      const AudioCtxCtor =
-        window.AudioContext ||
-        (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtxCtor) return null;
-
-      const ctx = new AudioCtxCtor();
-      const gainA = ctx.createGain();
-      gainA.gain.value = 1;
-      const gainB = ctx.createGain();
-      gainB.gain.value = 1;
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 1024;
-      analyser.smoothingTimeConstant = 0.68;
-
-      const sourceA = ctx.createMediaElementSource(deckA);
-      sourceA.connect(gainA);
-      gainA.connect(analyser);
-
-      if (deckB) {
-        const sourceB = ctx.createMediaElementSource(deckB);
-        sourceB.connect(gainB);
-        gainB.connect(analyser);
-        nextMediaSourceRef.current = sourceB;
-      }
-
-      analyser.connect(ctx.destination);
-
-      audioCtxRef.current = ctx;
-      const aIsActive = audioRef.current === deckA;
-      gainNodeRef.current = aIsActive ? gainA : gainB;
-      nextGainNodeRef.current = aIsActive ? gainB : gainA;
-      analyserRef.current = analyser;
-      mediaSourceRef.current = sourceA;
-
-      if (ctx.state === 'suspended') {
-        ctx.resume().catch(() => {});
-      }
-      return analyser;
-    } catch {
-      return null;
-    }
+    return ok;
   }, []);
+
+  const getAnalyserNode = useCallback((): AnalyserNode | null => {
+    if (!webAudioEngine.isAttached()) {
+      ensureWebAudioGraph();
+    }
+    webAudioEngine.resumeContext();
+    return webAudioEngine.getAnalyser();
+  }, [ensureWebAudioGraph]);
 
   // Mutable refs for event handlers so audio callbacks never read stale closures
   const queueRef = useRef<Track[]>(queue);
@@ -809,8 +772,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const mediaActionsRef = useRef<{
     resume: () => void;
     pause: () => void;
-    previousTrack: () => void;
-    nextTrack: (userInitiated?: boolean) => void;
+    previousTrack: (fromMediaSession?: boolean) => void;
+    nextTrack: (userInitiated?: boolean, fromMediaSession?: boolean) => void;
     seek: (seconds: number) => void;
   }>({
     resume: () => {},
@@ -958,8 +921,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const handlers: Array<[MediaSessionAction, MediaSessionActionHandler | null]> = [
       ['play', () => mediaActionsRef.current.resume()],
       ['pause', () => mediaActionsRef.current.pause()],
-      ['previoustrack', adLocked ? null : () => mediaActionsRef.current.previousTrack()],
-      ['nexttrack', adLocked ? null : () => mediaActionsRef.current.nextTrack(true)],
+      ['previoustrack', adLocked ? null : () => mediaActionsRef.current.previousTrack(true)],
+      ['nexttrack', adLocked ? null : () => mediaActionsRef.current.nextTrack(true, true)],
       [
         'seekto',
         adLocked
@@ -999,7 +962,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       cancelScheduledPrefetch();
       const upcomingYtIds: string[] = [];
       const upcomingSpotifyTracks: Array<{ index: number; track: Track }> = [];
-      for (let offset = 1; offset <= 2; offset++) {
+      for (let offset = 1; offset <= 4; offset++) {
         const targetIdx = activeIdx + offset;
         const item = list[targetIdx];
         if (!item?.videoID) continue;
@@ -1015,12 +978,25 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       if (!upcomingYtIds.length && !upcomingSpotifyTracks.length) return;
       const activeQuality = audioQualityRef.current;
-      // Wait 5s of stable playback before prefetching the next 2 tracks (supports Spotify -> YouTube auto-resolve!)
+      // Warm next 4 tracks in RAM + localStorage via POST /api/stream/prefetch-batch for 0ms CarPlay skips
       nextPrefetchTimerRef.current = window.setTimeout(() => {
         nextPrefetchTimerRef.current = null;
         if (!shouldPlayRef.current || isPlayingAdRef.current) return;
         if (upcomingYtIds.length) {
-          void prefetchBatchDirectStreams(upcomingYtIds, activeQuality);
+          prefetchBatchDirectStreams(upcomingYtIds, activeQuality)
+            .then((streams) => {
+              for (const [vid, info] of Object.entries(streams)) {
+                const url = info.stream_url || info.url;
+                if (url) {
+                  setPreResolvedStream(vid, activeQuality, {
+                    url,
+                    duration: info.duration,
+                    corsOk: Boolean(info.cors_ok),
+                  });
+                }
+              }
+            })
+            .catch(() => {});
         }
         for (const { index: spIdx, track: spTrack } of upcomingSpotifyTracks) {
           resolveSpotifyTrackToYouTube(spTrack, activeQuality)
@@ -1040,7 +1016,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             })
             .catch(() => {});
         }
-      }, 5000);
+      }, 1200);
     },
     [cancelScheduledPrefetch]
   );
@@ -1062,15 +1038,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const seed = list[list.length - 1];
       fetchingRadioRef.current = true;
       setIsFetchingRadio(true);
+      radioAbortRef.current?.abort();
+      const radioController = new AbortController();
+      radioAbortRef.current = radioController;
 
       const excludeSet = new Set<string>([
         ...list.map((t) => t.videoID),
         ...recentPlayedIdsRef.current,
       ]);
 
-      fetchRadioTracks(seed, Array.from(excludeSet), 15)
+      fetchRadioTracks(seed, Array.from(excludeSet), 15, radioController.signal)
         .then((related) => {
-          if (!related.length) return;
+          if (radioController.signal.aborted || !related.length) return;
           setQueue((prev) => {
             const existing = new Set([
               ...prev.map((t) => t.videoID),
@@ -1081,13 +1060,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             const updated = [...prev, ...fresh];
             queueRef.current = updated;
             persistPlaybackSnapshot();
+            prefetchUpcomingQueueTracks(updated, indexRef.current ?? idx, audioQualityRef.current);
             return updated;
           });
         })
         .catch(() => {})
         .finally(() => {
-          fetchingRadioRef.current = false;
-          setIsFetchingRadio(false);
+          if (!radioController.signal.aborted) {
+            fetchingRadioRef.current = false;
+            setIsFetchingRadio(false);
+          }
         });
     },
     [persistPlaybackSnapshot]
@@ -1101,12 +1083,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       resumeSeconds = 0,
       debounceMs = 0,
       skipAdCheck = false,
-      userSkipped = false
+      userSkipped = false,
+      fromMediaSession = false
     ) => {
       const activeQueue = targetQueue ?? queueRef.current;
       if (idx < 0 || idx >= activeQueue.length) return;
 
-      // Immediately abort any in-flight stream / sponsorblock requests from previous track
+      // Immediately abort any in-flight stream / sponsorblock / radio requests from previous track
       activeStreamAbortRef.current?.abort();
       activeStreamAbortRef.current = null;
       activeSponsorAbortRef.current?.abort();
@@ -1359,7 +1342,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
         activeStreamModeRef.current = mode;
         pendingSeekRef.current = resumeSeconds > 0 ? resumeSeconds : null;
-        if (mode === 'proxy' && !iosVolumeLockedRef.current && !corsDisabledRef.current) {
+
+        // Unlock both persistent decks on first user gesture and attach Web Audio graph
+        unlockPersistentAudioDecks(audio);
+        const webAudioReady = ensureWebAudioGraph();
+        if (webAudioReady && !corsDisabledRef.current) {
+          audio.crossOrigin = 'anonymous';
+        } else if (mode === 'proxy' && !corsDisabledRef.current) {
           audio.crossOrigin = 'anonymous';
         } else {
           audio.removeAttribute('crossorigin');
@@ -1367,24 +1356,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         audio.muted = false;
         const shouldRampIn = rampAfterAdRef.current;
         rampAfterAdRef.current = false;
-        if (shouldRampIn && !iosVolumeLockedRef.current) {
-          try {
-            audio.volume = 0;
-          } catch {
-            // ignore
-          }
-        } else if (!iosVolumeLockedRef.current) {
-          audio.volume = 1.0;
+        applyDeckHighPass('active', 20);
+        if (shouldRampIn) {
+          applyDeckGain('active', 0);
+        } else {
+          applyDeckGain('active', 1.0);
         }
         audio.preload = 'auto';
         audio.src = src;
         audio.playbackRate = rateRef.current;
-        if (mode === 'proxy') {
-          // Initialize & resume Web Audio AnalyserNode only on CORS-enabled same-origin proxy streams
-          getAnalyserNode();
-          if (audioCtxRef.current?.state === 'suspended') {
-            audioCtxRef.current.resume().catch(() => {});
-          }
+        if (webAudioReady) {
+          webAudioEngine.resumeContext();
+          webAudioEngine.startKeepAlive();
         }
         if (resumeSeconds > 0) {
           try {
@@ -1398,7 +1381,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           .then(() => {
             if (playRequestIdRef.current !== reqId) return;
             if (shouldRampIn) {
-              rampAudioVolume(audio, 0, 1, 150);
+              if (webAudioEngine.isAttached()) {
+                applyDeckGain('active', 1.0);
+              } else {
+                rampAudioVolume(audio, 0, 1, 150);
+              }
             }
             setIsPlaying(true);
             if (audio.readyState >= 3) {
@@ -1409,6 +1396,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             syncMediaSessionMetadata(track);
             bindMediaSessionHandlers();
             syncMediaSessionPlaybackState(true);
+            syncMediaSessionPosition(
+              resumeSeconds > 0 ? resumeSeconds : 0,
+              authoritativeDurationRef.current || track.duration || 0,
+              rateRef.current
+            );
           })
           .catch((err) => {
             if (playRequestIdRef.current !== reqId) return;
@@ -1424,11 +1416,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               return;
             }
             if (mode === 'direct') {
-              // Browser rejected direct stream (e.g. NotSupportedError / IP-bound 403) -> fallback to Mac mini proxy
+              // Browser rejected direct stream (e.g. CORS / IP-bound 403) -> fallback to lightweight CORS proxy
               const streamKey = `${track.videoID}_${audioQualityRef.current}`;
               directFailedKeysRef.current.add(streamKey);
               invalidateDirectAudioCache(track.videoID, audioQualityRef.current);
-              const proxyUrl = getAudioStreamProxyUrl(track.videoID, {
+              invalidatePreResolvedStream(track.videoID, audioQualityRef.current);
+              const proxyUrl = getAudioCorsProxyUrl(track.videoID, {
                 retry: false,
                 quality: audioQualityRef.current,
               });
@@ -1446,11 +1439,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const startDirectOrProxyFallback = () => {
         const activeQuality = audioQualityRef.current;
         const streamKey = `${track.videoID}_${activeQuality}`;
-        const mustUseProxy =
-          directFailedKeysRef.current.has(streamKey) || Boolean(mediaSourceRef.current);
+        const requireCors = webAudioEngine.isAttached() || !corsDisabledRef.current;
+        const mustUseProxy = directFailedKeysRef.current.has(streamKey);
 
         if (mustUseProxy) {
-          const proxyUrl = getAudioStreamProxyUrl(track.videoID, {
+          const proxyUrl = getAudioCorsProxyUrl(track.videoID, {
             retry: forceCacheBust,
             cacheBust: forceCacheBust ? Date.now() : undefined,
             quality: activeQuality,
@@ -1459,18 +1452,58 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           return;
         }
 
-        // Synchronous 0ms fast-path when direct stream URL is already prefetched in RAM/localStorage
-        // (essential for seamless ad -> next track handoff on iOS Safari lock screen)
+        // ZERO-AWAIT SYNC FAST-PATH (0ms): essential for CarPlay / Bluetooth / iOS Lock Screen skips
+        // so targetDeck.src = cachedUrl && targetDeck.play() runs in the exact same event tick.
         if (!forceCacheBust) {
+          const preResolved = getPreResolvedStreamSync(track.videoID, activeQuality);
+          if (preResolved?.url) {
+            if (track.duration <= 0 && preResolved.duration > 0) {
+              authoritativeDurationRef.current = preResolved.duration;
+              setDuration(preResolved.duration);
+            }
+            const chosen = selectPlayableStreamUrl(
+              track.videoID,
+              activeQuality,
+              preResolved.url,
+              preResolved.corsOk,
+              requireCors
+            );
+            startAudioSrc(chosen.src, chosen.mode);
+            return;
+          }
           const cachedDirect = getCachedDirectAudioInfo(track.videoID, activeQuality);
           if (cachedDirect?.stream_url) {
+            setPreResolvedStream(track.videoID, activeQuality, {
+              url: cachedDirect.stream_url,
+              duration: cachedDirect.duration,
+              corsOk: Boolean(cachedDirect.cors_ok),
+            });
             if (track.duration <= 0 && cachedDirect.duration > 0) {
               authoritativeDurationRef.current = cachedDirect.duration;
               setDuration(cachedDirect.duration);
             }
-            startAudioSrc(cachedDirect.stream_url, 'direct');
+            const chosen = selectPlayableStreamUrl(
+              track.videoID,
+              activeQuality,
+              cachedDirect.stream_url,
+              Boolean(cachedDirect.cors_ok),
+              requireCors
+            );
+            startAudioSrc(chosen.src, chosen.mode);
             return;
           }
+        }
+
+        // On CarPlay / Lock Screen (MediaSession or hidden tab), NEVER await a JSON fetch before .play()
+        // because iOS terminates background audio ticks after ~1s. Start the Range CORS proxy synchronously!
+        if (fromMediaSession || document.hidden) {
+          const syncProxyUrl = getAudioCorsProxyUrl(track.videoID, {
+            retry: forceCacheBust,
+            cacheBust: forceCacheBust ? Date.now() : undefined,
+            quality: activeQuality,
+          });
+          startAudioSrc(syncProxyUrl, 'proxy');
+          return;
         }
 
         const streamController = new AbortController();
@@ -1483,16 +1516,29 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         })
           .then((info) => {
             if (playRequestIdRef.current !== reqId || streamController.signal.aborted) return;
-            if (info?.stream_url) {
+            const resolvedUrl = info?.stream_url || info?.url;
+            if (resolvedUrl) {
+              setPreResolvedStream(track.videoID, activeQuality, {
+                url: resolvedUrl,
+                duration: info.duration,
+                corsOk: Boolean(info.cors_ok),
+              });
               if (track.duration <= 0 && info.duration > 0) {
                 authoritativeDurationRef.current = info.duration;
                 setDuration(info.duration);
               }
-              startAudioSrc(info.stream_url, 'direct');
+              const chosen = selectPlayableStreamUrl(
+                track.videoID,
+                activeQuality,
+                resolvedUrl,
+                Boolean(info.cors_ok),
+                requireCors
+              );
+              startAudioSrc(chosen.src, chosen.mode);
               return;
             }
             directFailedKeysRef.current.add(streamKey);
-            const proxyUrl = getAudioStreamProxyUrl(track.videoID, {
+            const proxyUrl = getAudioCorsProxyUrl(track.videoID, {
               retry: forceCacheBust,
               cacheBust: forceCacheBust ? Date.now() : undefined,
               quality: activeQuality,
@@ -1508,7 +1554,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               return;
             }
             directFailedKeysRef.current.add(streamKey);
-            const proxyUrl = getAudioStreamProxyUrl(track.videoID, {
+            const proxyUrl = getAudioCorsProxyUrl(track.videoID, {
               retry: forceCacheBust,
               cacheBust: forceCacheBust ? Date.now() : undefined,
               quality: activeQuality,
@@ -1694,7 +1740,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const excludeForRadio = Array.from(
         new Set([detached.videoID, ...recentPlayedIdsRef.current])
       );
-      fetchRadioTracks(detached, excludeForRadio, 20)
+      fetchRadioTracks(detached, excludeForRadio, 20, controller.signal)
         .then((related) => {
           if (controller.signal.aborted) return;
           if (!related.length) return;
@@ -1744,6 +1790,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       historyRef.current = [];
       setQueue(detached);
       playTrackAt(resolvedStart, detached);
+      prefetchUpcomingQueueTracks(detached, resolvedStart, audioQualityRef.current);
     },
     [playTrackAt]
   );
@@ -1780,6 +1827,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const insertAt = Math.min((indexRef.current ?? -1) + 1, prev.length);
         const updated = [...prev.slice(0, insertAt), detached, ...prev.slice(insertAt)];
         queueRef.current = updated;
+        if (indexRef.current !== null) {
+          prefetchUpcomingQueueTracks(updated, indexRef.current, audioQualityRef.current);
+        }
         return updated;
       });
     },
@@ -1801,6 +1851,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         queueRef.current = updated;
         if (prev.length === 0) {
           setTimeout(() => playTrackAt(0, updated), 0);
+        } else if (indexRef.current !== null) {
+          prefetchUpcomingQueueTracks(updated, indexRef.current, audioQualityRef.current);
         }
         return updated;
       });
@@ -1886,6 +1938,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
     resetAudioElement(audioRef.current);
     stopAndResetNextDeck();
+    webAudioEngine.stopKeepAlive();
     applyOutputGain(1);
     clearPersistedPlaybackState();
     queueRef.current = [];
@@ -1974,10 +2027,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return;
     }
 
-    getAnalyserNode();
-    if (audioCtxRef.current?.state === 'suspended') {
-      audioCtxRef.current.resume().catch(() => {});
-    }
+    unlockPersistentAudioDecks(audio);
+    ensureWebAudioGraph();
+    webAudioEngine.resumeContext();
+    webAudioEngine.startKeepAlive();
 
     const timeBeforePlay = Number.isFinite(audio.currentTime) ? audio.currentTime : savedTimeRef.current;
     if (carplayResumeWatchdogRef.current !== null) {
@@ -2026,6 +2079,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audio.pause();
     }
     stopAndResetNextDeck();
+    webAudioEngine.stopKeepAlive();
     applyOutputGain(1);
     setIsPlaying(false);
     syncMediaSessionPlaybackState(false);
@@ -2072,11 +2126,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   );
 
   const nextTrack = useCallback(
-    (userInitiated = true) => {
+    (userInitiated = true, fromMediaSession = false) => {
       if (isPlayingAdRef.current) return;
       const list = queueRef.current;
       if (!list.length) return;
-      const skipDebounce = userInitiated ? SKIP_DEBOUNCE_MS : 0;
+      // Zero-Await 0ms on CarPlay / Lock Screen; 180ms debounce on foreground rapid UI taps
+      const skipDebounce =
+        userInitiated && !fromMediaSession && !document.hidden ? SKIP_DEBOUNCE_MS : 0;
 
       if (!userInitiated && repeatRef.current === 'one' && indexRef.current !== null) {
         seek(0);
@@ -2093,27 +2149,31 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const candidates = list.map((_, i) => i).filter((i) => i !== indexRef.current);
         if (candidates.length) {
           const pick = candidates[Math.floor(Math.random() * candidates.length)];
-          playTrackAt(pick, undefined, false, 0, skipDebounce, false, userInitiated);
+          playTrackAt(pick, undefined, false, 0, skipDebounce, false, userInitiated, fromMediaSession);
           return;
         }
       }
 
       const nextIdx = (indexRef.current ?? -1) + 1;
       if (nextIdx < list.length) {
-        playTrackAt(nextIdx, undefined, false, 0, skipDebounce, false, userInitiated);
+        playTrackAt(nextIdx, undefined, false, 0, skipDebounce, false, userInitiated, fromMediaSession);
       } else if (repeatRef.current === 'all') {
-        playTrackAt(0, undefined, false, 0, skipDebounce, false, userInitiated);
+        playTrackAt(0, undefined, false, 0, skipDebounce, false, userInitiated, fromMediaSession);
       } else {
         // Always auto-append similar tracks when reaching end of queue
         const seed = list[list.length - 1];
+        radioAbortRef.current?.abort();
+        const radioController = new AbortController();
+        radioAbortRef.current = radioController;
         setIsLoading(true);
         setIsFetchingRadio(true);
         const excludeSet = new Set<string>([
           ...list.map((t) => t.videoID),
           ...recentPlayedIdsRef.current,
         ]);
-        fetchRadioTracks(seed, Array.from(excludeSet), 15)
+        fetchRadioTracks(seed, Array.from(excludeSet), 15, radioController.signal)
           .then((related) => {
+            if (radioController.signal.aborted) return;
             const existing = new Set([
               ...queueRef.current.map((t) => t.videoID),
               ...recentPlayedIdsRef.current,
@@ -2124,9 +2184,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               const updated = [...queueRef.current, ...fresh];
               queueRef.current = updated;
               setQueue(updated);
-              playTrackAt(startAt, updated);
+              playTrackAt(startAt, updated, false, 0, 0, false, userInitiated, fromMediaSession);
             } else if (userInitiated) {
-              playTrackAt(0, undefined, false, 0, skipDebounce);
+              playTrackAt(0, undefined, false, 0, skipDebounce, false, true, fromMediaSession);
             } else {
               setIsLoading(false);
               pause();
@@ -2134,8 +2194,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             }
           })
           .catch(() => {
+            if (radioController.signal.aborted) return;
             if (userInitiated) {
-              playTrackAt(0, undefined, false, 0, skipDebounce);
+              playTrackAt(0, undefined, false, 0, skipDebounce, false, true, fromMediaSession);
             } else {
               setIsLoading(false);
               pause();
@@ -2143,35 +2204,41 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             }
           })
           .finally(() => {
-            setIsFetchingRadio(false);
+            if (!radioController.signal.aborted) {
+              setIsFetchingRadio(false);
+            }
           });
       }
     },
     [pause, playTrackAt, resume, seek]
   );
 
-  const previousTrack = useCallback(() => {
-    if (isPlayingAdRef.current) return;
-    const list = queueRef.current;
-    if (!list.length) return;
-    if ((audioRef.current?.currentTime ?? 0) > 3.0 && skipDebounceTimerRef.current === null) {
-      seek(0);
-      return;
-    }
-    const last = historyRef.current.pop();
-    if (last !== undefined && last >= 0 && last < list.length) {
-      playTrackAt(last, undefined, false, 0, SKIP_DEBOUNCE_MS, false, true);
-      return;
-    }
-    const prevIdx = (indexRef.current ?? 0) - 1;
-    if (prevIdx >= 0) {
-      playTrackAt(prevIdx, undefined, false, 0, SKIP_DEBOUNCE_MS, false, true);
-    } else if (repeatRef.current === 'all') {
-      playTrackAt(list.length - 1, undefined, false, 0, SKIP_DEBOUNCE_MS, false, true);
-    } else {
-      seek(0);
-    }
-  }, [playTrackAt, seek]);
+  const previousTrack = useCallback(
+    (fromMediaSession = false) => {
+      if (isPlayingAdRef.current) return;
+      const list = queueRef.current;
+      if (!list.length) return;
+      const skipDebounce = !fromMediaSession && !document.hidden ? SKIP_DEBOUNCE_MS : 0;
+      if ((audioRef.current?.currentTime ?? 0) > 3.0 && skipDebounceTimerRef.current === null) {
+        seek(0);
+        return;
+      }
+      const last = historyRef.current.pop();
+      if (last !== undefined && last >= 0 && last < list.length) {
+        playTrackAt(last, undefined, false, 0, skipDebounce, false, true, fromMediaSession);
+        return;
+      }
+      const prevIdx = (indexRef.current ?? 0) - 1;
+      if (prevIdx >= 0) {
+        playTrackAt(prevIdx, undefined, false, 0, skipDebounce, false, true, fromMediaSession);
+      } else if (repeatRef.current === 'all') {
+        playTrackAt(list.length - 1, undefined, false, 0, skipDebounce, false, true, fromMediaSession);
+      } else {
+        seek(0);
+      }
+    },
+    [playTrackAt, seek]
+  );
 
   mediaActionsRef.current = {
     resume,
@@ -2591,23 +2658,25 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         ) {
           const remaining = effectiveEnd - t;
 
-          // Step A: Pre-buffer & pre-seek Deck B (~12s before effectiveEnd) with stream + SponsorBlock effectiveStart
+          // Step A: Pre-buffer & pre-seek Deck B (~12s before effectiveEnd) on BOTH iOS and Desktop
           if (remaining <= 12.5 && remaining > 1.2 && nextDeckVideoIdRef.current !== upcomingTrack.videoID) {
             nextDeckVideoIdRef.current = upcomingTrack.videoID;
             nextDeckPreSeekedRef.current = false;
             nextDeckSponsorRawRef.current = [];
             nextDeckSponsorTimelineRef.current = null;
+            outroSilenceStreakRef.current = 0;
             nextDeckSponsorAbortRef.current?.abort();
             const nextSbController = new AbortController();
             nextDeckSponsorAbortRef.current = nextSbController;
 
             prefetchUpcomingQueueTracks(curQueue, curIdx!, audioQualityRef.current);
-            if (!iosVolumeLockedRef.current && nextDeckRef.current) {
+            if (nextDeckRef.current) {
               const deck = nextDeckRef.current;
               const upcomingId = upcomingTrack.videoID;
               const upcomingDur = upcomingTrack.duration || 0;
               const upcomingQuality = audioQualityRef.current;
               const upcomingKey = `${upcomingId}_${upcomingQuality}`;
+              const requireCors = webAudioEngine.isAttached() || !corsDisabledRef.current;
 
               const applyNextPreSeekIfReady = () => {
                 if (nextDeckVideoIdRef.current !== upcomingId || nextDeckRef.current !== deck) return;
@@ -2635,9 +2704,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 try {
                   deck.pause();
                   applyDeckGain('next', 0);
+                  applyDeckHighPass('next', 20);
                   nextDeckModeRef.current = streamMode;
                   deck.preload = 'auto';
-                  if (streamMode === 'proxy' && !corsDisabledRef.current) {
+                  if (requireCors && !corsDisabledRef.current) {
                     deck.crossOrigin = 'anonymous';
                   } else {
                     deck.removeAttribute('crossorigin');
@@ -2669,61 +2739,88 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   .catch(() => {});
               }
 
-              if (directFailedKeysRef.current.has(upcomingKey) || Boolean(mediaSourceRef.current)) {
-                loadNextDeckSrc(getAudioStreamProxyUrl(upcomingId, { quality: upcomingQuality }), 'proxy');
+              const preResolvedNext = getPreResolvedStreamSync(upcomingId, upcomingQuality);
+              if (directFailedKeysRef.current.has(upcomingKey)) {
+                loadNextDeckSrc(getAudioCorsProxyUrl(upcomingId, { quality: upcomingQuality }), 'proxy');
+              } else if (preResolvedNext?.url) {
+                const chosen = selectPlayableStreamUrl(
+                  upcomingId,
+                  upcomingQuality,
+                  preResolvedNext.url,
+                  preResolvedNext.corsOk,
+                  requireCors
+                );
+                loadNextDeckSrc(chosen.src, chosen.mode);
               } else {
                 resolveDirectAudioStream(upcomingId, { quality: upcomingQuality })
                   .then((info) => {
-                    if (info?.stream_url) {
-                      loadNextDeckSrc(info.stream_url, 'direct');
-                    } else {
-                      loadNextDeckSrc(getAudioStreamProxyUrl(upcomingId, { quality: upcomingQuality }), 'proxy');
+                    const resolvedUrl = info?.stream_url || info?.url || null;
+                    if (resolvedUrl) {
+                      setPreResolvedStream(upcomingId, upcomingQuality, {
+                        url: resolvedUrl,
+                        duration: info.duration,
+                        corsOk: Boolean(info.cors_ok),
+                      });
                     }
+                    const chosen = selectPlayableStreamUrl(
+                      upcomingId,
+                      upcomingQuality,
+                      resolvedUrl,
+                      Boolean(info?.cors_ok),
+                      requireCors
+                    );
+                    loadNextDeckSrc(chosen.src, chosen.mode);
                   })
                   .catch(() => {
-                    loadNextDeckSrc(getAudioStreamProxyUrl(upcomingId, { quality: upcomingQuality }), 'proxy');
+                    loadNextDeckSrc(getAudioCorsProxyUrl(upcomingId, { quality: upcomingQuality }), 'proxy');
                   });
               }
             }
           }
 
-          // Step B: iOS Safari / CarPlay safety (native AVPlayer background & lock-screen audio)
-          if (iosVolumeLockedRef.current) {
+          // Step B: Full Web Audio API AutoMix / Crossfade on BOTH iOS & Desktop (no iOS volume lock limitation!)
+          const canControlGain = webAudioEngine.isAttached() || !iosVolumeLockedRef.current;
+          if (!canControlGain) {
             if (remaining <= 0.25 && !audio.paused) {
               stopAndResetNextDeck();
               handleTrackFinish();
               return;
             }
           } else {
-            // Desktop / Android: Full 60fps Dual-Deck AutoMix or Crossfade anchored to effectiveEnd
             let shouldStartBlend = false;
-            let blendDuration = cfSec;
+            let blendDuration = Math.max(4, Math.min(8, cfSec));
 
             if (mode === 'automix') {
-              if (remaining <= 12 && analyserRef.current) {
-                const bins = new Uint8Array(analyserRef.current.frequencyBinCount);
-                analyserRef.current.getByteFrequencyData(bins);
-                let sum = 0;
-                const count = Math.min(48, bins.length);
-                for (let i = 1; i < count; i++) sum += bins[i];
-                const energy = count > 1 ? sum / ((count - 1) * 255) : 0;
-                outroEnergySamplesRef.current += 1;
-                outroEnergyAvgRef.current =
-                  outroEnergySamplesRef.current === 1
-                    ? energy
-                    : outroEnergyAvgRef.current * 0.88 + energy * 0.12;
+              // Smart Tail Trim: analyze RMS amplitude over the last 12 seconds to detect quiet/silent outro
+              if (remaining <= 12) {
+                const liveRms = webAudioEngine.getCurrentRMS();
+                if (liveRms !== null) {
+                  outroEnergySamplesRef.current += 1;
+                  outroEnergyAvgRef.current =
+                    outroEnergySamplesRef.current === 1
+                      ? liveRms
+                      : outroEnergyAvgRef.current * 0.86 + liveRms * 0.14;
 
-                const isOutroDip =
-                  outroEnergySamplesRef.current >= 4 &&
-                  outroEnergyAvgRef.current > 0.05 &&
-                  energy < outroEnergyAvgRef.current * 0.48;
+                  const isQuietTail =
+                    liveRms < 0.024 ||
+                    (outroEnergySamplesRef.current >= 4 &&
+                      outroEnergyAvgRef.current > 0.035 &&
+                      liveRms < outroEnergyAvgRef.current * 0.42);
 
-                if (remaining <= 7 && remaining >= 3 && isOutroDip) {
-                  shouldStartBlend = true;
-                  blendDuration = Math.max(3, Math.min(7, remaining));
+                  if (isQuietTail) {
+                    outroSilenceStreakRef.current += 1;
+                  } else {
+                    outroSilenceStreakRef.current = 0;
+                  }
+
+                  // Sustained silence/outro detected -> pull AutoMix start point earlier to eliminate dead air
+                  if (outroSilenceStreakRef.current >= 2 && remaining <= 10.5 && remaining >= 2.2) {
+                    shouldStartBlend = true;
+                    blendDuration = Math.max(4, Math.min(8, remaining));
+                  }
                 }
               }
-              const defaultAutoMixSec = effectiveEnd > 210 ? 6 : effectiveEnd > 120 ? 4.5 : 3;
+              const defaultAutoMixSec = effectiveEnd > 210 ? 7 : effectiveEnd > 120 ? 5.5 : 4;
               if (!shouldStartBlend && remaining <= defaultAutoMixSec) {
                 shouldStartBlend = true;
                 blendDuration = defaultAutoMixSec;
@@ -2736,143 +2833,197 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               }
             }
 
-            // Wait until Deck B is buffered (readyState >= 3) so starting it has 0ms stutter
+            // Wait until Deck B is buffered (readyState >= 2) so starting it has 0ms stutter
             if (
               shouldStartBlend &&
               !nextDeckStartedRef.current &&
               nextDeckRef.current &&
-              nextDeckRef.current.readyState >= 3
+              nextDeckRef.current.readyState >= 2
             ) {
               cancelMidSkipRaf();
+              ensureWebAudioGraph();
+              webAudioEngine.resumeContext();
+              webAudioEngine.startKeepAlive();
               isCrossfadingRef.current = true;
               nextDeckStartedRef.current = true;
-              const fadeMs = Math.max(800, Math.min(blendDuration, Math.max(0.8, remaining - 0.1)) * 1000);
+              const fadeMs = Math.max(1200, Math.min(blendDuration, Math.max(1.2, remaining - 0.1)) * 1000);
               nextDeckFadeDurationRef.current = fadeMs / 1000;
               nextDeckFadeStartAtRef.current = performance.now();
-              const deck = nextDeckRef.current;
+              const outDeck = audioRef.current!;
+              const inDeck = nextDeckRef.current;
               const djNudge = mode === 'automix' ? 1.02 : 1.0;
               nextDeckTempoNudgeRef.current = djNudge;
               const capturedIdx = curIdx;
               const capturedQueue = curQueue;
               const capturedAutoMix = mode === 'automix';
 
+              const completeDeckPromotion = () => {
+                cancelFadeRaf();
+                const oldDeck = audioRef.current;
+                const newDeck = nextDeckRef.current;
+                const nextIdx =
+                  capturedIdx !== null && capturedIdx + 1 < capturedQueue.length
+                    ? capturedIdx + 1
+                    : null;
+
+                if (oldDeck && newDeck && nextIdx !== null && !newDeck.paused && newDeck.readyState >= 2) {
+                  resetAudioElement(oldDeck, 'auto');
+                  audioRef.current = newDeck;
+                  nextDeckRef.current = oldDeck;
+                  activeStreamModeRef.current = nextDeckModeRef.current;
+
+                  // Transfer precomputed SponsorBlock timeline from Deck B -> Active Deck
+                  const promotedTrack = capturedQueue[nextIdx];
+                  const newDur =
+                    promotedTrack.duration > 0
+                      ? promotedTrack.duration
+                      : Number.isFinite(newDeck.duration) && newDeck.duration > 0
+                        ? newDeck.duration
+                        : 0;
+                  activeSponsorRawRef.current = nextDeckSponsorRawRef.current;
+                  const promotedTimeline =
+                    activeSponsorRawRef.current.length > 0
+                      ? computeSponsorTimeline(activeSponsorRawRef.current, newDur)
+                      : nextDeckSponsorTimelineRef.current;
+                  activeSponsorTimelineRef.current = promotedTimeline;
+                  sponsorOutroAtRef.current =
+                    promotedTimeline?.hasOutroCut && promotedTimeline.effectiveEnd > 15
+                      ? promotedTimeline.effectiveEnd
+                      : null;
+                  sponsorIntroSkippedRef.current = true;
+                  skippedSegmentIdsRef.current.clear();
+
+                  nextDeckSponsorRawRef.current = [];
+                  nextDeckSponsorTimelineRef.current = null;
+                  nextDeckPreSeekedRef.current = false;
+                  isCrossfadingRef.current = false;
+                  nextDeckStartedRef.current = false;
+                  nextDeckVideoIdRef.current = null;
+                  nextDeckFadeDurationRef.current = 0;
+                  nextDeckFadeStartAtRef.current = 0;
+                  outroEnergyAvgRef.current = 0;
+                  outroEnergySamplesRef.current = 0;
+                  outroSilenceStreakRef.current = 0;
+                  finishHandledRef.current = false;
+                  applyDeckGain('active', 1);
+                  applyDeckHighPass('active', 20);
+                  applyDeckGain('next', 0);
+                  applyDeckHighPass('next', 20);
+                  if (capturedAutoMix) {
+                    tempoEaseUntilRef.current = Date.now() + 3000;
+                  } else {
+                    newDeck.playbackRate = rateRef.current;
+                  }
+
+                  indexRef.current = nextIdx;
+                  setCurrentIndex(nextIdx);
+                  savedTimeRef.current = newDeck.currentTime || 0;
+                  setCurrentTime(savedTimeRef.current);
+                  authoritativeDurationRef.current =
+                    promotedTrack.duration > 0 ? promotedTrack.duration : 0;
+                  setDuration(newDur);
+                  setIsPlaying(true);
+                  setIsLoading(false);
+                  setIsBuffering(false);
+                  isBufferingRef.current = false;
+                  syncMediaSessionMetadata(promotedTrack);
+                  syncMediaSessionPlaybackState(true);
+                  syncMediaSessionPosition(savedTimeRef.current, newDur, newDeck.playbackRate);
+                  recordPickedTrack(promotedTrack);
+                  prefetchUpcoming(capturedQueue, nextIdx);
+                  persistPlaybackSnapshot(true);
+                  setDeckEpoch((ep) => ep + 1);
+                  return;
+                }
+
+                stopAndResetNextDeck();
+                applyDeckGain('active', 1);
+                applyDeckHighPass('active', 20);
+                handleTrackFinish();
+              };
+
               try {
-                // Respect pre-seeked effectiveStart on Deck B instead of resetting to 0!
+                // Respect pre-seeked effectiveStart on Deck B instead of resetting to 0
                 const targetStart =
                   isSponsorProActive && nextDeckSponsorTimelineRef.current
                     ? nextDeckSponsorTimelineRef.current.effectiveStart
                     : 0;
-                if (!nextDeckPreSeekedRef.current && Math.abs(deck.currentTime - targetStart) > 0.35) {
-                  deck.currentTime = targetStart;
+                if (!nextDeckPreSeekedRef.current && Math.abs(inDeck.currentTime - targetStart) > 0.35) {
+                  inDeck.currentTime = targetStart;
                 }
                 applyDeckGain('next', 0);
-                deck.playbackRate = rateRef.current * djNudge;
-                void deck.play().catch(() => {});
+                applyDeckHighPass('next', 20);
+                inDeck.playbackRate = rateRef.current * djNudge;
+                void inDeck.play().catch(() => {});
               } catch {
                 // fallback if deck play blocked
               }
 
-              // Smooth 60fps equal-power volume ramp via requestAnimationFrame + GainNode/volume
               cancelFadeRaf();
-              const runFadeFrame = (now: number) => {
-                if (!nextDeckStartedRef.current || !nextDeckRef.current || !audioRef.current) return;
-                const elapsed = now - nextDeckFadeStartAtRef.current;
-                const progress = Math.max(0, Math.min(1, elapsed / fadeMs));
-                const outVol = Math.cos(progress * Math.PI * 0.5);
-                const inVol = Math.sin(progress * Math.PI * 0.5);
-                applyDeckGain('active', outVol);
-                applyDeckGain('next', inVol);
 
-                if (progress >= 1) {
-                  nextDeckFadeRafRef.current = null;
-                  const oldDeck = audioRef.current;
-                  const newDeck = nextDeckRef.current;
-                  const nextIdx =
-                    capturedIdx !== null && capturedIdx + 1 < capturedQueue.length
-                      ? capturedIdx + 1
-                      : null;
+              // Lock-Screen / Background Mode (document.hidden === true):
+              // Use Web Audio linearRampToValueAtTime() running on iOS's native C++ audio thread
+              // because requestAnimationFrame is throttled/paused when the screen is off!
+              if (document.hidden && webAudioEngine.isAttached()) {
+                webAudioEngine.scheduleLockScreenCrossfade(
+                  outDeck,
+                  inDeck,
+                  fadeMs / 1000,
+                  capturedAutoMix
+                );
+                nextDeckLockScreenTimerRef.current = window.setTimeout(() => {
+                  nextDeckLockScreenTimerRef.current = null;
+                  completeDeckPromotion();
+                }, fadeMs);
+              } else {
+                // Foreground 60fps Equal-Power Curve + Bass Swap (20Hz -> 130Hz highpass sweep on Deck A)
+                let handedOffToLockScreen = false;
+                const runFadeFrame = (now: number) => {
+                  if (!nextDeckStartedRef.current || !nextDeckRef.current || !audioRef.current) return;
+                  const elapsed = now - nextDeckFadeStartAtRef.current;
+                  const progress = Math.max(0, Math.min(1, elapsed / fadeMs));
 
-                  if (nextIdx !== null && !newDeck.paused && newDeck.readyState >= 2) {
-                    resetAudioElement(oldDeck);
-                    audioRef.current = newDeck;
-                    nextDeckRef.current = oldDeck;
-                    activeStreamModeRef.current = nextDeckModeRef.current;
-                    const oldGain = gainNodeRef.current;
-                    gainNodeRef.current = nextGainNodeRef.current;
-                    nextGainNodeRef.current = oldGain;
-
-                    // Transfer precomputed SponsorBlock timeline from Deck B -> Active Deck
-                    const promotedTrack = capturedQueue[nextIdx];
-                    const newDur =
-                      promotedTrack.duration > 0
-                        ? promotedTrack.duration
-                        : Number.isFinite(newDeck.duration) && newDeck.duration > 0
-                          ? newDeck.duration
-                          : 0;
-                    activeSponsorRawRef.current = nextDeckSponsorRawRef.current;
-                    const promotedTimeline =
-                      activeSponsorRawRef.current.length > 0
-                        ? computeSponsorTimeline(activeSponsorRawRef.current, newDur)
-                        : nextDeckSponsorTimelineRef.current;
-                    activeSponsorTimelineRef.current = promotedTimeline;
-                    sponsorOutroAtRef.current =
-                      promotedTimeline?.hasOutroCut && promotedTimeline.effectiveEnd > 15
-                        ? promotedTimeline.effectiveEnd
-                        : null;
-                    sponsorIntroSkippedRef.current = true;
-                    skippedSegmentIdsRef.current.clear();
-
-                    nextDeckSponsorRawRef.current = [];
-                    nextDeckSponsorTimelineRef.current = null;
-                    nextDeckPreSeekedRef.current = false;
-                    isCrossfadingRef.current = false;
-                    nextDeckStartedRef.current = false;
-                    nextDeckVideoIdRef.current = null;
-                    nextDeckFadeDurationRef.current = 0;
-                    nextDeckFadeStartAtRef.current = 0;
-                    outroEnergyAvgRef.current = 0;
-                    outroEnergySamplesRef.current = 0;
-                    finishHandledRef.current = false;
-                    applyDeckGain('active', 1);
-                    applyDeckGain('next', 0);
-                    if (capturedAutoMix) {
-                      tempoEaseUntilRef.current = Date.now() + 3000;
-                    } else {
-                      newDeck.playbackRate = rateRef.current;
-                    }
-
-                    indexRef.current = nextIdx;
-                    setCurrentIndex(nextIdx);
-                    savedTimeRef.current = newDeck.currentTime || 0;
-                    setCurrentTime(savedTimeRef.current);
-                    authoritativeDurationRef.current =
-                      promotedTrack.duration > 0 ? promotedTrack.duration : 0;
-                    setDuration(newDur);
-                    setIsPlaying(true);
-                    setIsLoading(false);
-                    setIsBuffering(false);
-                    isBufferingRef.current = false;
-                    syncMediaSessionMetadata(promotedTrack);
-                    syncMediaSessionPlaybackState(true);
-                    syncMediaSessionPosition(savedTimeRef.current, newDur, newDeck.playbackRate);
-                    recordPickedTrack(promotedTrack);
-                    prefetchUpcoming(capturedQueue, nextIdx);
-                    persistPlaybackSnapshot(true);
-                    setDeckEpoch((ep) => ep + 1);
+                  // If user locks phone mid-crossfade, hand off remaining fade to C++ linearRampToValueAtTime!
+                  if (document.hidden && !handedOffToLockScreen && webAudioEngine.isAttached()) {
+                    handedOffToLockScreen = true;
+                    nextDeckFadeRafRef.current = null;
+                    const remainSec = Math.max(0.3, (fadeMs - elapsed) / 1000);
+                    webAudioEngine.scheduleLockScreenCrossfade(
+                      audioRef.current,
+                      nextDeckRef.current,
+                      remainSec,
+                      capturedAutoMix
+                    );
+                    nextDeckLockScreenTimerRef.current = window.setTimeout(() => {
+                      nextDeckLockScreenTimerRef.current = null;
+                      completeDeckPromotion();
+                    }, Math.round(remainSec * 1000));
                     return;
                   }
 
-                  stopAndResetNextDeck();
-                  applyDeckGain('active', 1);
-                  handleTrackFinish();
-                  return;
-                }
+                  const outVol = Math.cos(progress * Math.PI * 0.5);
+                  const inVol = Math.sin(progress * Math.PI * 0.5);
+                  applyDeckGain('active', outVol);
+                  applyDeckGain('next', inVol);
 
+                  // Bass Swap: in the second half (t > 0.5), sweep Deck A highpass 20Hz -> 130Hz
+                  if (capturedAutoMix) {
+                    const hpFreq = progress > 0.5 ? 20 + ((progress - 0.5) / 0.5) * 110 : 20;
+                    applyDeckHighPass('active', hpFreq);
+                  }
+
+                  if (progress >= 1) {
+                    completeDeckPromotion();
+                    return;
+                  }
+
+                  nextDeckFadeRafRef.current = window.requestAnimationFrame(runFadeFrame);
+                };
                 nextDeckFadeRafRef.current = window.requestAnimationFrame(runFadeFrame);
-              };
-              nextDeckFadeRafRef.current = window.requestAnimationFrame(runFadeFrame);
+              }
             } else if (!nextDeckStartedRef.current && !isMidSkippingRef.current) {
               applyDeckGain('active', 1);
+              applyDeckHighPass('active', 20);
             }
           }
         } else {
@@ -3189,9 +3340,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     netConn?.addEventListener?.('change', handleNetworkRecovered);
 
     const unlockAudioCtx = () => {
-      if (audioCtxRef.current?.state === 'suspended') {
-        audioCtxRef.current.resume().catch(() => {});
-      }
+      unlockPersistentAudioDecks(audioRef.current);
+      ensureWebAudioGraph();
+      webAudioEngine.resumeContext();
     };
     window.addEventListener('pointerdown', unlockAudioCtx, { passive: true });
     window.addEventListener('touchstart', unlockAudioCtx, { passive: true });

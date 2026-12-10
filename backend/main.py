@@ -713,6 +713,10 @@ def _build_stream_headers(
         "Accept-Ranges": "bytes",
         "Cache-Control": "private, max-age=3600",
         "ETag": f'"{video_id}"',
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers": "Range, Content-Type, Accept, Origin",
+        "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges, Content-Type, X-Audio-Duration",
     }
     if duration:
         headers["X-Audio-Duration"] = str(duration)
@@ -829,7 +833,9 @@ async def prefetch_stream_urls_batch(request: Request, payload: PrefetchPayload)
             urls[vid] = str(info["stream_url"])
             streams[vid] = {
                 "stream_url": info["stream_url"],
+                "url": info["stream_url"],
                 "duration": float(info.get("duration") or 0),
+                "cors_ok": bool(info.get("cors_ok", False)),
                 "title": info.get("title") or "",
                 "channelName": info.get("channelName") or "YouTube",
                 "thumbnailURL": info.get("thumbnailURL") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
@@ -837,6 +843,187 @@ async def prefetch_stream_urls_batch(request: Request, payload: PrefetchPayload)
                 "ext": info.get("ext") or "m4a",
             }
     return {"streams": streams, "urls": urls, "quality": q}
+
+
+@protected_router.post("/stream/prefetch-batch")
+async def prefetch_stream_batch(request: Request, payload: PrefetchPayload) -> dict:
+    """
+    Concurrently resolves up to 5 upcoming video_ids via asyncio.gather + SingleFlight
+    (skipping already-cached entries in RAM TTLCache / SQLite stream_cache) and returns
+    a map { video_id: { url, stream_url, duration, cors_ok, ... } } for 0ms lock-screen skips.
+    """
+    raw_list = payload.video_ids or payload.videoIDs
+    valid_ids: List[str] = []
+    for raw in raw_list[:5]:
+        vid = validate_video_id(raw)
+        if vid and vid not in valid_ids:
+            valid_ids.append(vid)
+
+    q = normalize_quality(payload.quality)
+    if not valid_ids:
+        return {}
+
+    http_client: httpx.AsyncClient = request.app.state.http_client
+
+    async def _resolve_one(vid: str) -> Tuple[str, Optional[dict]]:
+        try:
+            info = await resolve_audio_info_async(
+                vid,
+                force_refresh=False,
+                http_client=http_client,
+                quality=q,
+            )
+            return (vid, info)
+        except Exception as exc:
+            logger.debug("prefetch-batch failed for video_id=%s (%s): %s", vid, q, exc)
+            return (vid, None)
+
+    results = await asyncio.gather(*(_resolve_one(vid) for vid in valid_ids))
+    resolved_map: Dict[str, dict] = {}
+    for vid, info in results:
+        if info and info.get("stream_url"):
+            resolved_map[vid] = {
+                "url": str(info["stream_url"]),
+                "stream_url": str(info["stream_url"]),
+                "duration": float(info.get("duration") or 0),
+                "cors_ok": bool(info.get("cors_ok", False)),
+                "title": info.get("title") or "",
+                "channelName": info.get("channelName") or "YouTube",
+                "thumbnailURL": info.get("thumbnailURL") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                "mimeType": info.get("mimeType") or info.get("content_type") or "audio/mp4",
+                "ext": info.get("ext") or "m4a",
+            }
+    return resolved_map
+
+
+@protected_router.api_route("/stream/cors-proxy/{video_id}", methods=["GET", "HEAD", "OPTIONS"])
+async def cors_proxy_audio_stream(
+    request: Request,
+    video_id: str,
+    retry: int = Query(0),
+    quality: str = Query("high"),
+):
+    """
+    Lightweight byte-Range CORS proxy for Web Audio API AutoMix on iOS Safari.
+    Forwards upstream googlevideo.com bytes on the fly without buffering the full file in RAM,
+    always attaching Access-Control-Allow-Origin: * so MediaElementAudioSourceNode never mutes.
+    """
+    cors_headers = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers": "Range, Content-Type, Accept, Origin",
+        "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges, Content-Type, X-Audio-Duration",
+    }
+    if request.method == "OPTIONS":
+        return Response(status_code=204, headers=cors_headers)
+
+    clean_id = validate_video_id(video_id)
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+
+    q = normalize_quality(quality)
+    force_retry = retry == 1
+    http_client: httpx.AsyncClient = request.app.state.http_client
+    raw_range = request.headers.get("range")
+
+    if force_retry:
+        invalidate_audio_cache(clean_id, quality=q)
+
+    try:
+        info = await resolve_audio_info_async(
+            clean_id,
+            force_refresh=force_retry,
+            http_client=http_client,
+            quality=q,
+        )
+    except Exception as exc:
+        logger.error("CORS proxy extract failed for video_id=%s (%s): %s", clean_id, q, exc)
+        raise HTTPException(status_code=502, detail=f"Cannot resolve stream: {exc}") from exc
+
+    if await request.is_disconnected():
+        return Response(status_code=499)
+
+    slot_cm = acquire_stream_slot(timeout_seconds=5.0)
+    try:
+        await slot_cm.__aenter__()
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Server is busy (limit {MAX_CONCURRENT_STREAMS} concurrent streams).",
+        )
+
+    upstream_resp = None
+    try:
+        req_headers = dict(info.get("http_headers") or {})
+        if raw_range:
+            req_headers["Range"] = raw_range
+
+        up_req = http_client.build_request("GET", info["stream_url"], headers=req_headers)
+        upstream_resp = await http_client.send(up_req, stream=True)
+
+        if upstream_resp.status_code in (403, 410):
+            await upstream_resp.aclose()
+            invalidate_audio_cache(clean_id, quality=q)
+            info = await resolve_audio_info_async(
+                clean_id,
+                force_refresh=True,
+                http_client=http_client,
+                quality=q,
+            )
+            req_headers = dict(info.get("http_headers") or {})
+            if raw_range:
+                req_headers["Range"] = raw_range
+            up_req = http_client.build_request("GET", info["stream_url"], headers=req_headers)
+            upstream_resp = await http_client.send(up_req, stream=True)
+
+        if upstream_resp.status_code >= 400:
+            code = upstream_resp.status_code
+            await upstream_resp.aclose()
+            await slot_cm.__aexit__(None, None, None)
+            raise HTTPException(status_code=502, detail=f"Upstream audio HTTP {code}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if upstream_resp is not None:
+            await upstream_resp.aclose()
+        await slot_cm.__aexit__(None, None, None)
+        raise HTTPException(status_code=502, detail=f"CORS proxy stream error: {exc}") from exc
+
+    final_ct = info.get("content_type") or upstream_resp.headers.get("Content-Type") or "audio/mp4"
+    resp_headers = dict(cors_headers)
+    resp_headers["Content-Type"] = final_ct
+    resp_headers["Accept-Ranges"] = upstream_resp.headers.get("Accept-Ranges") or "bytes"
+    resp_headers["Cache-Control"] = "private, max-age=3600"
+    if upstream_resp.headers.get("Content-Range"):
+        resp_headers["Content-Range"] = upstream_resp.headers["Content-Range"]
+    if upstream_resp.headers.get("Content-Length"):
+        resp_headers["Content-Length"] = upstream_resp.headers["Content-Length"]
+    duration = float(info.get("duration") or 0)
+    if duration > 0:
+        resp_headers["X-Audio-Duration"] = str(duration)
+
+    if request.method == "HEAD":
+        status_code = upstream_resp.status_code
+        await upstream_resp.aclose()
+        await slot_cm.__aexit__(None, None, None)
+        return Response(status_code=status_code, headers=resp_headers, media_type=final_ct)
+
+    async def _relay_chunks():
+        try:
+            async for chunk in upstream_resp.aiter_bytes(chunk_size=65536):
+                if await request.is_disconnected():
+                    break
+                yield chunk
+        finally:
+            await upstream_resp.aclose()
+            await slot_cm.__aexit__(None, None, None)
+
+    return StreamingResponse(
+        _relay_chunks(),
+        status_code=upstream_resp.status_code,
+        headers=resp_headers,
+        media_type=final_ct,
+    )
 
 
 def _compute_resolved_end(

@@ -16,15 +16,17 @@ import httpx
 import yt_dlp
 
 try:
-    from backend.services.cache_store import persistent_cache
+    from backend.services.cache_store import SingleFlight, TTLCache, persistent_cache
     from backend.services.innertube import (
+        check_stream_cors_ok,
         get_visitor_data as innertube_get_visitor_data,
         resolve_via_innertube,
         set_innertube_http_client,
     )
 except ImportError:
-    from services.cache_store import persistent_cache
+    from services.cache_store import SingleFlight, TTLCache, persistent_cache
     from services.innertube import (
+        check_stream_cors_ok,
         get_visitor_data as innertube_get_visitor_data,
         resolve_via_innertube,
         set_innertube_http_client,
@@ -122,10 +124,10 @@ _INNERTUBE_PROFILES = [
     },
 ]
 
-_stream_cache: "OrderedDict[str, Tuple[dict, float]]" = OrderedDict()
+_stream_cache: TTLCache[dict] = TTLCache(max_entries=STREAM_CACHE_MAX_ENTRIES)
+_stream_singleflight = SingleFlight()
 _head_cache: "OrderedDict[str, bytes]" = OrderedDict()
 _disk_downloads: Dict[str, asyncio.Task] = {}
-_in_flight: Dict[str, asyncio.Future] = {}
 _thread_local = threading.local()
 _stream_semaphore = asyncio.Semaphore(MAX_CONCURRENT_STREAMS)
 _ytdlp_semaphore = asyncio.Semaphore(4)
@@ -204,9 +206,7 @@ def schedule_disk_cache_download(
     """Lightweight URL-only RAM prefetch (never downloads or writes audio files to Mac mini disk)."""
     q = normalize_quality(quality)
     cache_key = make_cache_key(video_id, q)
-    now = time.time()
-    cached = _stream_cache.get(cache_key)
-    if cached and cached[1] > now:
+    if _stream_cache.get(cache_key) is not None:
         return None
     existing = _disk_downloads.get(cache_key)
     if existing is not None and not existing.done():
@@ -278,11 +278,7 @@ def get_yt_dlp_version() -> str:
 
 
 def get_cached_stream_count() -> int:
-    now = time.time()
-    expired = [vid for vid, (_, exp) in _stream_cache.items() if exp <= now]
-    for vid in expired:
-        _stream_cache.pop(vid, None)
-    return len(_stream_cache)
+    return _stream_cache.size()
 
 
 def get_active_stream_count() -> int:
@@ -316,10 +312,8 @@ def _compute_cache_expiry(stream_url: str) -> float:
 def _store_cache(video_id: str, payload: dict, quality: str = "high") -> None:
     key = make_cache_key(video_id, quality)
     expiry = _compute_cache_expiry(payload["stream_url"])
-    _stream_cache[key] = (payload, expiry)
-    _stream_cache.move_to_end(key)
-    while len(_stream_cache) > STREAM_CACHE_MAX_ENTRIES:
-        _stream_cache.popitem(last=False)
+    ttl_seconds = max(60.0, expiry - time.time())
+    _stream_cache.set(key, payload, ttl_seconds)
     persistent_cache.set_stream_cache(
         cache_key=key,
         raw_video_id=video_id,
@@ -346,8 +340,8 @@ def update_cached_filesize(video_id: str, filesize: int, quality: str = "high") 
         return
     key = make_cache_key(video_id, quality)
     cached = _stream_cache.get(key)
-    if cached:
-        cached[0]["filesize"] = filesize
+    if cached is not None:
+        cached["filesize"] = filesize
 
 
 def _parse_clen_from_url(stream_url: str) -> Optional[int]:
@@ -670,36 +664,23 @@ async def resolve_audio_info_async(
     now = time.time()
     if not force_refresh:
         cached = _stream_cache.get(cache_key)
-        if cached and cached[1] > now:
-            _stream_cache.move_to_end(cache_key)
-            return {**cached[0], "cached": True}
+        if cached is not None and cached.get("stream_url"):
+            return {**cached, "cached": True}
 
         # L2 persistent SQLite stream_cache (survives server restarts & git push updates)
         sqlite_hit = await asyncio.to_thread(persistent_cache.get_stream_cache, cache_key)
         if sqlite_hit is not None:
             sqlite_payload, sqlite_exp = sqlite_hit
             if sqlite_exp > now and sqlite_payload.get("stream_url"):
-                _stream_cache[cache_key] = (sqlite_payload, sqlite_exp)
-                _stream_cache.move_to_end(cache_key)
-                while len(_stream_cache) > STREAM_CACHE_MAX_ENTRIES:
-                    _stream_cache.popitem(last=False)
+                _stream_cache.set(cache_key, sqlite_payload, max(60.0, sqlite_exp - now))
                 return {**sqlite_payload, "cached": True}
 
     if force_refresh:
-        _stream_cache.pop(cache_key, None)
+        _stream_cache.delete(cache_key)
         await asyncio.to_thread(persistent_cache.delete_stream_cache, cache_key)
 
-    existing_future = _in_flight.get(cache_key)
-    if existing_future is not None and not existing_future.done() and not force_refresh:
-        result = await asyncio.shield(existing_future)
-        return {**result, "cached": True}
-
-    loop = asyncio.get_running_loop()
-    future: asyncio.Future = loop.create_future()
-    _in_flight[cache_key] = future
-
-    try:
-        # Priority 1: Fast InnerTube direct extractor (~150-350ms, 2.0s timeout)
+    async def _do_resolve() -> dict:
+        # Priority 1: Fast InnerTube direct extractor (~150-350ms, 3.5s timeout, itag=140 AAC priority)
         payload = (
             None
             if force_refresh
@@ -707,45 +688,46 @@ async def resolve_audio_info_async(
         )
         if payload is not None:
             _store_cache(video_id, payload, quality=q)
-        else:
-            # Priority 2: Blocking yt-dlp run off the event loop via thread pool (capped at 3 concurrent, hard 18s ceiling)
-            async with _ytdlp_semaphore:
-                payload = await asyncio.wait_for(asyncio.to_thread(_resolve_blocking, video_id, q), timeout=18.0)
+            return payload
 
-        if not future.done():
-            future.set_result(payload)
+        # Priority 2: Blocking yt-dlp run off the event loop via thread pool (hard 18s ceiling)
+        async with _ytdlp_semaphore:
+            payload = await asyncio.wait_for(asyncio.to_thread(_resolve_blocking, video_id, q), timeout=18.0)
+
+        if payload is not None and "cors_ok" not in payload:
+            payload["cors_ok"] = await check_stream_cors_ok(
+                str(payload.get("stream_url") or ""),
+                client=http_client or _get_fallback_http_client(),
+            )
+            _store_cache(video_id, payload, quality=q)
         return payload
-    except Exception as exc:
-        if not future.done():
-            future.set_exception(exc)
-            future.exception()  # Mark retrieved so asyncio never warns if no other waiters exist
-        raise
-    finally:
-        if _in_flight.get(cache_key) is future:
-            _in_flight.pop(cache_key, None)
+
+    if force_refresh:
+        return await _do_resolve()
+
+    return await _stream_singleflight.do(cache_key, _do_resolve)
 
 
 def resolve_audio_info(video_id: str, force_refresh: bool = False, quality: str = "high") -> dict:
     q = normalize_quality(quality)
     cache_key = make_cache_key(video_id, q)
-    now = time.time()
     if not force_refresh:
         cached = _stream_cache.get(cache_key)
-        if cached and cached[1] > now:
-            return {**cached[0], "cached": True}
+        if cached is not None and cached.get("stream_url"):
+            return {**cached, "cached": True}
     return _resolve_blocking(video_id, quality=q)
 
 
 def invalidate_audio_cache(video_id: str, quality: Optional[str] = None) -> None:
     if quality is not None:
         key = make_cache_key(video_id, quality)
-        _stream_cache.pop(key, None)
+        _stream_cache.delete(key)
         _head_cache.pop(key, None)
         persistent_cache.delete_stream_cache(cache_key=key)
         return
     for q in VALID_QUALITIES:
         key = make_cache_key(video_id, q)
-        _stream_cache.pop(key, None)
+        _stream_cache.delete(key)
         _head_cache.pop(key, None)
     persistent_cache.delete_stream_cache(raw_video_id=video_id)
 

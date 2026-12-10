@@ -183,18 +183,38 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
       setSmoothTime(getExactTimeRef.current());
     }, [currentTime, isPlaying, isAudioLoading, track.videoID]);
 
-    // 60fps word-level progress ticker (active ONLY when Lyrics tab is visible & playing)
+    // 60fps word-level progress ticker (active ONLY when Lyrics tab is visible, playing, and tab not hidden)
     useEffect(() => {
       if (!isActivePage || resolvedMode !== 'synced' || !isPlaying || isAudioLoading) return;
       let rafId: number | null = null;
       const tick = () => {
+        if (document.hidden) {
+          rafId = null;
+          return;
+        }
         const exact = getExactTimeRef.current();
         setSmoothTime((prev) => (Math.abs(prev - exact) >= 0.016 ? exact : prev));
         rafId = window.requestAnimationFrame(tick);
       };
-      rafId = window.requestAnimationFrame(tick);
+      const startLoop = () => {
+        if (rafId !== null || document.hidden) return;
+        rafId = window.requestAnimationFrame(tick);
+      };
+      const stopLoop = () => {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+      };
+      const onVisChange = () => {
+        if (document.hidden) stopLoop();
+        else startLoop();
+      };
+      document.addEventListener('visibilitychange', onVisChange);
+      startLoop();
       return () => {
-        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        stopLoop();
+        document.removeEventListener('visibilitychange', onVisChange);
       };
     }, [isActivePage, resolvedMode, isPlaying, isAudioLoading]);
 
