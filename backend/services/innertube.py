@@ -15,23 +15,6 @@ CORS_PROBE_TIMEOUT_SECONDS = 1.2
 
 _INNERTUBE_PROFILES: List[Dict[str, Any]] = [
     {
-        "name": "IOS",
-        "client_id": "5",
-        "version": "21.26.4",
-        "user_agent": "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-        "client": {
-            "clientName": "IOS",
-            "clientVersion": "21.26.4",
-            "deviceMake": "Apple",
-            "deviceModel": "iPhone16,2",
-            "osName": "iPhone",
-            "osVersion": "18.3.2.22D82",
-            "hl": "vi",
-            "gl": "VN",
-            "originalUrl": "https://www.youtube.com/",
-        },
-    },
-    {
         "name": "ANDROID_VR",
         "client_id": "28",
         "version": "1.65.10",
@@ -47,6 +30,23 @@ _INNERTUBE_PROFILES: List[Dict[str, Any]] = [
             "androidSdkVersion": 32,
             "osName": "Android",
             "osVersion": "12L",
+            "hl": "vi",
+            "gl": "VN",
+            "originalUrl": "https://www.youtube.com/",
+        },
+    },
+    {
+        "name": "IOS",
+        "client_id": "5",
+        "version": "21.26.4",
+        "user_agent": "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        "client": {
+            "clientName": "IOS",
+            "clientVersion": "21.26.4",
+            "deviceMake": "Apple",
+            "deviceModel": "iPhone16,2",
+            "osName": "iPhone",
+            "osVersion": "18.3.2.22D82",
             "hl": "vi",
             "gl": "VN",
             "originalUrl": "https://www.youtube.com/",

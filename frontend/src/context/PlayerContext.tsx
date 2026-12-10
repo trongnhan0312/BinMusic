@@ -2671,8 +2671,30 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }, delayMs);
     };
 
-    const enterBufferingState = () => {
+    const hasSufficientBufferedAhead = (): boolean => {
+      try {
+        if (audio.readyState >= 3) return true;
+        const ct = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+        for (let i = 0; i < audio.buffered.length; i++) {
+          const start = audio.buffered.start(i);
+          const end = audio.buffered.end(i);
+          if (ct >= start - 0.5 && end - ct >= 1.5) {
+            return true;
+          }
+        }
+      } catch {
+        // ignore
+      }
+      return false;
+    };
+
+    const enterBufferingState = (fromStalledEvent = false) => {
       if (!audio.getAttribute('src')) return;
+      // On iOS Safari, 'stalled' fires routinely when Safari pauses downloading after buffering a 1MB chunk.
+      // Never enter buffering or trigger a track reload if audio still has buffered playback data!
+      if (fromStalledEvent && hasSufficientBufferedAhead()) {
+        return;
+      }
       isBufferingRef.current = true;
       setIsBuffering(true);
       setIsLoading(true);
@@ -2727,6 +2749,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const onTimeUpdate = () => {
+      // If audio is actively advancing with future data, clear any stale buffering flag immediately
+      if (isBufferingRef.current && !audio.paused && audio.readyState >= 3) {
+        clearStallAndRetryTimers();
+        isBufferingRef.current = false;
+        setIsBuffering(false);
+        setIsLoading(false);
+      }
       // Strictly never advance timeline while buffering or paused
       if (isBufferingRef.current || audio.paused) return;
 
@@ -3426,8 +3455,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setIsBuffering(true);
       setIsLoading(true);
     };
-    const onWaiting = () => enterBufferingState();
-    const onStalled = () => enterBufferingState();
+    const onWaiting = () => enterBufferingState(false);
+    const onStalled = () => enterBufferingState(true);
     const onCanPlay = () => {
       clearStallAndRetryTimers();
       isBufferingRef.current = false;
