@@ -1,6 +1,10 @@
 export interface Track {
   uid?: string;
   videoID: string;
+  spotifyTrackId?: string;
+  needsResolve?: boolean;
+  album?: string;
+  source?: string;
   title: string;
   channelName: string;
   duration: number;
@@ -26,6 +30,7 @@ export interface RemotePlaylist {
   thumbnail?: string;
   isMix?: boolean;
   isCollection?: boolean;
+  source?: string;
   track_count?: number | null;
 }
 

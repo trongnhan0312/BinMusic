@@ -55,6 +55,10 @@ try:
         update_cached_filesize,
         warm_innertube_visitor_data,
     )
+    from backend.services.spotify import (
+        fetch_spotify_collection_detail,
+        fetch_spotify_featured_collections,
+    )
     from backend.youtube_service import (
         clear_all_caches as clear_youtube_caches,
         clear_home_cache,
@@ -70,6 +74,7 @@ try:
         normalize_cookie_header,
         poll_youtube_device_login,
         refresh_youtube_oauth_token,
+        resolve_spotify_track_to_youtube,
         search_youtube,
         set_yt_shared_http_client,
         start_youtube_device_login,
@@ -106,6 +111,10 @@ except ImportError:
         update_cached_filesize,
         warm_innertube_visitor_data,
     )
+    from services.spotify import (
+        fetch_spotify_collection_detail,
+        fetch_spotify_featured_collections,
+    )
     from youtube_service import (
         clear_all_caches as clear_youtube_caches,
         clear_home_cache,
@@ -121,6 +130,7 @@ except ImportError:
         normalize_cookie_header,
         poll_youtube_device_login,
         refresh_youtube_oauth_token,
+        resolve_spotify_track_to_youtube,
         search_youtube,
         set_yt_shared_http_client,
         start_youtube_device_login,
@@ -422,7 +432,11 @@ async def cache_control_headers_middleware(request: Request, call_next):
             has_user_auth = bool(
                 request.headers.get("authorization") or request.headers.get("x-youtube-oauth")
             )
-            if has_user_auth and norm.startswith(("/home", "/recommendations")):
+            if norm.startswith("/home/collections") and not is_explicit_refresh:
+                response.headers["Cache-Control"] = (
+                    "public, max-age=300, s-maxage=3600, stale-while-revalidate=3600"
+                )
+            elif has_user_auth and norm.startswith(("/home", "/recommendations")):
                 response.headers["Cache-Control"] = "private, no-store"
             elif is_explicit_refresh:
                 response.headers["Cache-Control"] = "no-store"
@@ -1302,6 +1316,14 @@ async def api_playlist(
         raise HTTPException(status_code=502, detail=f"Playlist load failed: {exc}") from exc
 
 
+class ResolveSpotifyTrackBody(BaseModel):
+    spotify_track_id: str
+    title: str
+    artist: str = ""
+    duration: float = 0.0
+    quality: str = "high"
+
+
 @protected_router.get("/home/collections")
 async def api_home_collections(
     request: Request,
@@ -1310,8 +1332,14 @@ async def api_home_collections(
 ) -> dict:
     effective_refresh = bool(refresh and _allow_force_refresh(request, "collections"))
     try:
+        sp_collections = await fetch_spotify_featured_collections(
+            limit=limit,
+            force_refresh=effective_refresh,
+        )
+        if sp_collections:
+            return {"collections": sp_collections, "source": "spotify"}
         collections = await fetch_home_collections(limit=limit, force_refresh=effective_refresh)
-        return {"collections": collections}
+        return {"collections": collections, "source": "youtube_fallback"}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Collections failed: {exc}") from exc
 
@@ -1319,11 +1347,51 @@ async def api_home_collections(
 @protected_router.get("/collections/{playlist_id}")
 async def api_collection_detail(playlist_id: str) -> dict:
     try:
+        if playlist_id.startswith("sp_"):
+            return await fetch_spotify_collection_detail(playlist_id)
         return await fetch_collection_detail(playlist_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Collection detail failed: {exc}") from exc
+
+
+@protected_router.post("/stream/resolve")
+async def api_stream_resolve(
+    request: Request,
+    body: ResolveSpotifyTrackBody,
+) -> dict:
+    """Maps a Spotify track to YouTube video_id (permanent SQLite cache) and optionally returns direct stream info."""
+    yt_vid = await resolve_spotify_track_to_youtube(
+        spotify_track_id=body.spotify_track_id,
+        title=body.title,
+        artist=body.artist,
+        duration=body.duration,
+    )
+    if not yt_vid:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bản phát phù hợp trên YouTube")
+
+    norm_quality = "saver" if (body.quality or "").lower() == "saver" else "high"
+    stream_url = None
+    content_type = "audio/mp4"
+    expires_at = None
+    try:
+        info = await get_audio_stream_info(yt_vid, quality=norm_quality)
+        if info and info.get("url"):
+            stream_url = info["url"]
+            content_type = info.get("content_type") or "audio/mp4"
+            expires_at = info.get("expires_at")
+    except Exception:
+        pass
+
+    return {
+        "spotify_track_id": body.spotify_track_id,
+        "youtube_video_id": yt_vid,
+        "videoID": yt_vid,
+        "stream_url": stream_url,
+        "content_type": content_type,
+        "expires_at": expires_at,
+    }
 
 
 @protected_router.get("/radio/{video_id}")

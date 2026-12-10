@@ -159,6 +159,15 @@ class PersistentSQLiteCache:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_stream_raw_vid ON stream_cache(raw_video_id)"
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS spotify_youtube_map (
+                    spotify_track_id TEXT PRIMARY KEY,
+                    youtube_video_id TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
             conn.commit()
             self._conn = conn
         return self._conn
@@ -346,6 +355,42 @@ class PersistentSQLiteCache:
                 conn.commit()
             except Exception as exc:
                 logger.debug("SQLite delete_stream_cache error: %s", exc)
+
+    def get_spotify_youtube_id(self, spotify_track_id: str) -> Optional[str]:
+        if not spotify_track_id:
+            return None
+        with self._lock:
+            try:
+                conn = self._get_conn()
+                row = conn.execute(
+                    "SELECT youtube_video_id FROM spotify_youtube_map WHERE spotify_track_id = ?",
+                    (spotify_track_id,),
+                ).fetchone()
+                return str(row[0]) if row and row[0] else None
+            except Exception as exc:
+                logger.debug("SQLite get_spotify_youtube_id error: %s", exc)
+                return None
+
+    def set_spotify_youtube_id(self, spotify_track_id: str, youtube_video_id: str) -> None:
+        if not spotify_track_id or not youtube_video_id:
+            return
+        now = time.time()
+        with self._lock:
+            try:
+                conn = self._get_conn()
+                conn.execute(
+                    """
+                    INSERT INTO spotify_youtube_map (spotify_track_id, youtube_video_id, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(spotify_track_id) DO UPDATE SET
+                        youtube_video_id = excluded.youtube_video_id,
+                        updated_at = excluded.updated_at
+                    """,
+                    (spotify_track_id, youtube_video_id, now),
+                )
+                conn.commit()
+            except Exception as exc:
+                logger.debug("SQLite set_spotify_youtube_id error: %s", exc)
 
     def cleanup_expired(self) -> None:
         now = time.time()

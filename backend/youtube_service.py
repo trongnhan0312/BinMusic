@@ -2594,9 +2594,10 @@ async def _fetch_initial_home_uncached(
     cookie_expired = False
     recommendation_source = "youtube_vn_popular"
 
+    has_personalized_yt_feed = False
     if active_oauth:
-        # 1. Build personalized YouTube Home -> Music feed directly from user's YouTube account
-        #    (Likes + Subscriptions + www.youtube.com RD Mix — NEVER music.youtube.com)
+        # 1. Build personalized YouTube Home -> Music feed strictly from user's YouTube account
+        #    (Likes + Subscriptions + www.youtube.com RD Mix — no genre filtering, no generic VN charts)
         try:
             yt_user_feed = await build_youtube_user_music_feed(
                 access_token=active_oauth,
@@ -2605,6 +2606,7 @@ async def _fetch_initial_home_uncached(
             )
             if yt_user_feed and yt_user_feed.get("section"):
                 personalized = True
+                has_personalized_yt_feed = True
                 recommendation_source = yt_user_feed.get(
                     "recommendation_source", "youtube_account_music"
                 )
@@ -2615,7 +2617,6 @@ async def _fetch_initial_home_uncached(
         # 2. Supplement with user's personal YouTube playlists (if any)
         try:
             user_sections = await fetch_oauth_user_sections(active_oauth)
-            personalized = True
             if user_sections:
                 pl_only = [s for s in user_sections if s.get("id") == "oauth-playlists"]
                 if pl_only:
@@ -2623,14 +2624,12 @@ async def _fetch_initial_home_uncached(
         except Exception:
             pass
 
-    # If not logged in or brand-new YouTube account with no personalized recommendations yet,
-    # fall back to clean Vietnamese YouTube Music videos (never mixed Top 100/Top 20 charts)
-    if not personalized or len(merged) < 2:
-        max_pages = 2 if not personalized else 1
-        for page_idx in range(max_pages):
+    # Only fall back to Vietnam YouTube Music when user is NOT logged in or has a brand-new empty YouTube account
+    if not has_personalized_yt_feed:
+        for page_idx in range(2):
             try:
                 page = await fetch_home_page(
-                    mode="video" if personalized else mode,
+                    mode=mode,
                     continuation=None if page_idx == 0 else token,
                     cookie_header=norm_cookie,
                     oauth_token=active_oauth,
@@ -2644,8 +2643,8 @@ async def _fetch_initial_home_uncached(
             if not token or len(merged) >= 6:
                 break
 
-    # Guest / sparse fallback
-    if len(merged) < 3:
+    # Guest / sparse fallback (only when no personalized account feed was built)
+    if not has_personalized_yt_feed and len(merged) < 3:
         if mode == "music":
             try:
                 explore = await post_innertube(
@@ -3895,6 +3894,86 @@ async def fetch_home_collections(limit: int = 12, force_refresh: bool = False) -
 
     result = await _collections_sf.do("vn_collections", _load)
     return result[:limit]
+
+
+_spotify_resolve_cache: TTLCache[str] = TTLCache(max_entries=1000)
+_spotify_resolve_sf = SingleFlight()
+
+
+async def resolve_spotify_track_to_youtube(
+    spotify_track_id: str,
+    title: str,
+    artist: str = "",
+    duration: float = 0.0,
+) -> Optional[str]:
+    """
+    Maps a Spotify track to the closest matching YouTube video_id via InnerTube search.
+    Persists mapping permanently in SQLite so repeat plays resolve in 0ms.
+    """
+    sp_id = (spotify_track_id or "").strip()
+    if sp_id.startswith("sp_"):
+        sp_id = sp_id[3:]
+    if not sp_id:
+        return None
+
+    # Layer 1: RAM cache
+    mem = _spotify_resolve_cache.get(sp_id)
+    if mem:
+        return mem
+
+    # Layer 2: Permanent SQLite cache
+    persisted = await asyncio.to_thread(persistent_cache.get_spotify_youtube_id, sp_id)
+    if persisted:
+        _spotify_resolve_cache.set(sp_id, persisted, 24 * 60 * 60)
+        return persisted
+
+    async def _resolve() -> Optional[str]:
+        query = f"{title} {artist} audio".strip()
+        try:
+            candidates = await search_youtube(query)
+        except Exception:
+            candidates = []
+        if not candidates and artist:
+            try:
+                candidates = await search_youtube(f"{title} {artist}".strip())
+            except Exception:
+                candidates = []
+        if not candidates:
+            return None
+
+        target_dur = float(duration or 0.0)
+        best_vid: Optional[str] = None
+        best_score = -1e9
+
+        for idx, cand in enumerate(candidates[:8]):
+            vid = validate_video_id(cand.get("videoID"))
+            if not vid:
+                continue
+            cand_dur = float(cand.get("duration") or 0.0)
+            if 0 < cand_dur < 45:
+                continue
+            score = 10.0 - idx * 1.2
+            if target_dur > 20 and cand_dur > 20:
+                diff = abs(cand_dur - target_dur)
+                if diff <= 5:
+                    score += 8.0
+                elif diff <= 15:
+                    score += 4.0
+                elif diff > 60:
+                    score -= 6.0
+            cand_title = str(cand.get("title") or "").lower()
+            if any(k in cand_title for k in ("official audio", "audio", "lyrics", "official mv")):
+                score += 2.0
+            if score > best_score:
+                best_score = score
+                best_vid = vid
+
+        if best_vid:
+            _spotify_resolve_cache.set(sp_id, best_vid, 24 * 60 * 60)
+            await asyncio.to_thread(persistent_cache.set_spotify_youtube_id, sp_id, best_vid)
+        return best_vid
+
+    return await _spotify_resolve_sf.do(sp_id, _resolve)
 
 
 async def fetch_collection_detail(playlist_id: str) -> dict:

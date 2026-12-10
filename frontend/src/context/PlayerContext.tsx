@@ -18,6 +18,7 @@ import {
   prefetchBatchDirectStreams,
   recordPickedTrack,
   resolveDirectAudioStream,
+  resolveSpotifyTrackToYouTube,
   sendDeviceHeartbeat,
   sendDeviceOfflineBeacon,
 } from '../services/api';
@@ -983,20 +984,45 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const prefetchUpcoming = useCallback(
     (list: Track[], activeIdx: number) => {
       cancelScheduledPrefetch();
-      const upcomingIds: string[] = [];
+      const upcomingYtIds: string[] = [];
+      const upcomingSpotifyTracks: Array<{ index: number; track: Track }> = [];
       for (let offset = 1; offset <= 2; offset++) {
-        const item = list[activeIdx + offset];
-        if (item?.videoID && !upcomingIds.includes(item.videoID)) {
-          upcomingIds.push(item.videoID);
+        const targetIdx = activeIdx + offset;
+        const item = list[targetIdx];
+        if (!item?.videoID) continue;
+        if (item.videoID.startsWith('sp_') || item.needsResolve) {
+          upcomingSpotifyTracks.push({ index: targetIdx, track: item });
+        } else if (!upcomingYtIds.includes(item.videoID)) {
+          upcomingYtIds.push(item.videoID);
         }
       }
-      if (!upcomingIds.length) return;
+      if (!upcomingYtIds.length && !upcomingSpotifyTracks.length) return;
       const activeQuality = audioQualityRef.current;
-      // Wait 5s of stable playback before prefetching the next 2 tracks (prevents wasted work while browsing)
+      // Wait 5s of stable playback before prefetching the next 2 tracks (supports Spotify -> YouTube auto-resolve!)
       nextPrefetchTimerRef.current = window.setTimeout(() => {
         nextPrefetchTimerRef.current = null;
         if (!shouldPlayRef.current || isPlayingAdRef.current) return;
-        void prefetchBatchDirectStreams(upcomingIds, activeQuality);
+        if (upcomingYtIds.length) {
+          void prefetchBatchDirectStreams(upcomingYtIds, activeQuality);
+        }
+        for (const { index: spIdx, track: spTrack } of upcomingSpotifyTracks) {
+          resolveSpotifyTrackToYouTube(spTrack, activeQuality)
+            .then((resolved) => {
+              if (!resolved?.youtube_video_id) return;
+              const ytId = resolved.youtube_video_id;
+              const updatedQueue = [...queueRef.current];
+              if (updatedQueue[spIdx] && updatedQueue[spIdx].videoID === spTrack.videoID) {
+                updatedQueue[spIdx] = {
+                  ...updatedQueue[spIdx],
+                  videoID: ytId,
+                  needsResolve: false,
+                };
+                queueRef.current = updatedQueue;
+                setQueue(updatedQueue);
+              }
+            })
+            .catch(() => {});
+        }
       }, 5000);
     },
     [cancelScheduledPrefetch]
@@ -1476,6 +1502,42 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const executeStreamLoad = () => {
         if (playRequestIdRef.current !== reqId) return;
+
+        // If this is an unresolved Spotify track (sp_...), transparently map it to YouTube first
+        if (track.videoID.startsWith('sp_') || track.needsResolve) {
+          const resolveController = new AbortController();
+          activeStreamAbortRef.current = resolveController;
+          resolveSpotifyTrackToYouTube(track, audioQualityRef.current, resolveController.signal)
+            .then((resolved) => {
+              if (playRequestIdRef.current !== reqId || resolveController.signal.aborted) return;
+              if (!resolved?.youtube_video_id) {
+                isBufferingRef.current = false;
+                setIsBuffering(false);
+                setIsLoading(false);
+                setIsPlaying(false);
+                setErrorMessage('Không tìm thấy bản phát phù hợp trên YouTube cho bài hát này.');
+                return;
+              }
+              const ytId = resolved.youtube_video_id;
+              const patchedTrack: Track = { ...track, videoID: ytId, needsResolve: false };
+              const updatedQueue = [...queueRef.current];
+              if (updatedQueue[idx] && updatedQueue[idx].videoID === track.videoID) {
+                updatedQueue[idx] = patchedTrack;
+                queueRef.current = updatedQueue;
+                setQueue(updatedQueue);
+              }
+              // Re-dispatch immediately with resolved YouTube videoID (stream_url is already warmed in cache!)
+              playTrackAt(idx, updatedQueue, forceCacheBust, resumeSeconds, 0, true);
+            })
+            .catch(() => {
+              if (playRequestIdRef.current !== reqId) return;
+              isBufferingRef.current = false;
+              setIsBuffering(false);
+              setIsLoading(false);
+              setIsPlaying(false);
+            });
+          return;
+        }
 
         if (!forceCacheBust && hasOfflineTrackSync(track.videoID)) {
           getOfflineBlobUrl(track.videoID)

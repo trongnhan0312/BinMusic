@@ -1120,6 +1120,77 @@ export async function fetchTrackLyrics(
   return lyrics;
 }
 
+export interface SpotifyResolveResult {
+  spotify_track_id: string;
+  youtube_video_id: string;
+  videoID: string;
+  stream_url?: string | null;
+  content_type?: string | null;
+  expires_at?: number | null;
+}
+
+const _spotifyResolveMem = new Map<string, string>();
+
+/**
+ * Resolves a Spotify track (sp_...) to its matched YouTube video_id via POST /api/stream/resolve.
+ * Automatically warms _directStreamCache if the backend returns stream_url in the same round-trip.
+ */
+export async function resolveSpotifyTrackToYouTube(
+  track: Track,
+  quality: AudioQuality = 'high',
+  signal?: AbortSignal
+): Promise<SpotifyResolveResult | null> {
+  const spId =
+    track.spotifyTrackId ||
+    (track.videoID.startsWith('sp_') ? track.videoID.slice(3) : '');
+  if (!spId) return null;
+
+  const memYtId = _spotifyResolveMem.get(spId);
+  if (memYtId) {
+    return {
+      spotify_track_id: spId,
+      youtube_video_id: memYtId,
+      videoID: memYtId,
+    };
+  }
+
+  try {
+    const res = await fetchJson<SpotifyResolveResult>('/stream/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        spotify_track_id: spId,
+        title: track.title,
+        artist: track.channelName,
+        duration: track.duration || 0,
+        quality,
+      }),
+      signal,
+    });
+    if (res?.youtube_video_id) {
+      _spotifyResolveMem.set(spId, res.youtube_video_id);
+      if (res.stream_url) {
+        const expMs = res.expires_at ? res.expires_at * 1000 : Date.now() + 90 * 60 * 1000;
+        _directStreamCache.set(`${res.youtube_video_id}_${quality}`, {
+          info: {
+            stream_url: res.stream_url,
+            duration: track.duration || 0,
+            title: track.title,
+            channelName: track.channelName,
+            thumbnailURL: track.thumbnailURL,
+            mimeType: res.content_type || 'audio/mp4',
+          },
+          expiresAt: expMs,
+        });
+      }
+      return res;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export interface SponsorBlockSegment {
   start: number;
   end: number;
