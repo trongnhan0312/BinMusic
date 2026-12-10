@@ -262,6 +262,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setTransitionModeState('off');
         setStoredTransitionMode('off');
       }
+      webAudioEngine.setAutoMixEnabled(false);
+      if (webAudioEngine.isAttached()) {
+        void webAudioEngine.rebuildAudioEngine({
+          attachWebAudio: false,
+          reason: 'free-tier-downgrade',
+        });
+      }
       if (sponsorBlockEnabledRef.current) {
         sponsorBlockEnabledRef.current = false;
         setSponsorBlockEnabledState(false);
@@ -273,6 +280,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         nextDeckSponsorTimelineRef.current = null;
         skippedSegmentIdsRef.current.clear();
       }
+    } else {
+      webAudioEngine.setAutoMixEnabled(transitionModeRef.current !== 'off');
     }
     if (crossfadeSecondsRef.current > maxCrossfadeSeconds) {
       const capped = Math.max(1, maxCrossfadeSeconds);
@@ -657,6 +666,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [applyDeckGain, cancelMidSkipRaf]
   );
 
+  const isWebAudioAutoMixRequired = useCallback((): boolean => {
+    return canUseAutoMixRef.current && transitionModeRef.current !== 'off';
+  }, []);
+
   const setTransitionMode = useCallback(
     (mode: TransitionMode) => {
       if (mode === 'automix' && !canUseAutoMixRef.current) {
@@ -668,10 +681,33 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       transitionModeRef.current = mode;
       setTransitionModeState(mode);
       setStoredTransitionMode(mode);
+      const needsWebAudio = canUseAutoMixRef.current && mode !== 'off';
+      webAudioEngine.setAutoMixEnabled(needsWebAudio);
       if (mode === 'off') {
         crossfadeIncomingRef.current = false;
         stopAndResetNextDeck();
         applyOutputGain(1);
+        if (webAudioEngine.isAttached()) {
+          void webAudioEngine.rebuildAudioEngine({
+            attachWebAudio: false,
+            reason: 'automix-disabled',
+          });
+        }
+      } else if (needsWebAudio && !webAudioEngine.isAttached()) {
+        // Only attach immediately if no direct non-CORS stream is currently playing;
+        // otherwise WebAudio attaches seamlessly on the next CORS-ready track load.
+        const curAudio = audioRef.current;
+        const hasActiveDirectNonCors =
+          Boolean(curAudio?.getAttribute('src')) &&
+          activeStreamModeRef.current === 'direct' &&
+          curAudio?.getAttribute('crossorigin') !== 'anonymous';
+        if (!hasActiveDirectNonCors && deckARef.current && deckBRef.current && !corsDisabledRef.current) {
+          const ok = webAudioEngine.ensureGraph(deckARef.current, deckBRef.current);
+          if (ok) {
+            audioCtxRef.current = webAudioEngine.getContext();
+            analyserRef.current = webAudioEngine.getAnalyser();
+          }
+        }
       }
     },
     [applyOutputGain, openUpgradeModal, stopAndResetNextDeck]
@@ -721,6 +757,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }
 
   const ensureWebAudioGraph = useCallback((): boolean => {
+    const needsWebAudio = isWebAudioAutoMixRequired();
+    webAudioEngine.setAutoMixEnabled(needsWebAudio);
+    if (!needsWebAudio) {
+      audioCtxRef.current = webAudioEngine.getContext();
+      analyserRef.current = webAudioEngine.getAnalyser();
+      return false;
+    }
     const deckA = deckARef.current;
     const deckB = deckBRef.current;
     if (!deckA || !deckB || corsDisabledRef.current) return false;
@@ -730,15 +773,20 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       analyserRef.current = webAudioEngine.getAnalyser();
     }
     return ok;
-  }, []);
+  }, [isWebAudioAutoMixRequired]);
 
   const getAnalyserNode = useCallback((): AnalyserNode | null => {
+    if (!isWebAudioAutoMixRequired()) {
+      return null;
+    }
     if (!webAudioEngine.isAttached()) {
       ensureWebAudioGraph();
     }
-    webAudioEngine.resumeContext();
+    if (webAudioEngine.isAttached()) {
+      void webAudioEngine.resumeContext();
+    }
     return webAudioEngine.getAnalyser();
-  }, [ensureWebAudioGraph]);
+  }, [ensureWebAudioGraph, isWebAudioAutoMixRequired]);
 
   // Mutable refs for event handlers so audio callbacks never read stale closures
   const queueRef = useRef<Track[]>(queue);
@@ -1472,7 +1520,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const startDirectOrProxyFallback = () => {
         const activeQuality = audioQualityRef.current;
         const streamKey = `${track.videoID}_${activeQuality}`;
-        const requireCors = webAudioEngine.isAttached() || !corsDisabledRef.current;
+        const requireCors =
+          webAudioEngine.isAttached() ||
+          (isWebAudioAutoMixRequired() && !corsDisabledRef.current);
         const mustUseProxy = directFailedKeysRef.current.has(streamKey);
 
         if (mustUseProxy) {
@@ -2765,7 +2815,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               const upcomingDur = upcomingTrack.duration || 0;
               const upcomingQuality = audioQualityRef.current;
               const upcomingKey = `${upcomingId}_${upcomingQuality}`;
-              const requireCors = webAudioEngine.isAttached() || !corsDisabledRef.current;
+              const requireCors =
+                webAudioEngine.isAttached() ||
+                (isWebAudioAutoMixRequired() && !corsDisabledRef.current);
 
               const applyNextPreSeekIfReady = () => {
                 if (nextDeckVideoIdRef.current !== upcomingId || nextDeckRef.current !== deck) return;
@@ -3437,8 +3489,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         syncMediaSessionMetadata(queueRef.current[idx]);
       }
       // Only auto-resume on wake if the user actively initiated playback in this session
-      // (never auto-play on cold reload without user gesture, which triggers iOS NotAllowedError)
-      if (shouldPlayRef.current && (audio.paused || !audio.getAttribute('src') || audio.error || audio.readyState === 0)) {
+      // (never auto-play on cold reload without user gesture, and never race active post-call rebuildAudioEngine)
+      if (
+        !webAudioEngine.isRecoveringFromInterruption() &&
+        shouldPlayRef.current &&
+        (audio.paused || !audio.getAttribute('src') || audio.error || audio.readyState === 0)
+      ) {
         mediaActionsRef.current.resume();
       }
     };
@@ -3469,6 +3525,45 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       syncMediaSessionPlaybackState(playing);
     });
 
+    webAudioEngine.setPlaybackStateProvider(() => ({
+      isPlaying: shouldPlayRef.current || Boolean(audioRef.current && !audioRef.current.paused),
+      autoMixEnabled: isWebAudioAutoMixRequired(),
+    }));
+
+    webAudioEngine.setOnBeforeRebuildCallback(() => {
+      cancelFadeRaf();
+      cancelMidSkipRaf();
+      isCrossfadingRef.current = false;
+      nextDeckStartedRef.current = false;
+      nextDeckVideoIdRef.current = null;
+      if (carplayResumeWatchdogRef.current !== null) {
+        window.clearTimeout(carplayResumeWatchdogRef.current);
+        carplayResumeWatchdogRef.current = null;
+      }
+    });
+
+    webAudioEngine.setOnEngineRebuiltCallback((result) => {
+      deckARef.current = result.newDeckA;
+      deckBRef.current = result.newDeckB;
+      audioRef.current = result.newDeckA;
+      nextDeckRef.current = result.newDeckB;
+      audioCtxRef.current = webAudioEngine.getContext();
+      analyserRef.current = webAudioEngine.getAnalyser();
+      isCrossfadingRef.current = false;
+      nextDeckStartedRef.current = false;
+      nextDeckVideoIdRef.current = null;
+      if (result.savedTime > 0) {
+        savedTimeRef.current = result.savedTime;
+        pendingSeekRef.current = result.savedTime;
+      }
+      const curIdx = indexRef.current;
+      if (curIdx !== null && queueRef.current[curIdx]) {
+        syncMediaSessionMetadata(queueRef.current[curIdx]);
+      }
+      bindMediaSessionHandlers();
+      setDeckEpoch((ep) => ep + 1);
+    });
+
     window.addEventListener('online', handleNetworkRecovered);
     window.addEventListener('pagehide', handlePageSuspend);
     window.addEventListener('pageshow', handlePageWake);
@@ -3479,7 +3574,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const unlockAudioCtx = (e: Event) => {
       // Never wake AudioContext / play silent unlock WAV while tapping Voice Mic or during CarPlay HFP cooldown
-      if (webAudioEngine.isVoiceSessionActive() || getVoiceCooldownRemainingMs() > 0) {
+      if (
+        webAudioEngine.isVoiceSessionActive() ||
+        getVoiceCooldownRemainingMs() > 0 ||
+        webAudioEngine.isRecoveringFromInterruption()
+      ) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -3487,8 +3586,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return;
       }
       unlockPersistentAudioDecks(audioRef.current);
-      ensureWebAudioGraph();
-      void webAudioEngine.resumeContext();
+      if (isWebAudioAutoMixRequired() || webAudioEngine.isAttached()) {
+        ensureWebAudioGraph();
+        void webAudioEngine.resumeContext();
+      }
     };
     window.addEventListener('pointerdown', unlockAudioCtx, { passive: true });
     window.addEventListener('touchstart', unlockAudioCtx, { passive: true });
@@ -3499,6 +3600,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       clearSkipDebounceTimer();
       clearStallAndRetryTimers();
       webAudioEngine.setPlaybackSyncCallback(null);
+      webAudioEngine.setPlaybackStateProvider(null);
+      webAudioEngine.setOnBeforeRebuildCallback(null);
+      webAudioEngine.setOnEngineRebuiltCallback(null);
       window.removeEventListener('pointerdown', unlockAudioCtx);
       window.removeEventListener('touchstart', unlockAudioCtx);
       audio.removeEventListener('timeupdate', onTimeUpdate);
