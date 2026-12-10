@@ -24,6 +24,7 @@ import {
 import { useEntitlement } from '../context/EntitlementContext';
 import { useOffline } from '../context/OfflineContext';
 import { usePlayer, usePlayerProgress } from '../context/PlayerContext';
+import { webAudioEngine } from '../store/playerStore';
 import { Track } from '../types/music';
 import {
   ArtworkColorPalette,
@@ -325,8 +326,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
       let hasLiveAudio = false;
 
       if (analyser && freqData) {
-        if (analyser.context.state === 'suspended') {
-          (analyser.context as AudioContext).resume?.().catch(() => {});
+        if (analyser.context.state !== 'running') {
+          void webAudioEngine.resumeContext();
         }
         analyser.getByteFrequencyData(freqData);
 

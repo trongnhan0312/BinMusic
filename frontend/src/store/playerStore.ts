@@ -271,10 +271,19 @@ class WebAudioAutoMixEngine {
   private keepAliveGain: GainNode | null = null;
   private timeDomainBuf: Float32Array<ArrayBuffer> | null = null;
   private attached = false;
+  private deckA: HTMLAudioElement | null = null;
+  private deckB: HTMLAudioElement | null = null;
   private activeDeck: HTMLAudioElement | null = null;
   private playbackIntentActive = false;
   private voiceSessionActive = false;
-  private visibilityListenerBound = false;
+  private crossfadingActive = false;
+  private wasInterrupted = false;
+  private interruptionRecoveryToken = 0;
+  private interruptionRecoveryTimer: number | null = null;
+  private isRebindingCoreAudio = false;
+  private deckListenersBound = false;
+  private lifecycleListenersBound = false;
+  private onPlaybackSyncCallback: ((playing: boolean) => void) | null = null;
 
   isAttached(): boolean {
     return this.attached && this.ctx !== null;
@@ -300,17 +309,197 @@ class WebAudioAutoMixEngine {
     this.playbackIntentActive = active;
   }
 
+  setCrossfading(active: boolean): void {
+    this.crossfadingActive = active;
+  }
+
+  isCrossfading(): boolean {
+    return this.crossfadingActive;
+  }
+
+  isRebindingOutput(): boolean {
+    return this.isRebindingCoreAudio;
+  }
+
+  isRecoveringFromInterruption(): boolean {
+    return this.wasInterrupted || this.interruptionRecoveryTimer !== null;
+  }
+
+  setPlaybackSyncCallback(cb: ((playing: boolean) => void) | null): void {
+    this.onPlaybackSyncCallback = cb;
+  }
+
   setVoiceSessionActive(active: boolean): void {
     this.voiceSessionActive = active;
   }
 
+  isVoiceSessionActive(): boolean {
+    return this.voiceSessionActive;
+  }
+
+  /**
+   * Hard-sets active deck GainNode = 1.0, inactive deck GainNode = 0, highpass = 20Hz,
+   * and unmutes activeDeck with volume = 1.0 whenever not in an active AutoMix crossfade.
+   */
+  enforceStandardDeckGains(activeDeckOverride?: HTMLAudioElement | null): void {
+    if (this.crossfadingActive || !this.ctx) return;
+    const active = activeDeckOverride ?? this.activeDeck ?? this.deckA;
+    if (!active) return;
+    const inactive =
+      active === this.deckA ? this.deckB : active === this.deckB ? this.deckA : null;
+
+    const now = this.ctx.currentTime;
+    const activeChain = this.chains.get(active);
+    if (activeChain) {
+      try {
+        activeChain.highpass.frequency.cancelScheduledValues(now);
+        activeChain.highpass.frequency.setValueAtTime(20, now);
+        activeChain.gain.gain.cancelScheduledValues(now);
+        activeChain.gain.gain.setValueAtTime(1.0, now);
+      } catch {
+        // ignore
+      }
+    }
+    if (inactive) {
+      const inactiveChain = this.chains.get(inactive);
+      if (inactiveChain) {
+        try {
+          inactiveChain.highpass.frequency.cancelScheduledValues(now);
+          inactiveChain.highpass.frequency.setValueAtTime(20, now);
+          inactiveChain.gain.gain.cancelScheduledValues(now);
+          inactiveChain.gain.gain.setValueAtTime(0, now);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    try {
+      active.muted = false;
+      active.volume = 1.0;
+    } catch {
+      // ignore hardware volume lock on iOS
+    }
+  }
+
+  /**
+   * Resumes AudioContext with up to `maxRetries` retries spaced `retryDelayMs` apart
+   * when iOS CarPlay / Bluetooth is transitioning back from an OS interruption.
+   */
+  private async resumeContextWithRetry(
+    token: number,
+    maxRetries = 3,
+    retryDelayMs = 400
+  ): Promise<boolean> {
+    if (!this.ctx) return false;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (token !== this.interruptionRecoveryToken || this.voiceSessionActive || !this.ctx) {
+        return false;
+      }
+      if ((this.ctx.state as string) === 'running') {
+        return true;
+      }
+      try {
+        await this.ctx.resume();
+      } catch {
+        // retry on next step
+      }
+      if ((this.ctx.state as string) === 'running') {
+        return true;
+      }
+      if (attempt < maxRetries) {
+        await new Promise<void>((resolve) => {
+          window.setTimeout(resolve, retryDelayMs);
+        });
+      }
+    }
+    return Boolean(this.ctx && (this.ctx.state as string) === 'running');
+  }
+
+  /**
+   * Post-call iOS Safari & CarPlay AudioContext interruption recovery:
+   * 1. Clears wasInterrupted flag.
+   * 2. Waits 450ms for CarPlay Bluetooth HFP (phone call) -> A2DP (music) route switch.
+   * 3. Resumes AudioContext (retrying up to 3 times spaced 400ms apart).
+   * 4. Rebinds CoreAudio MediaElementAudioSourceNode via a 1-tick pause -> seek -> play
+   *    if activeDeck is playing silently (timeline advancing without audible output).
+   */
+  async recoverFromInterruption(): Promise<void> {
+    if (!this.wasInterrupted || !this.ctx) return;
+    if (this.voiceSessionActive || getVoiceCooldownRemainingMs() > 0) return;
+
+    this.wasInterrupted = false;
+    const token = ++this.interruptionRecoveryToken;
+    if (this.interruptionRecoveryTimer !== null) {
+      window.clearTimeout(this.interruptionRecoveryTimer);
+      this.interruptionRecoveryTimer = null;
+    }
+
+    // Wait 450ms for CarPlay / Bluetooth to switch from HFP (call) back to A2DP (stereo music)
+    await new Promise<void>((resolve) => {
+      this.interruptionRecoveryTimer = window.setTimeout(() => {
+        this.interruptionRecoveryTimer = null;
+        resolve();
+      }, 450);
+    });
+
+    if (token !== this.interruptionRecoveryToken || this.voiceSessionActive || !this.ctx) return;
+
+    setBrowserAudioSessionType('playback');
+    await this.resumeContextWithRetry(token, 3, 400);
+
+    if (token !== this.interruptionRecoveryToken || this.voiceSessionActive || !this.ctx) return;
+
+    if (!this.crossfadingActive) {
+      this.enforceStandardDeckGains(this.activeDeck);
+    }
+
+    // CoreAudio rebind: if activeDeck timeline is running after the call, pause/seek/play in 1 tick
+    // so iOS Safari reattaches MediaElementAudioSourceNode to the car speakers even while locked.
+    const active = this.activeDeck;
+    if (active && !active.paused && (active.getAttribute('src') || active.currentSrc)) {
+      this.isRebindingCoreAudio = true;
+      try {
+        const resumeTime = Number.isFinite(active.currentTime) ? active.currentTime : 0;
+        active.pause();
+        if (resumeTime > 0) {
+          try {
+            active.currentTime = resumeTime;
+          } catch {
+            // ignore seek edge errors
+          }
+        }
+        await active.play();
+        if (!this.crossfadingActive) {
+          this.enforceStandardDeckGains(active);
+        }
+        this.playbackIntentActive = true;
+        this.startKeepAlive();
+        if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+          try {
+            navigator.mediaSession.playbackState = 'playing';
+          } catch {
+            // ignore
+          }
+        }
+        this.onPlaybackSyncCallback?.(true);
+      } catch {
+        // ignore if paused externally or autoplay blocked
+      } finally {
+        this.isRebindingCoreAudio = false;
+      }
+    }
+  }
+
   ensureGraph(deckA: HTMLAudioElement, deckB: HTMLAudioElement): boolean {
+    this.deckA = deckA;
+    this.deckB = deckB;
     if (!this.activeDeck) {
       this.activeDeck = deckA;
     }
     if (this.attached && this.ctx) {
       if ((this.ctx.state as string) === 'suspended' || (this.ctx.state as string) === 'interrupted') {
-        if (!this.voiceSessionActive) {
+        if (!this.voiceSessionActive && getVoiceCooldownRemainingMs() === 0) {
           this.ctx.resume().catch(() => {});
         }
       }
@@ -357,13 +546,32 @@ class WebAudioAutoMixEngine {
       attachDeck(deckA, 1);
       attachDeck(deckB, 0);
 
-      // Auto-recover whenever iOS interrupts or suspends the AudioContext (calls, Siri, mic, route change)
+      this.ctx = ctx;
+      this.analyser = analyser;
+      this.timeDomainBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+      this.attached = true;
+
+      // Dedicated iOS Safari & CarPlay 'interrupted' state handler (phone calls, Siri, route change)
       ctx.onstatechange = () => {
         const st = ctx.state as string;
+        if (st === 'interrupted') {
+          if (!this.voiceSessionActive) {
+            this.wasInterrupted = true;
+          }
+          return;
+        }
+
+        // Exited 'interrupted' state -> run full 450ms HFP->A2DP recovery + CoreAudio rebind
+        if (this.wasInterrupted && !this.voiceSessionActive && getVoiceCooldownRemainingMs() === 0) {
+          void this.recoverFromInterruption();
+          return;
+        }
+
         if (
-          (st === 'interrupted' || st === 'suspended') &&
+          st === 'suspended' &&
           this.playbackIntentActive &&
           !this.voiceSessionActive &&
+          getVoiceCooldownRemainingMs() === 0 &&
           typeof document !== 'undefined' &&
           !document.hidden
         ) {
@@ -371,24 +579,93 @@ class WebAudioAutoMixEngine {
         }
       };
 
-      if (!this.visibilityListenerBound && typeof document !== 'undefined') {
-        this.visibilityListenerBound = true;
-        document.addEventListener('visibilitychange', () => {
-          if (!document.hidden && this.ctx && this.playbackIntentActive && !this.voiceSessionActive) {
-            const st = this.ctx.state as string;
-            if (st === 'interrupted' || st === 'suspended') {
-              this.ctx.resume().catch(() => {});
+      // Attach direct 'play' & 'playing' listeners to BOTH deckA and deckB so CarPlay auto-resume
+      // after hanging up a phone call (even with screen locked) immediately wakes AudioContext & gains
+      if (!this.deckListenersBound) {
+        this.deckListenersBound = true;
+        const onDeckAutoPlay = async (deck: HTMLAudioElement) => {
+          if (deck !== this.activeDeck) return;
+          if (this.voiceSessionActive || getVoiceCooldownRemainingMs() > 0) return;
+
+          this.playbackIntentActive = true;
+          this.onPlaybackSyncCallback?.(true);
+          if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+            try {
+              navigator.mediaSession.playbackState = 'playing';
+            } catch {
+              // ignore
             }
           }
-        });
+
+          if (this.isRebindingCoreAudio) return;
+
+          const st = this.ctx ? (this.ctx.state as string) : 'running';
+          if (st === 'interrupted') {
+            this.wasInterrupted = true;
+          }
+          if (this.wasInterrupted) {
+            void this.recoverFromInterruption();
+            return;
+          }
+
+          setBrowserAudioSessionType('playback');
+          if (this.ctx && st !== 'running') {
+            try {
+              await this.ctx.resume();
+            } catch {
+              // ignore
+            }
+          }
+
+          if (!this.crossfadingActive) {
+            this.enforceStandardDeckGains(deck);
+          }
+          this.startKeepAlive();
+        };
+
+        for (const deck of [deckA, deckB]) {
+          deck.addEventListener('play', () => {
+            void onDeckAutoPlay(deck);
+          });
+          deck.addEventListener('playing', () => {
+            void onDeckAutoPlay(deck);
+          });
+        }
       }
 
-      this.ctx = ctx;
-      this.analyser = analyser;
-      this.timeDomainBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
-      this.attached = true;
+      if (!this.lifecycleListenersBound && typeof document !== 'undefined') {
+        this.lifecycleListenersBound = true;
+        const triggerPostCallCheck = () => {
+          if (!this.ctx || this.voiceSessionActive || getVoiceCooldownRemainingMs() > 0) return;
+          if (this.wasInterrupted) {
+            void this.recoverFromInterruption();
+            return;
+          }
+          if (
+            !document.hidden &&
+            this.playbackIntentActive &&
+            ((this.ctx.state as string) === 'interrupted' || (this.ctx.state as string) === 'suspended')
+          ) {
+            this.ctx.resume().catch(() => {});
+          }
+        };
 
-      if ((ctx.state as string) === 'suspended' || (ctx.state as string) === 'interrupted') {
+        document.addEventListener('visibilitychange', () => {
+          if (!document.hidden) {
+            triggerPostCallCheck();
+          }
+        });
+        if (typeof window !== 'undefined') {
+          window.addEventListener('pageshow', triggerPostCallCheck);
+          window.addEventListener('focus', triggerPostCallCheck);
+        }
+      }
+
+      if (
+        !this.voiceSessionActive &&
+        getVoiceCooldownRemainingMs() === 0 &&
+        ((ctx.state as string) === 'suspended' || (ctx.state as string) === 'interrupted')
+      ) {
         ctx.resume().catch(() => {});
       }
       return true;
@@ -397,8 +674,27 @@ class WebAudioAutoMixEngine {
     }
   }
 
-  async resumeContext(): Promise<void> {
+  /**
+   * Cleanly suspends AudioContext before starting SpeechRecognition / mic capture
+   * so WebKit releases its CoreAudio / CarPlay Main Audio render unit before iOS
+   * switches CarPlay to its Voice/HFP input channel.
+   */
+  async suspendContext(): Promise<void> {
     if (!this.ctx) return;
+    if (this.ctx.state === 'running') {
+      try {
+        await this.ctx.suspend();
+      } catch {
+        // ignore suspend errors
+      }
+    }
+  }
+
+  async resumeContext(options?: { force?: boolean }): Promise<void> {
+    if (!this.ctx) return;
+    if (!options?.force && (this.voiceSessionActive || getVoiceCooldownRemainingMs() > 0)) {
+      return;
+    }
     const st = this.ctx.state as string;
     if (st === 'suspended' || st === 'interrupted') {
       try {
@@ -439,8 +735,9 @@ class WebAudioAutoMixEngine {
    * the Web Audio session to sleep between tracks or during lock-screen skips.
    */
   startKeepAlive(): void {
-    if (!this.ctx) return;
-    this.resumeContext();
+    if (!this.ctx || this.voiceSessionActive || !this.playbackIntentActive) return;
+    if (getVoiceCooldownRemainingMs() > 0) return;
+    void this.resumeContext();
     if (this.keepAliveOsc) return;
     try {
       const osc = this.ctx.createOscillator();
@@ -580,32 +877,108 @@ class WebAudioAutoMixEngine {
 export const webAudioEngine = new WebAudioAutoMixEngine();
 
 // ---------------------------------------------------------------------------
-// Voice Search Audio Handoff (iOS HFP/PlayAndRecord -> Stereo A2DP Recovery)
+// iOS Safari Audio Session API (CarPlay Main Audio vs Voice/HFP Routing)
 // ---------------------------------------------------------------------------
+
+export type BrowserAudioSessionType =
+  | 'auto'
+  | 'playback'
+  | 'transient'
+  | 'transient-solo'
+  | 'ambient'
+  | 'play-and-record';
+
+interface NavigatorAudioSessionLike {
+  type: BrowserAudioSessionType;
+  readonly state?: string;
+}
+
+export function setBrowserAudioSessionType(type: BrowserAudioSessionType): void {
+  if (typeof navigator === 'undefined') return;
+  try {
+    const nav = navigator as Navigator & { audioSession?: NavigatorAudioSessionLike };
+    if (nav.audioSession && nav.audioSession.type !== type) {
+      nav.audioSession.type = type;
+    }
+  } catch {
+    // ignore on browsers without W3C Audio Session API
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Voice Search Audio Handoff (iOS CarPlay / HFP -> Stereo Main Audio Recovery)
+// ---------------------------------------------------------------------------
+
+export const VOICE_CARPLAY_COOLDOWN_MS = 600;
+const POST_VOICE_SYNC_PLAY_WINDOW_MS = 15000;
 
 let _wasPlayingBeforeVoice = false;
 let _voiceRestoreToken = 0;
+let _voiceEndedAt = 0;
+let _lastVoiceSessionAt = 0;
+let _voiceRestoreTimer: number | null = null;
+
+function clearVoiceRestoreTimer(): void {
+  if (_voiceRestoreTimer !== null) {
+    window.clearTimeout(_voiceRestoreTimer);
+    _voiceRestoreTimer = null;
+  }
+}
+
+export function markVoiceSessionEnded(): void {
+  const now = Date.now();
+  _voiceEndedAt = now;
+  _lastVoiceSessionAt = now;
+}
+
+/**
+ * Returns remaining milliseconds (0 .. VOICE_CARPLAY_COOLDOWN_MS) while iOS / Apple CarPlay
+ * is still tearing down the Speech/HFP voice channel after SpeechRecognition ended.
+ */
+export function getVoiceCooldownRemainingMs(): number {
+  if (webAudioEngine.isVoiceSessionActive() && _voiceEndedAt === 0) {
+    return VOICE_CARPLAY_COOLDOWN_MS;
+  }
+  if (_voiceEndedAt <= 0) return 0;
+  return Math.max(0, VOICE_CARPLAY_COOLDOWN_MS - (Date.now() - _voiceEndedAt));
+}
+
+/**
+ * True briefly after a voice search so iOS playback prefers a 0ms synchronous stream start
+ * inside the user's tap gesture instead of waiting on an async fetch.
+ */
+export function isRecentPostVoiceWindow(): boolean {
+  return _lastVoiceSessionAt > 0 && Date.now() - _lastVoiceSessionAt < POST_VOICE_SYNC_PLAY_WINDOW_MS;
+}
 
 export function cancelPendingVoiceRestore(): void {
+  if (webAudioEngine.isVoiceSessionActive() && _voiceEndedAt === 0) {
+    markVoiceSessionEnded();
+  }
   _voiceRestoreToken += 1;
+  clearVoiceRestoreTimer();
   _wasPlayingBeforeVoice = false;
   webAudioEngine.setVoiceSessionActive(false);
 }
 
 /**
  * Call immediately BEFORE starting SpeechRecognition / getUserMedia.
- * Saves current playback state and pauses the active deck cleanly so iOS does not
- * force the running <audio> stream into muffled 16kHz HFP voice-call mode.
+ * Cleanly pauses the active deck, stops keep-alive oscillator, suspends AudioContext,
+ * and yields navigator.audioSession to 'auto' so SFSpeechRecognizer does not collide
+ * with a running CoreAudio / CarPlay Main Audio render unit.
  */
 export function prepareAudioForVoiceSearch(
   activeDeck: HTMLAudioElement | null,
   isCurrentlyPlaying: boolean
 ): boolean {
   _voiceRestoreToken += 1;
+  clearVoiceRestoreTimer();
+  _voiceEndedAt = 0;
   const deck = activeDeck ?? webAudioEngine.getActiveDeck();
   const wasPlaying = Boolean(isCurrentlyPlaying || (deck && !deck.paused));
   _wasPlayingBeforeVoice = wasPlaying;
   webAudioEngine.setVoiceSessionActive(true);
+  webAudioEngine.setPlaybackActive(false);
   webAudioEngine.stopKeepAlive();
 
   if (deck && !deck.paused) {
@@ -615,36 +988,61 @@ export function prepareAudioForVoiceSearch(
       // ignore
     }
   }
+
+  // Suspend AudioContext BEFORE SpeechRecognition claims CarPlay's Speech/HFP channel
+  void webAudioEngine.suspendContext();
+  // Release 'playback' lock so iOS SFSpeechRecognizer enters Voice/Mic without category clash
+  setBrowserAudioSessionType('auto');
   return wasPlaying;
 }
 
+export interface RestoreAudioAfterVoiceOptions {
+  /**
+   * Only resume previous music when voice search was canceled / failed / empty.
+   * When voice search succeeded with a query, stay cleanly paused while user picks a result
+   * so background resume never races or collides with tapping a track on Apple CarPlay.
+   */
+  shouldResumePrevious?: boolean;
+  activeDeck?: HTMLAudioElement | null;
+  onResume?: () => void;
+}
+
 /**
- * Call AFTER the microphone / SpeechRecognition session has completely stopped.
- * Waits 400ms for iOS to switch audio routing from HFP/PlayAndRecord back to Stereo A2DP,
- * resumes suspended/interrupted AudioContext, smoothly restores GainNode to 1.0,
- * and resumes playback if music was playing beforehand (or if auto-playing a new track).
+ * Call AFTER SpeechRecognition has actually ended (onend / fallback).
+ * Keeps voiceSessionActive locked throughout the CarPlay HFP teardown window (~600ms),
+ * then explicitly restores navigator.audioSession.type = 'playback' (CarPlay Main Audio),
+ * smoothly resets deck gain to 1.0, and optionally resumes previous playback if canceled/failed.
  */
 export async function restoreAudioAfterVoice(
-  shouldAutoPlayNewTrack = false,
-  activeDeck?: HTMLAudioElement | null,
-  onResume?: () => void
+  options?: RestoreAudioAfterVoiceOptions
 ): Promise<void> {
   const token = ++_voiceRestoreToken;
-  const shouldResume = Boolean(shouldAutoPlayNewTrack || _wasPlayingBeforeVoice);
+  clearVoiceRestoreTimer();
+  const shouldResume = Boolean(options?.shouldResumePrevious && _wasPlayingBeforeVoice);
   _wasPlayingBeforeVoice = false;
-  webAudioEngine.setVoiceSessionActive(false);
 
-  // Wait 400ms for iOS / Bluetooth / CarPlay to exit PlayAndRecord (HFP 16kHz) -> Stereo A2DP
+  if (_voiceEndedAt === 0) {
+    markVoiceSessionEnded();
+  }
+
+  const waitMs = Math.max(VOICE_CARPLAY_COOLDOWN_MS, getVoiceCooldownRemainingMs());
+
+  // Wait for iOS / Apple CarPlay to cleanly close Speech/HFP before re-entering Playback
   await new Promise<void>((resolve) => {
-    window.setTimeout(resolve, 400);
+    _voiceRestoreTimer = window.setTimeout(() => {
+      _voiceRestoreTimer = null;
+      resolve();
+    }, waitMs);
   });
 
-  // Abort if user already started a new track or reopened voice search during the 400ms window
+  // Abort if user already tapped a new track or reopened voice search during cooldown
   if (token !== _voiceRestoreToken) return;
 
-  const deck = activeDeck ?? webAudioEngine.getActiveDeck();
-  await webAudioEngine.resumeContext();
+  // Explicitly transition iOS AVAudioSession back to AVAudioSessionCategoryPlayback (CarPlay Main Audio)
+  setBrowserAudioSessionType('playback');
+  webAudioEngine.setVoiceSessionActive(false);
 
+  const deck = options?.activeDeck ?? webAudioEngine.getActiveDeck();
   if (deck) {
     webAudioEngine.restoreDeckGainSmooth(deck, 1.0, 0.08);
     try {
@@ -658,13 +1056,15 @@ export async function restoreAudioAfterVoice(
   }
 
   if (shouldResume) {
+    await webAudioEngine.resumeContext({ force: true });
+    if (token !== _voiceRestoreToken) return;
     webAudioEngine.setPlaybackActive(true);
-    webAudioEngine.startKeepAlive();
-    if (onResume) {
-      onResume();
+    if (options?.onResume) {
+      options.onResume();
     } else if (deck && deck.getAttribute('src')) {
       try {
         await deck.play();
+        webAudioEngine.startKeepAlive();
       } catch {
         // ignore autoplay rejection if gesture expired
       }
@@ -824,10 +1224,13 @@ export function resetAudioElement(
   if (!audio) return;
   try {
     audio.pause();
-    audio.src = '';
-    audio.removeAttribute('src');
+    const hadSrc = Boolean(audio.getAttribute('src') || audio.currentSrc);
     audio.preload = preloadMode;
-    audio.load();
+    if (hadSrc) {
+      audio.src = '';
+      audio.removeAttribute('src');
+      audio.load();
+    }
   } catch {
     // ignore
   }

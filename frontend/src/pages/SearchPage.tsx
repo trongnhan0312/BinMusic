@@ -21,6 +21,7 @@ import {
   fetchSearchSuggestions,
   getPickedSearchItems,
   getSearchHistory,
+  prefetchBatchDirectStreams,
   prefetchTrackStreams,
   recordPickedTrack,
   removePickedSearchItem,
@@ -29,8 +30,11 @@ import {
 } from '../services/api';
 import {
   cancelPendingVoiceRestore,
+  getStoredAudioQuality,
+  markVoiceSessionEnded,
   prepareAudioForVoiceSearch,
   restoreAudioAfterVoice,
+  setPreResolvedStream,
 } from '../store/playerStore';
 import { Track } from '../types/music';
 
@@ -111,38 +115,28 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
   const searchAbortRef = useRef<AbortController | null>(null);
   const suggestTimerRef = useRef<number | null>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const closingRecognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const voiceTimeoutRef = useRef<number | null>(null);
+  const voiceEndFallbackTimerRef = useRef<number | null>(null);
   const voiceTranscriptRef = useRef('');
   const voiceSubmittedRef = useRef(false);
   const voiceRestoredRef = useRef(false);
 
   const releaseVoiceSession = (options?: {
-    shouldAutoPlayNewTrack?: boolean;
+    reason?: 'result' | 'end' | 'error' | 'cancel' | 'timeout' | 'unmount' | 'user-play';
+    shouldResumePrevious?: boolean;
     skipRestore?: boolean;
   }) => {
+    const reason = options?.reason ?? 'cancel';
+
     if (voiceTimeoutRef.current !== null) {
       window.clearTimeout(voiceTimeoutRef.current);
       voiceTimeoutRef.current = null;
     }
-
-    const rec = recognitionRef.current;
-    recognitionRef.current = null;
-    if (rec) {
-      rec.onstart = null;
-      rec.onresult = null;
-      rec.onerror = null;
-      rec.onend = null;
-      try {
-        rec.stop();
-      } catch {
-        // ignore if already stopped
-      }
-      try {
-        rec.abort();
-      } catch {
-        // ignore if already aborted
-      }
+    if (voiceEndFallbackTimerRef.current !== null) {
+      window.clearTimeout(voiceEndFallbackTimerRef.current);
+      voiceEndFallbackTimerRef.current = null;
     }
 
     // Release any active getUserMedia tracks so iOS immediately turns off the orange mic dot & exits PlayAndRecord
@@ -163,19 +157,104 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
 
     setIsListening(false);
 
-    if (options?.skipRestore) {
+    const finalizeTeardown = () => {
+      closingRecognitionRef.current = null;
+      if (voiceEndFallbackTimerRef.current !== null) {
+        window.clearTimeout(voiceEndFallbackTimerRef.current);
+        voiceEndFallbackTimerRef.current = null;
+      }
+      if (voiceRestoredRef.current) return;
       voiceRestoredRef.current = true;
-      cancelPendingVoiceRestore();
+      markVoiceSessionEnded();
+
+      if (options?.skipRestore) {
+        cancelPendingVoiceRestore();
+        return;
+      }
+
+      void restoreAudioAfterVoice({
+        shouldResumePrevious: Boolean(options?.shouldResumePrevious),
+        activeDeck: getAudioElement(),
+        onResume: resume,
+      });
+    };
+
+    const rec = recognitionRef.current ?? closingRecognitionRef.current;
+    recognitionRef.current = null;
+    closingRecognitionRef.current = null;
+
+    if (!rec) {
+      finalizeTeardown();
       return;
     }
 
-    if (!voiceRestoredRef.current) {
-      voiceRestoredRef.current = true;
-      void restoreAudioAfterVoice(
-        Boolean(options?.shouldAutoPlayNewTrack),
-        getAudioElement(),
-        resume
-      );
+    rec.onstart = null;
+    rec.onresult = null;
+    rec.onerror = null;
+
+    // If we arrived here from rec.onend, native SFSpeechRecognizer has ALREADY stopped — do not call stop/abort again!
+    if (reason === 'end') {
+      rec.onend = null;
+      finalizeTeardown();
+      return;
+    }
+
+    // If user immediately tapped a track while mic was active or still closing, abort mic right now
+    // & record voiceEndedAt so PlayerContext's CarPlay cooldown guard protects the AudioSession transition.
+    if (reason === 'user-play') {
+      rec.onend = null;
+      try {
+        rec.abort();
+      } catch {
+        // ignore if already stopped
+      }
+      finalizeTeardown();
+      return;
+    }
+
+    // Wait for native rec.onend before starting CarPlay's post-voice HFP cooldown
+    // so we never race against a still-open SFSpeechRecognizer audio tap on iOS.
+    let ended = false;
+    closingRecognitionRef.current = rec;
+    const onNativeEnd = () => {
+      if (ended) return;
+      ended = true;
+      rec.onend = null;
+      finalizeTeardown();
+    };
+    rec.onend = onNativeEnd;
+
+    if (reason === 'result') {
+      // Graceful stop once final transcript arrives; fallback to abort ONLY if native onend hangs > 250ms
+      try {
+        rec.stop();
+      } catch {
+        onNativeEnd();
+        return;
+      }
+      voiceEndFallbackTimerRef.current = window.setTimeout(() => {
+        voiceEndFallbackTimerRef.current = null;
+        if (!ended) {
+          try {
+            rec.abort();
+          } catch {
+            // ignore
+          }
+          onNativeEnd();
+        }
+      }, 250);
+    } else {
+      // Manual cancel / timeout / error / unmount: single abort() call (never stop() + abort() back-to-back)
+      try {
+        rec.abort();
+      } catch {
+        onNativeEnd();
+        return;
+      }
+      voiceEndFallbackTimerRef.current = window.setTimeout(() => {
+        voiceEndFallbackTimerRef.current = null;
+        onNativeEnd();
+      }, 200);
     }
   };
 
@@ -225,8 +304,13 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
       if (suggestTimerRef.current !== null) {
         window.clearTimeout(suggestTimerRef.current);
       }
-      if (recognitionRef.current || mediaStreamRef.current || voiceTimeoutRef.current !== null) {
-        releaseVoiceSession({ shouldAutoPlayNewTrack: false });
+      if (
+        recognitionRef.current ||
+        mediaStreamRef.current ||
+        voiceTimeoutRef.current !== null ||
+        voiceEndFallbackTimerRef.current !== null
+      ) {
+        releaseVoiceSession({ reason: 'unmount', shouldResumePrevious: false });
       }
     };
   }, []);
@@ -256,7 +340,26 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
       if (controller.signal.aborted) return;
       setResults(tracks);
       if (tracks.length > 0) {
-        prefetchTrackStreams(tracks.slice(0, 3).map((t) => t.videoID)).catch(() => {});
+        const topIds = tracks.slice(0, 3).map((t) => t.videoID);
+        prefetchTrackStreams(topIds).catch(() => {});
+        // Also warm client-side preResolvedStreams so tapping a search result after voice search
+        // starts playback synchronously (0ms) inside the iOS tap gesture without losing CarPlay audio!
+        const activeQuality = getStoredAudioQuality();
+        prefetchBatchDirectStreams(topIds, activeQuality, controller.signal)
+          .then((streams) => {
+            if (controller.signal.aborted) return;
+            for (const [vid, info] of Object.entries(streams)) {
+              const url = info.stream_url || info.url;
+              if (url) {
+                setPreResolvedStream(vid, activeQuality, {
+                  url,
+                  duration: info.duration,
+                  corsOk: Boolean(info.cors_ok),
+                });
+              }
+            }
+          })
+          .catch(() => {});
       }
     } catch (err) {
       if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
@@ -274,7 +377,7 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
     setVoiceMessage(null);
 
     if (isListening || recognitionRef.current) {
-      releaseVoiceSession({ shouldAutoPlayNewTrack: false });
+      releaseVoiceSession({ reason: 'cancel', shouldResumePrevious: true });
       return;
     }
 
@@ -284,8 +387,8 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
       return;
     }
 
-    // Step 1: Save playback state & cleanly pause active deck BEFORE opening mic
-    // so iOS Safari never forces running audio into muffled 16kHz HFP voice-call channel.
+    // Step 1: Save playback state, pause active deck, suspend AudioContext, and release
+    // navigator.audioSession BEFORE opening mic so CarPlay cleanly exits Main Audio -> Voice.
     const activeDeck = getAudioElement();
     const wasPlaying = prepareAudioForVoiceSearch(activeDeck, isPlaying);
     if (wasPlaying) {
@@ -310,8 +413,12 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
       voiceTimeoutRef.current = window.setTimeout(() => {
         voiceTimeoutRef.current = null;
         const fallback = voiceTranscriptRef.current.trim();
-        releaseVoiceSession({ shouldAutoPlayNewTrack: false });
-        if (fallback && !voiceSubmittedRef.current) {
+        const hasSearch = Boolean(fallback && !voiceSubmittedRef.current);
+        releaseVoiceSession({
+          reason: 'timeout',
+          shouldResumePrevious: !hasSearch,
+        });
+        if (hasSearch) {
           voiceSubmittedRef.current = true;
           performSearch(undefined, fallback);
         }
@@ -342,8 +449,8 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
         }
         if (finalText.trim() && !voiceSubmittedRef.current) {
           voiceSubmittedRef.current = true;
-          // Immediately terminate mic session & restore stereo A2DP playback after 400ms
-          releaseVoiceSession({ shouldAutoPlayNewTrack: false });
+          // Cleanly stop mic & transition CarPlay AudioSession back to 'playback' (keep music paused while user picks a result)
+          releaseVoiceSession({ reason: 'result', shouldResumePrevious: false });
           // Populate query, save to history, and fetch results list ONLY (never auto-play)
           performSearch(undefined, finalText.trim());
         }
@@ -351,7 +458,10 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
 
       recognition.onerror = (event) => {
         const code = event?.error || '';
-        releaseVoiceSession({ shouldAutoPlayNewTrack: false });
+        releaseVoiceSession({
+          reason: 'error',
+          shouldResumePrevious: !voiceSubmittedRef.current,
+        });
         if (code === 'not-allowed' || code === 'service-not-allowed') {
           setVoiceMessage('Vui lòng cấp quyền Micro cho trình duyệt để tìm kiếm bằng giọng nói.');
         } else if (code === 'no-speech') {
@@ -365,8 +475,12 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
 
       recognition.onend = () => {
         const fallbackTranscript = voiceTranscriptRef.current.trim();
-        releaseVoiceSession({ shouldAutoPlayNewTrack: false });
-        if (fallbackTranscript && !voiceSubmittedRef.current) {
+        const hasFallbackSearch = Boolean(fallbackTranscript && !voiceSubmittedRef.current);
+        releaseVoiceSession({
+          reason: 'end',
+          shouldResumePrevious: !voiceSubmittedRef.current && !hasFallbackSearch,
+        });
+        if (hasFallbackSearch) {
           voiceSubmittedRef.current = true;
           performSearch(undefined, fallbackTranscript);
         }
@@ -375,7 +489,7 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
       recognitionRef.current = recognition;
       recognition.start();
     } catch {
-      releaseVoiceSession({ shouldAutoPlayNewTrack: false });
+      releaseVoiceSession({ reason: 'error', shouldResumePrevious: true });
       setVoiceMessage('Vui lòng cấp quyền Micro cho trình duyệt để tìm kiếm bằng giọng nói.');
     }
   };
@@ -393,8 +507,14 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
   };
 
   const handleSelectTrack = (track: Track) => {
-    if (isListening || recognitionRef.current || mediaStreamRef.current) {
-      releaseVoiceSession({ skipRestore: true });
+    if (
+      isListening ||
+      recognitionRef.current ||
+      closingRecognitionRef.current ||
+      mediaStreamRef.current ||
+      voiceEndFallbackTimerRef.current !== null
+    ) {
+      releaseVoiceSession({ reason: 'user-play', skipRestore: true });
     } else {
       cancelPendingVoiceRestore();
     }
