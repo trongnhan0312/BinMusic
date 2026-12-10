@@ -460,7 +460,53 @@ class LicensingStore:
             (clean_email, now),
         ).fetchone()
         if key_row is None:
-            return []
+            # Fallback: Account has an active Pro plan directly on another device_id
+            # (e.g. Admin +30d/+1y grant, or same phone after PWA storage reset/reinstall).
+            # Prefer matching device_model first, then longest remaining expires_at.
+            cur_model = str(dev_row["device_model"] or "").strip().lower()
+            donor_row = conn.execute(
+                """
+                SELECT * FROM devices
+                WHERE LOWER(user_email) = ?
+                  AND device_id != ?
+                  AND is_blocked = 0
+                  AND plan IN ('PRO_MONTHLY', 'PRO_YEARLY')
+                  AND (expires_at IS NULL OR expires_at > ?)
+                ORDER BY
+                  CASE WHEN LOWER(COALESCE(device_model, '')) = ? AND ? != '' THEN 1 ELSE 0 END DESC,
+                  expires_at DESC,
+                  last_seen_at DESC
+                LIMIT 1
+                """,
+                (clean_email, device_id, now, cur_model, cur_model),
+            ).fetchone()
+            if donor_row is None:
+                return []
+
+            donor_id = str(donor_row["device_id"])
+            donor_plan = str(donor_row["plan"])
+            donor_exp = float(donor_row["expires_at"]) if donor_row["expires_at"] is not None else None
+            donor_key = donor_row["active_license_key"]
+
+            # Transfer Pro cleanly to the new device_id and demote the old stale device_id to FREE
+            conn.execute(
+                """
+                UPDATE devices
+                SET plan = 'FREE', expires_at = NULL, active_license_key = NULL
+                WHERE device_id = ?
+                """,
+                (donor_id,),
+            )
+            conn.execute(
+                """
+                UPDATE devices
+                SET plan = ?, expires_at = ?, active_license_key = ?, user_email = ?, last_seen_at = ?
+                WHERE device_id = ?
+                """,
+                (donor_plan, donor_exp, donor_key, clean_email, now, device_id),
+            )
+            conn.commit()
+            return [donor_id]
 
         spec = PLAN_DEFINITIONS.get(str(key_row["plan_type"]))
         if not spec:
