@@ -165,7 +165,8 @@ class PasscodePayload(BaseModel):
 
 
 class PrefetchPayload(BaseModel):
-    videoIDs: List[str]
+    videoIDs: List[str] = []
+    video_ids: List[str] = []
     quality: str = "high"
 
 
@@ -580,9 +581,10 @@ async def get_audio_stream(
 
 @protected_router.post("/prefetch")
 async def prefetch_streams(request: Request, payload: PrefetchPayload) -> dict:
-    """Warms direct stream URLs in RAM cache in background (never writes audio files to disk)."""
-    valid_ids = []
-    for raw in payload.videoIDs[:3]:
+    """Warms direct stream URLs in RAM + SQLite cache in background (never writes audio files to disk)."""
+    raw_list = payload.video_ids or payload.videoIDs
+    valid_ids: List[str] = []
+    for raw in raw_list[:3]:
         vid = validate_video_id(raw)
         if vid and vid not in valid_ids:
             valid_ids.append(vid)
@@ -592,6 +594,57 @@ async def prefetch_streams(request: Request, payload: PrefetchPayload) -> dict:
     for vid in valid_ids:
         schedule_disk_cache_download(vid, http_client=http_client, quality=q)
     return {"queued": valid_ids, "quality": q}
+
+
+@protected_router.post("/stream/prefetch")
+async def prefetch_stream_urls_batch(request: Request, payload: PrefetchPayload) -> dict:
+    """
+    Resolves up to 3 video_ids concurrently via asyncio.gather (with L1 RAM, L2 SQLite,
+    and in-flight deduplication) and returns direct stream URLs so the client can cache
+    them locally for instant 0ms track skips.
+    """
+    raw_list = payload.video_ids or payload.videoIDs
+    valid_ids: List[str] = []
+    for raw in raw_list[:3]:
+        vid = validate_video_id(raw)
+        if vid and vid not in valid_ids:
+            valid_ids.append(vid)
+
+    q = normalize_quality(payload.quality)
+    if not valid_ids:
+        return {"streams": {}, "urls": {}, "quality": q}
+
+    http_client: httpx.AsyncClient = request.app.state.http_client
+
+    async def _resolve_one(vid: str) -> Tuple[str, Optional[dict]]:
+        try:
+            info = await resolve_audio_info_async(
+                vid,
+                force_refresh=False,
+                http_client=http_client,
+                quality=q,
+            )
+            return (vid, info)
+        except Exception as exc:
+            logger.debug("Batch prefetch failed for video_id=%s (%s): %s", vid, q, exc)
+            return (vid, None)
+
+    results = await asyncio.gather(*(_resolve_one(vid) for vid in valid_ids))
+    streams: Dict[str, dict] = {}
+    urls: Dict[str, str] = {}
+    for vid, info in results:
+        if info and info.get("stream_url"):
+            urls[vid] = str(info["stream_url"])
+            streams[vid] = {
+                "stream_url": info["stream_url"],
+                "duration": float(info.get("duration") or 0),
+                "title": info.get("title") or "",
+                "channelName": info.get("channelName") or "YouTube",
+                "thumbnailURL": info.get("thumbnailURL") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                "mimeType": info.get("mimeType") or info.get("content_type") or "audio/mp4",
+                "ext": info.get("ext") or "m4a",
+            }
+    return {"streams": streams, "urls": urls, "quality": q}
 
 
 def _compute_resolved_end(

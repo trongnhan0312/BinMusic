@@ -138,6 +138,25 @@ class PersistentSQLiteCache:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_meta_expires ON track_metadata_cache(expires_at)"
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS stream_cache (
+                    video_id TEXT PRIMARY KEY,
+                    raw_video_id TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL,
+                    mime_type TEXT NOT NULL DEFAULT 'audio/mp4',
+                    payload TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_stream_expires ON stream_cache(expires_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_stream_raw_vid ON stream_cache(raw_video_id)"
+            )
             conn.commit()
             self._conn = conn
         return self._conn
@@ -247,6 +266,85 @@ class PersistentSQLiteCache:
             except Exception as exc:
                 logger.debug("SQLite set_track_metadata error: %s", exc)
 
+    def get_stream_cache(self, cache_key: str) -> Optional[Tuple[dict, float]]:
+        if not cache_key:
+            return None
+        now = int(time.time())
+        with self._lock:
+            try:
+                conn = self._get_conn()
+                row = conn.execute(
+                    "SELECT payload, expires_at FROM stream_cache WHERE video_id = ?",
+                    (cache_key,),
+                ).fetchone()
+                if row is None:
+                    return None
+                payload_str, expires_at = row
+                if int(expires_at) <= now:
+                    conn.execute("DELETE FROM stream_cache WHERE video_id = ?", (cache_key,))
+                    conn.commit()
+                    return None
+                return (json.loads(payload_str), float(expires_at))
+            except Exception as exc:
+                logger.debug("SQLite get_stream_cache error: %s", exc)
+                return None
+
+    def set_stream_cache(
+        self,
+        cache_key: str,
+        raw_video_id: str,
+        url: str,
+        mime_type: str,
+        payload: dict,
+        expires_at: float,
+    ) -> None:
+        if not cache_key or not url:
+            return
+        now = int(time.time())
+        exp_int = int(expires_at)
+        if exp_int <= now:
+            return
+        with self._lock:
+            try:
+                conn = self._get_conn()
+                conn.execute(
+                    """
+                    INSERT INTO stream_cache (video_id, raw_video_id, url, mime_type, payload, expires_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(video_id) DO UPDATE SET
+                        raw_video_id = excluded.raw_video_id,
+                        url = excluded.url,
+                        mime_type = excluded.mime_type,
+                        payload = excluded.payload,
+                        expires_at = excluded.expires_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        cache_key,
+                        raw_video_id or cache_key,
+                        url,
+                        mime_type or "audio/mp4",
+                        json.dumps(payload, ensure_ascii=False),
+                        exp_int,
+                        now,
+                    ),
+                )
+                conn.commit()
+            except Exception as exc:
+                logger.debug("SQLite set_stream_cache error: %s", exc)
+
+    def delete_stream_cache(self, cache_key: Optional[str] = None, raw_video_id: Optional[str] = None) -> None:
+        with self._lock:
+            try:
+                conn = self._get_conn()
+                if cache_key:
+                    conn.execute("DELETE FROM stream_cache WHERE video_id = ?", (cache_key,))
+                elif raw_video_id:
+                    conn.execute("DELETE FROM stream_cache WHERE raw_video_id = ?", (raw_video_id,))
+                conn.commit()
+            except Exception as exc:
+                logger.debug("SQLite delete_stream_cache error: %s", exc)
+
     def cleanup_expired(self) -> None:
         now = time.time()
         with self._lock:
@@ -254,6 +352,7 @@ class PersistentSQLiteCache:
                 conn = self._get_conn()
                 conn.execute("DELETE FROM lyrics_cache WHERE expires_at <= ?", (now,))
                 conn.execute("DELETE FROM track_metadata_cache WHERE expires_at <= ?", (now,))
+                conn.execute("DELETE FROM stream_cache WHERE expires_at <= ?", (int(now),))
                 conn.commit()
             except Exception as exc:
                 logger.debug("SQLite cleanup_expired error: %s", exc)
@@ -264,6 +363,7 @@ class PersistentSQLiteCache:
                 conn = self._get_conn()
                 conn.execute("DELETE FROM lyrics_cache")
                 conn.execute("DELETE FROM track_metadata_cache")
+                conn.execute("DELETE FROM stream_cache")
                 conn.commit()
             except Exception as exc:
                 logger.debug("SQLite clear_all error: %s", exc)
@@ -279,9 +379,16 @@ class PersistentSQLiteCache:
                 meta_count = conn.execute(
                     "SELECT COUNT(*) FROM track_metadata_cache WHERE expires_at > ?", (now,)
                 ).fetchone()[0]
-                return {"lyrics_sqlite": int(lyrics_count), "metadata_sqlite": int(meta_count)}
+                streams_count = conn.execute(
+                    "SELECT COUNT(*) FROM stream_cache WHERE expires_at > ?", (int(now),)
+                ).fetchone()[0]
+                return {
+                    "lyrics_sqlite": int(lyrics_count),
+                    "metadata_sqlite": int(meta_count),
+                    "streams_sqlite": int(streams_count),
+                }
             except Exception:
-                return {"lyrics_sqlite": 0, "metadata_sqlite": 0}
+                return {"lyrics_sqlite": 0, "metadata_sqlite": 0, "streams_sqlite": 0}
 
 
 persistent_cache = PersistentSQLiteCache()

@@ -259,7 +259,7 @@ export interface DirectAudioInfo {
 }
 
 const DIRECT_STREAM_STORAGE_KEY = 'binmusic_stream_url_cache_v1';
-const DIRECT_STREAM_MAX_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours (capped by YouTube expire param)
+const DIRECT_STREAM_MAX_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours (capped by YouTube expire param)
 const DIRECT_STREAM_CACHE_MAX = 120;
 const DIRECT_STREAM_PERSIST_MAX = 50;
 
@@ -458,6 +458,59 @@ export async function prefetchAudioInfo(
   quality: AudioQuality = readActiveAudioQuality()
 ): Promise<DirectAudioInfo> {
   return resolveDirectAudioStream(videoID, { quality });
+}
+
+/**
+ * Batch-prefetches up to 3 upcoming tracks via POST /api/stream/prefetch and stores
+ * their resolved direct URLs in both RAM and localStorage for instant 0ms skips.
+ */
+export async function prefetchBatchDirectStreams(
+  videoIDs: string[],
+  quality: AudioQuality = readActiveAudioQuality(),
+  signal?: AbortSignal
+): Promise<Record<string, DirectAudioInfo>> {
+  hydrateDirectStreamCache();
+  const uncached: string[] = [];
+  for (const id of videoIDs) {
+    if (!id || uncached.includes(id)) continue;
+    if (getCachedDirectAudioInfo(id, quality)) continue;
+    uncached.push(id);
+    if (uncached.length >= 3) break;
+  }
+  if (!uncached.length) return {};
+
+  try {
+    const data = await fetchJson<{
+      streams?: Record<string, DirectAudioInfo>;
+      urls?: Record<string, string>;
+    }>('/stream/prefetch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ video_ids: uncached, quality }),
+      signal,
+    });
+    const streams = data?.streams ?? {};
+    let storedAny = false;
+    for (const [vid, info] of Object.entries(streams)) {
+      if (!info?.stream_url) continue;
+      const key = `${vid}_${quality}`;
+      if (_directStreamCache.size >= DIRECT_STREAM_CACHE_MAX) {
+        const oldestKey = _directStreamCache.keys().next().value;
+        if (oldestKey) _directStreamCache.delete(oldestKey);
+      }
+      _directStreamCache.set(key, {
+        info,
+        expiresAt: computeDirectExpiryMs(info.stream_url),
+      });
+      storedAny = true;
+    }
+    if (storedAny) {
+      persistDirectStreamCache();
+    }
+    return streams;
+  } catch {
+    return {};
+  }
 }
 
 const _prefetchedAt = new Map<string, number>();

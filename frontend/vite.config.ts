@@ -132,6 +132,17 @@ export default defineConfig({
             },
           },
           {
+            urlPattern: /^\/ads\/.*\.mp3$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'ads-audio-cache',
+              expiration: {
+                maxEntries: 10,
+                maxAgeSeconds: 60 * 60 * 24 * 30,
+              },
+            },
+          },
+          {
             urlPattern: /^\/api\/.*/i,
             handler: 'NetworkOnly',
           },

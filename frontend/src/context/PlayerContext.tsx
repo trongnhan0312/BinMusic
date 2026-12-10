@@ -15,6 +15,7 @@ import {
   getAudioStreamProxyUrl,
   getCachedDirectAudioInfo,
   invalidateDirectAudioCache,
+  prefetchBatchDirectStreams,
   recordPickedTrack,
   resolveDirectAudioStream,
   sendDeviceHeartbeat,
@@ -230,6 +231,54 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }, 1500);
     return () => window.clearTimeout(timer);
   }, [entitlement.plan, entitlement.hasAds, entitlement.has_ads]);
+
+  // Cold-start / post-update instant restore: pre-warm <audio> with cached or freshly resolved URL
+  // for the last track in localStorage so pressing Play starts in 0ms without waiting.
+  useEffect(() => {
+    const saved = initialPersisted.current;
+    if (!saved) return;
+    const savedTrack = saved.lastQueue[saved.lastIndex];
+    if (!savedTrack?.videoID) return;
+
+    const quality = audioQualityRef.current;
+    const applyPrewarmedUrl = (streamUrl: string) => {
+      const audio = audioRef.current;
+      // Do not overwrite if user has already started playing or switched tracks
+      if (!audio || shouldPlayRef.current || playRequestIdRef.current > 0) return;
+      if (audio.getAttribute('src')) return;
+      activeStreamModeRef.current = 'direct';
+      audio.removeAttribute('crossorigin');
+      audio.preload = 'auto';
+      audio.src = streamUrl;
+      if (saved.lastPosition > 0) {
+        pendingSeekRef.current = saved.lastPosition;
+      }
+    };
+
+    const cached = getCachedDirectAudioInfo(savedTrack.videoID, quality);
+    if (cached?.stream_url) {
+      applyPrewarmedUrl(cached.stream_url);
+    } else {
+      resolveDirectAudioStream(savedTrack.videoID, { quality })
+        .then((info) => {
+          if (info?.stream_url) {
+            applyPrewarmedUrl(info.stream_url);
+          }
+        })
+        .catch(() => {});
+    }
+
+    // Also silently warm the next 2 tracks in the restored queue
+    const nextIds = [
+      saved.lastQueue[saved.lastIndex + 1]?.videoID,
+      saved.lastQueue[saved.lastIndex + 2]?.videoID,
+    ].filter((id): id is string => Boolean(id));
+    if (nextIds.length > 0) {
+      window.setTimeout(() => {
+        void prefetchBatchDirectStreams(nextIds, quality);
+      }, 1200);
+    }
+  }, []);
 
   const updateSongsSinceLastAd = useCallback((next: number) => {
     const safe = Math.max(0, Math.floor(next));
@@ -683,19 +732,21 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const prefetchUpcoming = useCallback(
     (list: Track[], activeIdx: number) => {
       cancelScheduledPrefetch();
-      const nextTrackItem = list[activeIdx + 1];
+      const upcomingIds: string[] = [];
+      for (let offset = 1; offset <= 3; offset++) {
+        const item = list[activeIdx + offset];
+        if (item?.videoID && !upcomingIds.includes(item.videoID)) {
+          upcomingIds.push(item.videoID);
+        }
+      }
+      if (!upcomingIds.length) return;
       const activeQuality = audioQualityRef.current;
-      // Wait 6s of stable playback before silently resolving next track URL into client + backend cache
+      // Wait 3s of stable playback, then batch-prefetch the next 3 tracks into RAM + localStorage + SQLite
       nextPrefetchTimerRef.current = window.setTimeout(() => {
         nextPrefetchTimerRef.current = null;
         if (!shouldPlayRef.current || isPlayingAdRef.current) return;
-        if (nextTrackItem?.videoID) {
-          resolveDirectAudioStream(nextTrackItem.videoID, { quality: activeQuality }).catch(
-            () => {}
-          );
-        }
-        prefetchUpcomingQueueTracks(list, activeIdx, activeQuality);
-      }, 6000);
+        void prefetchBatchDirectStreams(upcomingIds, activeQuality);
+      }, 3000);
     },
     [cancelScheduledPrefetch]
   );
