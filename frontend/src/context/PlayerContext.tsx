@@ -3029,7 +3029,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   }
                 }
               }
-              const defaultAutoMixSec = effectiveEnd > 210 ? 7 : effectiveEnd > 120 ? 5.5 : 4;
+              const defaultAutoMixSec = Math.max(
+                4.5,
+                Math.min(
+                  10,
+                  Math.max(cfSec, effectiveEnd > 210 ? 7.5 : effectiveEnd > 120 ? 6 : 4.5)
+                )
+              );
               if (!shouldStartBlend && remaining <= defaultAutoMixSec) {
                 shouldStartBlend = true;
                 blendDuration = defaultAutoMixSec;
@@ -3061,7 +3067,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               nextDeckFadeStartAtRef.current = performance.now();
               const outDeck = audioRef.current!;
               const inDeck = nextDeckRef.current;
-              const djNudge = mode === 'automix' ? 1.02 : 1.0;
+              // Keep pitch-accurate 1.0x playbackRate like Apple Music (no artificial vocal speed wobble)
+              const djNudge = 1.0;
               nextDeckTempoNudgeRef.current = djNudge;
               const capturedIdx = curIdx;
               const capturedQueue = curQueue;
@@ -3078,14 +3085,19 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
                 if (oldDeck && newDeck && nextIdx !== null && !newDeck.paused && newDeck.readyState >= 2) {
                   isDeckPromotingRef.current = true;
-                  try {
-                    // NEVER call oldDeck.load() after newDeck is running — only pause() to keep CarPlay icon synced!
-                    oldDeck.pause();
-                  } catch {
-                    // ignore
-                  } finally {
-                    isDeckPromotingRef.current = false;
-                  }
+                  // 35ms micro-ramp to 0 before pausing oldDeck for zero pop/click (never call oldDeck.load()!)
+                  webAudioEngine.fadeOutDeckBeforePause(oldDeck, 35);
+                  window.setTimeout(() => {
+                    try {
+                      if (audioRef.current !== oldDeck) {
+                        oldDeck.pause();
+                      }
+                    } catch {
+                      // ignore
+                    } finally {
+                      isDeckPromotingRef.current = false;
+                    }
+                  }, 40);
                   audioRef.current = newDeck;
                   nextDeckRef.current = oldDeck;
                   webAudioEngine.setActiveDeck(newDeck);

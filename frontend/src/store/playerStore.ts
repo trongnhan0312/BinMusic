@@ -1196,9 +1196,11 @@ class WebAudioAutoMixEngine {
   }
 
   /**
-   * Hardware C++ thread Equal-Power crossfade using 64-point setValueCurveAtTime (cos/sin)
-   * + optional Bass Swap (highpass filter sweeping 20Hz -> 130Hz on outgoing deck).
-   * Runs natively on iOS audio thread — 100% smooth in foreground AND lock screen!
+   * Apple Music / Club DJ Hardware AutoMix:
+   * - 128-point Smoothstep Equal-Power curve (cos/sin) via setValueCurveAtTime (constant perceived loudness)
+   * - Dual-Deck Bass Swap: Deck A high-pass sweeps 20Hz -> 160Hz (25% -> 75%) while
+   *   Deck B opens 140Hz -> 20Hz (30% -> 65%) so low-end never clashes or clips!
+   * Runs natively on iOS C++ audio thread — 100% butter-smooth in foreground AND lock screen.
    */
   scheduleHardwareAutoMixCurve(
     outDeck: HTMLAudioElement,
@@ -1213,40 +1215,71 @@ class WebAudioAutoMixEngine {
     try {
       void this.resumeContext();
       const now = this.ctx.currentTime;
-      const dur = Math.max(0.5, durationSec);
-      const POINTS = 64;
+      const dur = Math.max(0.6, durationSec);
+      const POINTS = 128;
       const outCurve = new Float32Array(POINTS);
       const inCurve = new Float32Array(POINTS);
       for (let i = 0; i < POINTS; i++) {
         const t = i / (POINTS - 1);
-        outCurve[i] = Math.max(0.0001, Math.cos(t * Math.PI * 0.5));
-        inCurve[i] = Math.max(0.0001, Math.sin(t * Math.PI * 0.5));
+        // Hermite smoothstep S-curve for imperceptible Apple Music onset & tail
+        const s = t * t * (3 - 2 * t);
+        outCurve[i] = Math.max(0.0001, Math.cos(s * Math.PI * 0.5));
+        inCurve[i] = Math.max(0.0001, Math.sin(s * Math.PI * 0.5));
       }
+      outCurve[0] = 1.0;
       outCurve[POINTS - 1] = 0.0001;
       inCurve[0] = 0.0001;
       inCurve[POINTS - 1] = 1.0;
 
-      // Outgoing deck: 64-point Equal-Power cos curve
+      // Outgoing deck: 128-point S-Curve Equal-Power fade out
       outChain.gain.gain.cancelScheduledValues(now);
       outChain.gain.gain.setValueCurveAtTime(outCurve, now, dur);
 
-      // Outgoing deck Bass Swap: raise high-pass filter from 20Hz -> 130Hz
+      // Dual-Deck Bass Swap EQ
       outChain.highpass.frequency.cancelScheduledValues(now);
-      outChain.highpass.frequency.setValueAtTime(20, now);
+      inChain.highpass.frequency.cancelScheduledValues(now);
       if (withBassSwap) {
-        outChain.highpass.frequency.setValueAtTime(20, now + dur * 0.35);
-        outChain.highpass.frequency.linearRampToValueAtTime(130, now + dur);
+        // Deck A hands off sub-bass cleanly between 25% and 75%
+        outChain.highpass.frequency.setValueAtTime(20, now);
+        outChain.highpass.frequency.setValueAtTime(20, now + dur * 0.25);
+        outChain.highpass.frequency.exponentialRampToValueAtTime(160, now + dur * 0.75);
+        outChain.highpass.frequency.setValueAtTime(160, now + dur);
+
+        // Deck B enters tight (140Hz) and blooms full bass (20Hz) between 30% and 65%
+        inChain.highpass.frequency.setValueAtTime(140, now);
+        inChain.highpass.frequency.setValueAtTime(140, now + dur * 0.3);
+        inChain.highpass.frequency.exponentialRampToValueAtTime(20, now + dur * 0.65);
+        inChain.highpass.frequency.setValueAtTime(20, now + dur);
+      } else {
+        outChain.highpass.frequency.setValueAtTime(20, now);
+        inChain.highpass.frequency.setValueAtTime(20, now);
       }
 
-      // Incoming deck: 64-point Equal-Power sin curve with flat 20Hz high-pass
-      inChain.highpass.frequency.cancelScheduledValues(now);
-      inChain.highpass.frequency.setValueAtTime(20, now);
+      // Incoming deck: 128-point S-Curve Equal-Power fade in
       inChain.gain.gain.cancelScheduledValues(now);
       inChain.gain.gain.setValueCurveAtTime(inCurve, now, dur);
 
       return true;
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * 35ms micro-ramp to 0 before pausing an outgoing deck so there is zero pop/click.
+   */
+  fadeOutDeckBeforePause(deck: HTMLAudioElement | null, fadeMs = 35): void {
+    if (!deck || !this.ctx) return;
+    const chain = this.chains.get(deck);
+    if (!chain) return;
+    try {
+      const now = this.ctx.currentTime;
+      const cur = Math.max(0.0001, chain.gain.gain.value);
+      chain.gain.gain.cancelScheduledValues(now);
+      chain.gain.gain.setValueAtTime(cur, now);
+      chain.gain.gain.linearRampToValueAtTime(0, now + fadeMs / 1000);
+    } catch {
+      // ignore
     }
   }
 

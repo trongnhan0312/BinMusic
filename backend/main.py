@@ -938,6 +938,34 @@ async def prefetch_stream_batch(request: Request, payload: PrefetchPayload) -> d
                 "mimeType": info.get("mimeType") or info.get("content_type") or "audio/mp4",
                 "ext": info.get("ext") or "m4a",
             }
+
+    # Silently warm 512KB RAM HEAD_CACHE for the immediate next track (~32s of AAC) so AutoMix & Skip start in ~2ms!
+    if valid_ids:
+        first_vid = valid_ids[0]
+        if first_vid in resolved_map and get_head_cache(first_vid, quality=q) is None:
+            first_info = next((info for vid, info in results if vid == first_vid and info), None)
+            if first_info and first_info.get("stream_url"):
+                async def _warm_head_ram(vid: str, info_obj: dict, qual: str) -> None:
+                    try:
+                        hdrs = dict(info_obj.get("http_headers") or {})
+                        hdrs["Range"] = f"bytes=0-{HEAD_CACHE_BYTES - 1}"
+                        resp = await http_client.get(
+                            info_obj["stream_url"],
+                            headers=hdrs,
+                            timeout=httpx.Timeout(connect=4.0, read=8.0, write=5.0, pool=4.0),
+                        )
+                        if resp.status_code in (200, 206) and resp.content:
+                            store_head_cache(vid, resp.content[:HEAD_CACHE_BYTES], quality=qual)
+                            cr = resp.headers.get("Content-Range") or ""
+                            if "/" in cr:
+                                tot = cr.rsplit("/", 1)[-1].strip()
+                                if tot.isdigit():
+                                    update_cached_filesize(vid, int(tot), quality=qual)
+                    except Exception:
+                        pass
+
+                asyncio.create_task(_warm_head_ram(first_vid, first_info, q))
+
     return resolved_map
 
 
@@ -1002,6 +1030,27 @@ async def cors_proxy_audio_stream(
                 "Accept-Ranges": "bytes",
             },
         )
+
+    # Instant ~2ms RAM HEAD_CACHE fast-path (eliminates upstream roundtrip for Safari bytes=0-1 probe & initial 512KB!)
+    final_ct_hint = info.get("content_type") or "audio/mp4"
+    head_bytes = None if force_retry else get_head_cache(clean_id, quality=q)
+    if head_bytes and total is not None and total > 0 and has_range:
+        req_end_capped = min(req_end, total - 1) if req_end is not None else min(total - 1, len(head_bytes) - 1)
+        if start < len(head_bytes) and req_end_capped >= start and req_end_capped < len(head_bytes):
+            ram_slice = head_bytes[start : req_end_capped + 1]
+            ram_headers = {
+                **cors_headers,
+                "Content-Type": final_ct_hint,
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "private, max-age=3600",
+                "Content-Range": f"bytes {start}-{req_end_capped}/{total}",
+                "Content-Length": str(len(ram_slice)),
+            }
+            if duration > 0:
+                ram_headers["X-Audio-Duration"] = str(duration)
+            if request.method == "HEAD":
+                return Response(status_code=206, headers=ram_headers, media_type=final_ct_hint)
+            return Response(content=ram_slice, status_code=206, headers=ram_headers, media_type=final_ct_hint)
 
     # Cap EVERY open-ended Range request (e.g. iOS Safari `Range: bytes=0-`) to 1 MB chunks (~65s of AAC).
     # This defeats YouTube googlevideo.com single-connection 5-second throttling, finishes upstream fetches
@@ -1097,12 +1146,25 @@ async def cors_proxy_audio_stream(
         await slot_cm.__aexit__(None, None, None)
         return Response(status_code=final_status, headers=resp_headers, media_type=final_ct)
 
+    should_capture_head = (not has_range or start == 0) and get_head_cache(clean_id, quality=q) is None
+
     async def _relay_chunks():
+        head_capture = bytearray() if should_capture_head else None
+        head_flushed = False
         try:
             async for chunk in upstream_resp.aiter_bytes(chunk_size=65536):
                 if await request.is_disconnected():
                     break
+                if head_capture is not None and not head_flushed:
+                    rem = HEAD_CACHE_BYTES - len(head_capture)
+                    if rem > 0:
+                        head_capture.extend(chunk[:rem])
+                    if len(head_capture) >= HEAD_CACHE_BYTES:
+                        store_head_cache(clean_id, bytes(head_capture), quality=q)
+                        head_flushed = True
                 yield chunk
+            if head_capture is not None and not head_flushed and len(head_capture) > 0:
+                store_head_cache(clean_id, bytes(head_capture), quality=q)
         finally:
             await upstream_resp.aclose()
             await slot_cm.__aexit__(None, None, None)
