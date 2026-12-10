@@ -1,19 +1,23 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Car,
   Check,
   CheckCircle2,
   ChevronRight,
   Copy,
   Crown,
   ExternalLink,
+  HardDrive,
   KeyRound,
   Loader2,
   LogOut,
   RefreshCw,
   Server,
+  SkipForward,
+  Sliders,
   Smartphone,
   Trash2,
-  Youtube,
+  User,
 } from 'lucide-react';
 import { useEntitlement } from '../context/EntitlementContext';
 import { useOffline } from '../context/OfflineContext';
@@ -66,8 +70,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const { deviceId, entitlement, isPro, openUpgradeModal } = useEntitlement();
 
   const [showLoginModal, setShowLoginModal] = useState(false);
+  const [showAccountSheet, setShowAccountSheet] = useState(false);
   const [copiedDeviceId, setCopiedDeviceId] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+
+  const isSignedIn = isYoutubeLoggedIn && !isYoutubeSessionExpired;
 
   useEffect(() => {
     return () => {
@@ -217,7 +224,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       void pollDeviceOnce(code, false);
     }, intervalSec * 1000);
 
-    // Poll immediately when user switches back from Google sign-in tab
     const onReturn = () => {
       if (document.visibilityState === 'visible') {
         void pollDeviceOnce(code, false);
@@ -255,6 +261,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   };
 
   const handleLogout = async () => {
+    setShowAccountSheet(false);
     await logoutYouTubeServer();
     onAuthChanged({
       loggedIn: false,
@@ -298,369 +305,472 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     onShowToast('Đã xóa toàn bộ nhạc tải Offline');
   };
 
+  const formattedExpiry =
+    isPro && entitlement.expiresAt
+      ? new Date(entitlement.expiresAt * 1000).toLocaleDateString('vi-VN', {
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+        })
+      : null;
+
+  const accountInitial = (youtubeAccountName || youtubeAccountEmail || 'B')
+    .trim()
+    .charAt(0)
+    .toUpperCase();
+
   return (
-    <div className="page-container">
-      <header className="page-top-header">
-        <h1>Cài đặt</h1>
+    <div className="settings-page-root">
+      {/* 1. Sticky Account Header (stays pinned at top on scroll) */}
+      <header className="settings-sticky-header">
+        <button
+          type="button"
+          className="settings-profile-row"
+          onClick={() => {
+            if (isSignedIn) {
+              setShowAccountSheet(true);
+            } else {
+              handleOpenLoginModal();
+            }
+          }}
+        >
+          {isSignedIn ? (
+            youtubeAccountAvatar ? (
+              <img
+                src={youtubeAccountAvatar}
+                alt={youtubeAccountName || 'Avatar'}
+                className="settings-avatar-img"
+              />
+            ) : (
+              <div className="settings-avatar-fallback">{accountInitial}</div>
+            )
+          ) : (
+            <div className="settings-avatar-fallback is-guest">
+              <User size={24} />
+            </div>
+          )}
+
+          <div className="settings-profile-meta">
+            <div className="settings-profile-name">
+              {isSignedIn ? youtubeAccountName || 'Tài khoản Google' : 'Đăng nhập BinMusic'}
+            </div>
+            <div
+              className={`settings-profile-email ${isYoutubeSessionExpired ? 'is-expired' : ''}`}
+            >
+              {isSignedIn
+                ? youtubeAccountEmail || 'Đã kết nối tài khoản YouTube'
+                : isYoutubeSessionExpired
+                  ? 'Phiên đăng nhập đã hết hạn — chạm để đăng nhập lại'
+                  : 'Đồng bộ tài khoản & bảo vệ gói Pro'}
+            </div>
+          </div>
+
+          <ChevronRight size={20} className="settings-profile-chevron" />
+        </button>
       </header>
 
-      <div className="settings-stack">
-        {/* BinMusic Pro & Device Identity */}
-        <div className="settings-group">
-          <div className="settings-group-title">GÓI BINMUSIC PRO &amp; THIẾT BỊ</div>
-          <div className="card-block settings-card">
-            <div className="settings-status-row" style={{ alignItems: 'center', gap: 10 }}>
-              <Crown size={20} className="accent-text shrink-0" />
-              <div style={{ minWidth: 0 }}>
-                <div className="row-main-text">
-                  {isPro
-                    ? entitlement.plan === 'PRO_YEARLY'
-                      ? 'BinMusic Pro (Gói Năm)'
-                      : 'BinMusic Pro (Gói Tháng)'
-                    : 'BinMusic Free'}
-                </div>
-                {!isPro && (
-                  <div className="row-sub-text">
-                    Miễn phí lâu dài · Có quảng cáo âm thanh
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <button
-              type="button"
-              className="settings-btn-row"
-              onClick={() => openUpgradeModal()}
-            >
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                <KeyRound size={15} className="accent-text" />
-                <span>{isPro ? 'Quản lý gói / Nhập License Key mới' : 'Nâng cấp Pro / Nhập License Key'}</span>
+      {/* Scrollable Settings Body */}
+      <div className="settings-body">
+        {/* 2. Prominent Membership Banner Card */}
+        <button
+          type="button"
+          className={`settings-membership-card ${isPro ? 'is-pro' : 'is-free'}`}
+          onClick={() => openUpgradeModal()}
+        >
+          <div className="settings-membership-sheen" aria-hidden="true" />
+          <div className="settings-membership-top">
+            <span className="settings-membership-pill">
+              <Crown size={12} />
+              <span>
+                {isPro
+                  ? entitlement.plan === 'PRO_YEARLY'
+                    ? 'PRO 1 NĂM'
+                    : 'PRO 1 THÁNG'
+                  : 'BINMUSIC FREE'}
               </span>
-              <ChevronRight size={16} className="muted-icon" />
-            </button>
+            </span>
+            <h2 className="settings-membership-title">
+              {isPro ? 'Thành viên BinMusic Pro' : 'Thành viên Miễn Phí'}
+            </h2>
           </div>
-        </div>
 
-        {/* Google / YouTube Account */}
-        <div className="settings-group">
-          <div className="settings-group-title">TÀI KHOẢN GOOGLE / YOUTUBE</div>
-          <div className="card-block settings-card">
-            {isYoutubeLoggedIn && !isYoutubeSessionExpired ? (
-              <>
-                <div className="settings-status-row" style={{ alignItems: 'center', gap: 12 }}>
-                  {youtubeAccountAvatar ? (
-                    <img
-                      src={youtubeAccountAvatar}
-                      alt={youtubeAccountName || 'Google'}
-                      style={{
-                        width: 44,
-                        height: 44,
-                        borderRadius: '50%',
-                        objectFit: 'cover',
-                        border: '1.5px solid rgba(0, 229, 163, 0.45)',
-                        flexShrink: 0,
-                      }}
-                    />
-                  ) : (
-                    <div
-                      style={{
-                        width: 44,
-                        height: 44,
-                        borderRadius: '50%',
-                        background: 'rgba(0, 229, 163, 0.16)',
-                        border: '1.5px solid rgba(0, 229, 163, 0.4)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        color: 'var(--accent)',
-                        fontWeight: 700,
-                        fontSize: 17,
-                        flexShrink: 0,
-                      }}
-                    >
-                      {(youtubeAccountName || youtubeAccountEmail || 'G').charAt(0).toUpperCase()}
-                    </div>
-                  )}
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div className="row-main-text">
-                      {youtubeAccountName || 'Tài khoản Google'}
-                    </div>
-                    {youtubeAccountEmail && (
-                      <div className="row-sub-text truncate">{youtubeAccountEmail}</div>
-                    )}
-                    <div
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 5,
-                        marginTop: 4,
-                        fontSize: 11.5,
-                        fontWeight: 600,
-                        color: '#22c55e',
-                      }}
-                    >
-                      <CheckCircle2 size={13} />
-                      <span>Đã kết nối YouTube</span>
-                    </div>
-                  </div>
+          <div className="settings-membership-bottom">
+            <span className="settings-membership-sub">
+              {isPro
+                ? formattedExpiry
+                  ? `Hạn dùng: ${formattedExpiry}`
+                  : 'Đang mở khóa toàn bộ tính năng Pro'
+                : 'Có quảng cáo · Giới hạn tính năng'}
+            </span>
+            <span className="settings-membership-arrow" aria-hidden="true">
+              <ChevronRight size={18} />
+            </span>
+          </div>
+        </button>
+
+        {/* 3. Grouped Settings Cards */}
+        <div className="settings-stack">
+          {/* Group 1: Phát nhạc & Âm thanh */}
+          <section className="settings-group">
+            <h3 className="settings-section-heading">Phát nhạc &amp; Âm thanh</h3>
+            <div className="settings-modern-card">
+              <div className="settings-card-pad">
+                <div className="settings-inline-head">
+                  <Sliders size={16} className="accent-text shrink-0" />
+                  <span>Chuyển tiếp bài hát</span>
                 </div>
-                <div className="settings-divider" />
-                <button type="button" className="settings-btn-row danger-text" onClick={handleLogout}>
-                  <LogOut size={17} />
-                  <span>Đăng xuất</span>
-                </button>
-              </>
-            ) : (
-              <>
-                {isYoutubeSessionExpired && (
-                  <p className="danger-text" style={{ fontSize: 12.5, padding: '10px 0 4px', margin: 0 }}>
-                    Phiên đăng nhập Google đã hết hạn — vui lòng đăng nhập lại.
-                  </p>
-                )}
-                <button
-                  type="button"
-                  className="settings-btn-row"
-                  style={{ justifyContent: 'space-between' }}
-                  onClick={handleOpenLoginModal}
+                <div
+                  className="segmented-control"
+                  style={{ gridTemplateColumns: 'repeat(3, 1fr)', marginBottom: 10 }}
                 >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-                    <Youtube size={20} style={{ color: '#ef4444' }} />
-                    <span style={{ fontWeight: 600 }}>Đăng nhập với Google</span>
-                  </span>
-                  <ChevronRight size={16} className="muted-icon" />
-                </button>
-                <p className="settings-footnote">
-                  Đăng nhập tài khoản Google để đồng bộ bài hát đã thích, playlist YouTube và đề xuất
-                  nhạc cá nhân hóa trên Trang chủ.
+                  {(
+                    [
+                      { key: 'off', label: 'Tắt' },
+                      { key: 'automix', label: 'AutoMix' },
+                      { key: 'crossfade', label: 'Đan xen' },
+                    ] as Array<{ key: TransitionMode; label: string }>
+                  ).map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      className={`segmented-btn ${transitionMode === opt.key ? 'is-active' : ''}`}
+                      onClick={() => {
+                        setTransitionMode(opt.key);
+                        if (opt.key === 'automix') {
+                          onShowToast('Đã bật AutoMix — Chuyển tiếp thông minh kiểu DJ');
+                        } else if (opt.key === 'crossfade') {
+                          onShowToast(`Đã bật Đan xen (${crossfadeSeconds} giây)`);
+                        } else {
+                          onShowToast('Đã tắt chuyển tiếp bài hát');
+                        }
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <p
+                  className="settings-footnote"
+                  style={{ marginBottom: transitionMode === 'crossfade' ? 12 : 0 }}
+                >
+                  {transitionMode === 'automix'
+                    ? 'AutoMix: Chuyển tiếp thông minh kiểu DJ — tự nhận diện outro cuối bài và khớp nhẹ nhịp.'
+                    : transitionMode === 'crossfade'
+                      ? 'Đan xen (Crossfade): Giảm dần âm lượng bài đang phát và tăng dần bài kế tiếp mượt mà.'
+                      : 'Phát hết bài hiện tại rồi mới chuyển sang bài tiếp theo.'}
                 </p>
-              </>
-            )}
-          </div>
-        </div>
 
-        {/* Brand Card */}
-        <div className="card-block brand-card">
-          <img src="/icons/icon-192.png" alt="BinMusic" className="settings-logo" />
-          <div>
-            <div className="row-main-text">BinMusic</div>
-            <div className="row-sub-text">Phiên bản {__APP_VERSION__}</div>
-          </div>
-        </div>
+                {transitionMode === 'crossfade' && (
+                  <div className="crossfade-slider-wrap">
+                    <div className="crossfade-slider-head">
+                      <span>Thời gian đan xen</span>
+                      <strong className="accent-text">{crossfadeSeconds} giây</strong>
+                    </div>
+                    <input
+                      type="range"
+                      className="bin-range-slider"
+                      min={MIN_CROSSFADE_SECONDS}
+                      max={MAX_CROSSFADE_SECONDS}
+                      step={1}
+                      value={crossfadeSeconds}
+                      onChange={(e) => setCrossfadeSeconds(Number(e.target.value))}
+                      aria-label="Thời gian đan xen từ 1 đến 12 giây"
+                    />
+                    <div className="crossfade-slider-scale">
+                      <span>{MIN_CROSSFADE_SECONDS}s</span>
+                      <span>6s</span>
+                      <span>{MAX_CROSSFADE_SECONDS}s</span>
+                    </div>
+                  </div>
+                )}
+              </div>
 
-        {/* Backend URL */}
-        <div className="settings-group">
-          <div className="settings-group-title">BACKEND DỰ PHÒNG (YT-DLP API)</div>
-          <div className="card-block settings-card">
-            <div className="settings-input-row">
-              <Server size={17} className="muted-icon" />
-              <input
-                type="url"
-                className="text-input-inline"
-                placeholder="Mặc định: cùng máy chủ (/api)"
-                value={apiUrl}
-                onChange={(e) => {
-                  setApiUrl(e.target.value);
-                  setApiBaseUrl(e.target.value);
-                }}
-              />
-            </div>
-            <div className="settings-divider" />
-            <button
-              type="button"
-              className="settings-btn-row"
-              onClick={handleTestBackend}
-              disabled={testingConn}
-            >
-              {testingConn ? (
-                <Loader2 size={17} className="spin accent-text" />
-              ) : (
-                <RefreshCw size={17} className="accent-text" />
-              )}
-              <span>Kiểm tra kết nối</span>
-            </button>
-            {connStatus && (
-              <p
-                className="settings-footnote"
-                style={{ color: connStatus.ok ? '#22c55e' : '#f97316' }}
-              >
-                {connStatus.msg}
-              </p>
-            )}
-          </div>
-        </div>
+              <div className="settings-row-divider" />
 
-        {/* Storage & Cache */}
-        <div className="settings-group">
-          <div className="settings-group-title">LƯU TRỮ & BỘ NHỚ ĐỆM</div>
-          <div className="card-block settings-card">
-            <div className="settings-toggle-row">
-              <span style={{ fontSize: 14 }}>Nhạc tải Offline</span>
-              <span className="row-sub-text" style={{ marginTop: 0 }}>
-                {records.length} bài ({totalStorageFormatted})
-              </span>
-            </div>
-            {records.length > 0 && (
-              <>
-                <div className="settings-divider" />
+              <div className="settings-modern-row">
+                <SkipForward size={17} className="accent-text shrink-0" />
+                <div className="settings-modern-row-body">
+                  <div className="settings-modern-row-title">Bỏ qua đoạn không có nhạc</div>
+                  <div className="settings-modern-row-sub">
+                    SponsorBlock · cắt intro nói chuyện &amp; nối trước outro
+                  </div>
+                </div>
                 <button
                   type="button"
-                  className="settings-btn-row danger-text"
-                  onClick={handleDeleteAllOffline}
+                  role="switch"
+                  aria-checked={sponsorBlockEnabled}
+                  className={`bin-toggle-switch ${sponsorBlockEnabled ? 'is-on' : ''}`}
+                  onClick={() => {
+                    const next = !sponsorBlockEnabled;
+                    setSponsorBlockEnabled(next);
+                    onShowToast(
+                      next
+                        ? 'Đã bật SponsorBlock (tự bỏ qua đoạn không có nhạc)'
+                        : 'Đã tắt SponsorBlock'
+                    );
+                  }}
                 >
-                  <Trash2 size={17} />
-                  <span>Xóa toàn bộ nhạc tải Offline</span>
+                  <span className="bin-toggle-knob" />
                 </button>
-              </>
-            )}
-            <div className="settings-divider" />
-            <button type="button" className="settings-btn-row danger-text" onClick={handleClearCache}>
-              <RefreshCw size={17} />
-              <span>Xóa cache URL & lời bài hát</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Song Transitions (Apple Music Style: Off / AutoMix / Crossfade 1-12s) */}
-        <div className="settings-group">
-          <div className="settings-group-title">CHUYỂN TIẾP BÀI HÁT</div>
-          <div className="card-block settings-card">
-            <div style={{ padding: '12px 0 8px' }}>
-              <div className="segmented-control" style={{ gridTemplateColumns: 'repeat(3, 1fr)', marginBottom: 10 }}>
-                {(
-                  [
-                    { key: 'off', label: 'Tắt' },
-                    { key: 'automix', label: 'AutoMix' },
-                    { key: 'crossfade', label: 'Đan xen' },
-                  ] as Array<{ key: TransitionMode; label: string }>
-                ).map((opt) => (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    className={`segmented-btn ${transitionMode === opt.key ? 'is-active' : ''}`}
-                    onClick={() => {
-                      setTransitionMode(opt.key);
-                      if (opt.key === 'automix') {
-                        onShowToast('Đã bật AutoMix — Chuyển tiếp thông minh kiểu DJ');
-                      } else if (opt.key === 'crossfade') {
-                        onShowToast(`Đã bật Đan xen (${crossfadeSeconds} giây)`);
-                      } else {
-                        onShowToast('Đã tắt chuyển tiếp bài hát');
-                      }
-                    }}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
               </div>
 
-              <p className="settings-footnote" style={{ marginBottom: transitionMode === 'crossfade' ? 12 : 2 }}>
-                {transitionMode === 'automix'
-                  ? 'AutoMix: Chuyển tiếp thông minh kiểu DJ — tự nhận diện outro cuối bài và khớp nhẹ nhịp để nối bài liền mạch.'
-                  : transitionMode === 'crossfade'
-                    ? 'Đan xen (Crossfade): Giảm dần âm lượng bài đang phát và tăng dần âm lượng bài kế tiếp mượt mà.'
-                    : 'Phát hết bài hiện tại rồi mới chuyển sang bài tiếp theo.'}
-              </p>
+              <div className="settings-row-divider" />
 
-              {transitionMode === 'crossfade' && (
-                <div className="crossfade-slider-wrap">
-                  <div className="crossfade-slider-head">
-                    <span>Thời gian đan xen</span>
-                    <strong className="accent-text">{crossfadeSeconds} giây</strong>
-                  </div>
-                  <input
-                    type="range"
-                    className="bin-range-slider"
-                    min={MIN_CROSSFADE_SECONDS}
-                    max={MAX_CROSSFADE_SECONDS}
-                    step={1}
-                    value={crossfadeSeconds}
-                    onChange={(e) => setCrossfadeSeconds(Number(e.target.value))}
-                    aria-label="Thời gian đan xen từ 1 đến 12 giây"
-                  />
-                  <div className="crossfade-slider-scale">
-                    <span>{MIN_CROSSFADE_SECONDS}s</span>
-                    <span>6s</span>
-                    <span>{MAX_CROSSFADE_SECONDS}s</span>
-                  </div>
+              <div className="settings-modern-row">
+                <Car size={17} className="muted-icon shrink-0" />
+                <div className="settings-modern-row-body">
+                  <div className="settings-modern-row-title">CarPlay &amp; Màn hình khóa</div>
                 </div>
-              )}
+                <span className="settings-modern-row-val">MediaSession iOS</span>
+              </div>
             </div>
-            <div className="settings-divider" />
-            <div className="settings-toggle-row">
-              <div style={{ minWidth: 0, paddingRight: 10 }}>
-                <div style={{ fontSize: 14, fontWeight: 500 }}>
-                  Tự bỏ qua đoạn không có nhạc (SponsorBlock)
+          </section>
+
+          {/* Group 2: Giao diện & Ứng dụng */}
+          <section className="settings-group">
+            <h3 className="settings-section-heading">Giao diện &amp; Ứng dụng</h3>
+            <div className="settings-modern-card">
+              <div className="settings-modern-row">
+                <HardDrive size={17} className="accent-text shrink-0" />
+                <div className="settings-modern-row-body">
+                  <div className="settings-modern-row-title">Nhạc tải Offline</div>
                 </div>
-                <div className="row-sub-text" style={{ marginTop: 2 }}>
-                  Bỏ qua intro nói chuyện &amp; nối AutoMix ngay trước đoạn outro của MV
-                </div>
+                <span className="settings-modern-row-val">
+                  {records.length} bài ({totalStorageFormatted})
+                </span>
               </div>
+
+              {records.length > 0 && (
+                <>
+                  <div className="settings-row-divider" />
+                  <button
+                    type="button"
+                    className="settings-modern-row is-clickable danger-text"
+                    onClick={handleDeleteAllOffline}
+                  >
+                    <Trash2 size={17} className="shrink-0" />
+                    <div className="settings-modern-row-body">
+                      <div className="settings-modern-row-title">Xóa toàn bộ nhạc tải Offline</div>
+                    </div>
+                    <ChevronRight size={16} className="muted-icon" />
+                  </button>
+                </>
+              )}
+
+              <div className="settings-row-divider" />
+
               <button
                 type="button"
-                role="switch"
-                aria-checked={sponsorBlockEnabled}
-                className={`bin-toggle-switch ${sponsorBlockEnabled ? 'is-on' : ''}`}
-                onClick={() => {
-                  const next = !sponsorBlockEnabled;
-                  setSponsorBlockEnabled(next);
-                  onShowToast(
-                    next
-                      ? 'Đã bật SponsorBlock (tự bỏ qua đoạn không có nhạc)'
-                      : 'Đã tắt SponsorBlock'
-                  );
-                }}
+                className="settings-modern-row is-clickable"
+                onClick={handleClearCache}
               >
-                <span className="bin-toggle-knob" />
+                <RefreshCw size={17} className="accent-text shrink-0" />
+                <div className="settings-modern-row-body">
+                  <div className="settings-modern-row-title">Xóa cache URL &amp; lời bài hát</div>
+                </div>
+                <ChevronRight size={16} className="muted-icon" />
+              </button>
+
+              <div className="settings-row-divider" />
+
+              <div className="settings-modern-row">
+                <Server size={17} className="muted-icon shrink-0" />
+                <input
+                  type="url"
+                  className="text-input-inline"
+                  placeholder="Backend dự phòng: mặc định (/api)"
+                  value={apiUrl}
+                  onChange={(e) => {
+                    setApiUrl(e.target.value);
+                    setApiBaseUrl(e.target.value);
+                  }}
+                />
+              </div>
+
+              <div className="settings-row-divider" />
+
+              <button
+                type="button"
+                className="settings-modern-row is-clickable"
+                onClick={handleTestBackend}
+                disabled={testingConn}
+              >
+                {testingConn ? (
+                  <Loader2 size={17} className="spin accent-text shrink-0" />
+                ) : (
+                  <RefreshCw size={17} className="accent-text shrink-0" />
+                )}
+                <div className="settings-modern-row-body">
+                  <div className="settings-modern-row-title">Kiểm tra kết nối máy chủ</div>
+                  {connStatus && (
+                    <div
+                      className="settings-modern-row-sub"
+                      style={{ color: connStatus.ok ? '#22c55e' : '#f97316' }}
+                    >
+                      {connStatus.msg}
+                    </div>
+                  )}
+                </div>
+                <ChevronRight size={16} className="muted-icon" />
               </button>
             </div>
-            <div className="settings-divider" />
-            <div className="settings-toggle-row">
-              <span style={{ fontSize: 14 }}>CarPlay & Màn hình khóa</span>
-              <span className="row-sub-text" style={{ marginTop: 0 }}>
-                MediaSession chuẩn iOS
-              </span>
-            </div>
-          </div>
-        </div>
+          </section>
 
-        {/* PWA iPhone Guide */}
-        <div className="settings-group">
-          <div className="settings-group-title">CÀI ĐẶT NHƯ APP TRÊN IPHONE</div>
-          <div className="card-block settings-card">
-            <div className="settings-status-row">
-              <Smartphone size={20} className="accent-text shrink-0" />
-              <div className="row-sub-text" style={{ lineHeight: 1.5 }}>
-                Mở trang này bằng <strong>Safari</strong> trên iPhone → bấm nút{' '}
-                <strong>Chia sẻ (Share)</strong> → chọn{' '}
-                <strong>Thêm vào Màn hình chính (Add to Home Screen)</strong> để chạy toàn màn hình,
-                nghe nhạc nền khi khóa máy và điều khiển qua <strong>CarPlay Now Playing</strong>.
+          {/* Group 3: Hỗ trợ & Thông tin */}
+          <section className="settings-group">
+            <h3 className="settings-section-heading">Hỗ trợ &amp; Thông tin</h3>
+            <div className="settings-modern-card">
+              <button
+                type="button"
+                className="settings-modern-row is-clickable"
+                onClick={() => openUpgradeModal()}
+              >
+                <KeyRound size={17} className="accent-text shrink-0" />
+                <div className="settings-modern-row-body">
+                  <div className="settings-modern-row-title">
+                    {isPro ? 'Quản lý gói / Nhập License Key' : 'Nhập mã kích hoạt (License Key)'}
+                  </div>
+                </div>
+                <ChevronRight size={16} className="muted-icon" />
+              </button>
+
+              <div className="settings-row-divider" />
+
+              <div className="settings-modern-row" style={{ alignItems: 'flex-start' }}>
+                <Smartphone size={18} className="accent-text shrink-0" style={{ marginTop: 2 }} />
+                <div className="settings-modern-row-body">
+                  <div className="settings-modern-row-title">Cài đặt như App trên iPhone</div>
+                  <div className="settings-modern-row-sub" style={{ lineHeight: 1.5, marginTop: 4 }}>
+                    Mở bằng <strong>Safari</strong> → bấm <strong>Chia sẻ (Share)</strong> → chọn{' '}
+                    <strong>Thêm vào Màn hình chính</strong> để chạy toàn màn hình, nghe nhạc nền và
+                    dùng <strong>CarPlay</strong>.
+                  </div>
+                </div>
+              </div>
+
+              <div className="settings-row-divider" />
+
+              <div className="settings-modern-row">
+                <img
+                  src="/icons/icon-192.png"
+                  alt="BinMusic"
+                  style={{ width: 32, height: 32, borderRadius: 8, flexShrink: 0 }}
+                />
+                <div className="settings-modern-row-body">
+                  <div className="settings-modern-row-title">BinMusic</div>
+                  <div className="settings-modern-row-sub">Phiên bản {__APP_VERSION__}</div>
+                </div>
               </div>
             </div>
+          </section>
+
+          {/* Compact Tap-to-Copy Device ID Footer */}
+          <div className="settings-device-footer">
+            <button
+              type="button"
+              className={`settings-device-id-btn ${copiedDeviceId ? 'is-copied' : ''}`}
+              onClick={() => void handleCopyDeviceId()}
+              title="Chạm để sao chép đầy đủ Device ID"
+            >
+              {copiedDeviceId ? (
+                <>
+                  <Check size={12} className="accent-text shrink-0" />
+                  <span className="accent-text">Đã sao chép</span>
+                </>
+              ) : (
+                <>
+                  <span className="settings-device-id-text">Device ID: {deviceId}</span>
+                  <Copy size={11} className="shrink-0" />
+                </>
+              )}
+            </button>
           </div>
         </div>
-
-        {/* Compact Tap-to-Copy Device ID Footer */}
-        <div className="settings-device-footer">
-          <button
-            type="button"
-            className={`settings-device-id-btn ${copiedDeviceId ? 'is-copied' : ''}`}
-            onClick={() => void handleCopyDeviceId()}
-            title="Chạm để sao chép đầy đủ Device ID"
-          >
-            {copiedDeviceId ? (
-              <>
-                <Check size={12} className="accent-text shrink-0" />
-                <span className="accent-text">Đã sao chép</span>
-              </>
-            ) : (
-              <>
-                <span className="settings-device-id-text">Device ID: {deviceId}</span>
-                <Copy size={11} className="shrink-0" />
-              </>
-            )}
-          </button>
-        </div>
       </div>
+
+      {/* Account Management Sheet (when tapping sticky header while signed in) */}
+      {showAccountSheet && isSignedIn && (
+        <div className="sheet-backdrop" onClick={() => setShowAccountSheet(false)}>
+          <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-handle" />
+            <div className="sheet-header">
+              <h3>Tài khoản của bạn</h3>
+              <button
+                type="button"
+                className="pill-secondary"
+                style={{ padding: '6px 12px', fontSize: 12 }}
+                onClick={() => setShowAccountSheet(false)}
+              >
+                Đóng
+              </button>
+            </div>
+            <div className="sheet-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '4px 0 8px' }}>
+                {youtubeAccountAvatar ? (
+                  <img
+                    src={youtubeAccountAvatar}
+                    alt={youtubeAccountName || 'Avatar'}
+                    className="settings-avatar-img"
+                  />
+                ) : (
+                  <div className="settings-avatar-fallback">{accountInitial}</div>
+                )}
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div className="row-main-text" style={{ fontSize: 16 }}>
+                    {youtubeAccountName || 'Tài khoản Google'}
+                  </div>
+                  {youtubeAccountEmail && (
+                    <div className="row-sub-text truncate">{youtubeAccountEmail}</div>
+                  )}
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      marginTop: 4,
+                      fontSize: 12,
+                      fontWeight: 600,
+                      color: '#22c55e',
+                    }}
+                  >
+                    <CheckCircle2 size={13} />
+                    <span>Đã kết nối YouTube</span>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className="pill-secondary"
+                style={{ width: '100%', justifyContent: 'center', gap: 8 }}
+                onClick={() => {
+                  setShowAccountSheet(false);
+                  openUpgradeModal();
+                }}
+              >
+                <Crown size={15} className="accent-text" />
+                <span>{isPro ? 'Quản lý gói BinMusic Pro' : 'Nâng cấp BinMusic Pro'}</span>
+              </button>
+
+              <button
+                type="button"
+                className="pill-secondary danger-text"
+                style={{
+                  width: '100%',
+                  justifyContent: 'center',
+                  gap: 8,
+                  borderColor: 'rgba(248, 113, 113, 0.35)',
+                }}
+                onClick={handleLogout}
+              >
+                <LogOut size={15} />
+                <span>Đăng xuất tài khoản</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Google OAuth Login Modal */}
       {showLoginModal && (
@@ -722,7 +832,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       onClick={handleCopyAndOpenGoogle}
                     >
                       <Copy size={15} />
-                      <span>Sao chép mã & Mở Google Đăng nhập</span>
+                      <span>Sao chép mã &amp; Mở Google Đăng nhập</span>
                       <ExternalLink size={14} />
                     </button>
 
