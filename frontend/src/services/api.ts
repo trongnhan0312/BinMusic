@@ -787,14 +787,21 @@ export async function logoutYouTubeServer(): Promise<void> {
   }
 }
 
-const _homeFeedCache = new Map<HomeFeedMode, HomeFeedPage>();
+const CLIENT_HOME_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const _homeFeedCache = new Map<HomeFeedMode, { page: HomeFeedPage; expiresAt: number }>();
 
 export function invalidateClientHomeCache(): void {
   _homeFeedCache.clear();
 }
 
 export function getCachedHomeFeed(mode: HomeFeedMode): HomeFeedPage | null {
-  return _homeFeedCache.get(mode) ?? null;
+  const entry = _homeFeedCache.get(mode);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    _homeFeedCache.delete(mode);
+    return null;
+  }
+  return entry.page;
 }
 
 export async function fetchHomeFeed(
@@ -803,7 +810,7 @@ export async function fetchHomeFeed(
   forceRefresh = false
 ): Promise<HomeFeedPage> {
   if (!continuation && !forceRefresh) {
-    const cached = _homeFeedCache.get(mode);
+    const cached = getCachedHomeFeed(mode);
     if (cached) return cached;
   }
   await ensureFreshYouTubeOAuth();
@@ -824,7 +831,7 @@ export async function fetchHomeFeed(
     });
   }
   if (!continuation) {
-    _homeFeedCache.set(mode, page);
+    _homeFeedCache.set(mode, { page, expiresAt: Date.now() + CLIENT_HOME_CACHE_TTL_MS });
   }
   return page;
 }

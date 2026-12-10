@@ -40,11 +40,12 @@ _USER_AGENT = (
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
 )
 
-STREAM_CACHE_TTL = 20 * 60  # 20 minutes
-HOME_CACHE_TTL = 20 * 60  # 20 minutes (strictly isolated per guest vs auth_<hash>)
-SEARCH_CACHE_TTL = 20 * 60  # 20 minutes
+STREAM_CACHE_TTL = 4 * 60 * 60  # 4 hours
+HOME_CACHE_TTL = 10 * 60  # 10 minutes (strictly isolated per guest vs auth_<hash>)
+SEARCH_CACHE_TTL = 15 * 60  # 15 minutes (up to 500 normalized queries)
 SUGGESTIONS_CACHE_TTL = 15 * 60  # 15 minutes
-LYRICS_CACHE_TTL = 60 * 60  # 1 hour in RAM (backed by 7-day SQLite persistent cache)
+LYRICS_CACHE_TTL = 24 * 60 * 60  # 24 hours in RAM (backed by 7-day SQLite persistent cache)
+SPONSORBLOCK_CACHE_TTL = 24 * 60 * 60  # 24 hours in RAM
 LYRICS_CACHE_VERSION = "v3"
 _stream_cache: Dict[str, Tuple[dict, float]] = {}
 _home_cache: Dict[str, Tuple[dict, float]] = {}

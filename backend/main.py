@@ -16,6 +16,7 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -244,7 +245,7 @@ async def lifespan(application: FastAPI):
         follow_redirects=True,
         limits=httpx.Limits(
             max_keepalive_connections=30,
-            max_connections=60,
+            max_connections=100,
             keepalive_expiry=60.0,
         ),
     )
@@ -252,16 +253,38 @@ async def lifespan(application: FastAPI):
     set_shared_http_client(http_client)
     set_yt_shared_http_client(http_client)
     asyncio.create_task(warm_innertube_visitor_data(http_client))
+
+    async def _periodic_activity_flush() -> None:
+        while True:
+            try:
+                await asyncio.sleep(60.0)
+                await asyncio.to_thread(licensing_store.flush_pending_activity_sync)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug("Periodic activity flush failed: %s", exc)
+
+    flush_task = asyncio.create_task(_periodic_activity_flush())
     try:
         yield
     finally:
+        flush_task.cancel()
+        try:
+            await flush_task
+        except asyncio.CancelledError:
+            pass
+        try:
+            await asyncio.to_thread(licensing_store.flush_pending_activity_sync)
+        except Exception:
+            pass
         set_shared_http_client(None)
         set_yt_shared_http_client(None)
         await http_client.aclose()
 
 
-app = FastAPI(title="BinMusic Self-Host Server", version="2.3.0", lifespan=lifespan)
+app = FastAPI(title="BinMusic Self-Host Server", version="2.4.1", lifespan=lifespan)
 
+app.add_middleware(GZipMiddleware, minimum_size=500)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -271,11 +294,11 @@ app.add_middleware(
 )
 
 # ---------------------------------------------------------------------------
-# Lightweight Per-IP Rate Limiter (protects Mac mini from bots / request floods)
+# Lightweight Per-IP / Device Rate Limiter (protects Mac mini from bots / floods)
 # ---------------------------------------------------------------------------
 
-RATE_LIMIT_MAX_REQUESTS = max(10, int(os.getenv("RATE_LIMIT_PER_MINUTE", "40")))
-BILLING_RATE_LIMIT_MAX_REQUESTS = max(5, int(os.getenv("BILLING_RATE_LIMIT_PER_MINUTE", "15")))
+RATE_LIMIT_MAX_REQUESTS = max(10, int(os.getenv("RATE_LIMIT_PER_MINUTE", "60")))
+BILLING_RATE_LIMIT_MAX_REQUESTS = max(5, int(os.getenv("BILLING_RATE_LIMIT_PER_MINUTE", "10")))
 RATE_LIMIT_WINDOW_SECONDS = 60.0
 _RATE_LIMITED_PREFIXES = (
     "/search",
@@ -328,6 +351,28 @@ def _is_strict_rate_limited_path(path: str) -> bool:
 
 
 @app.middleware("http")
+async def cache_control_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    if "cache-control" in response.headers:
+        return response
+    norm = _normalize_api_path(request.url.path)
+    if norm.startswith(("/license", "/admin", "/billing", "/device")):
+        response.headers["Cache-Control"] = "no-store"
+    elif request.method == "GET" and response.status_code < 400:
+        if norm.startswith(("/lyrics", "/cover", "/sponsorblock")):
+            response.headers["Cache-Control"] = "public, max-age=86400, stale-while-revalidate=3600"
+        elif norm.startswith(("/home", "/trending", "/recommendations")):
+            has_user_auth = bool(
+                request.headers.get("authorization") or request.headers.get("x-youtube-oauth")
+            )
+            if has_user_auth:
+                response.headers["Cache-Control"] = "private, max-age=60"
+            else:
+                response.headers["Cache-Control"] = "public, max-age=300, stale-while-revalidate=600"
+    return response
+
+
+@app.middleware("http")
 async def ip_rate_limit_middleware(request: Request, call_next):
     global _rate_limit_last_gc
     if request.method in ("OPTIONS", "HEAD"):
@@ -341,13 +386,15 @@ async def ip_rate_limit_middleware(request: Request, call_next):
     now = time.monotonic()
     cutoff = now - RATE_LIMIT_WINDOW_SECONDS
     client_ip = _extract_client_ip(request)
+    dev_key = sanitize_device_id(request.headers.get("x-device-id")) or ""
+    rate_key = f"{client_ip}:{dev_key}" if dev_key else client_ip
     limit = BILLING_RATE_LIMIT_MAX_REQUESTS if is_strict else RATE_LIMIT_MAX_REQUESTS
     buckets = _strict_rate_limit_buckets if is_strict else _rate_limit_buckets
 
-    bucket = buckets.get(client_ip)
+    bucket = buckets.get(rate_key)
     if bucket is None:
         bucket = deque()
-        buckets[client_ip] = bucket
+        buckets[rate_key] = bucket
 
     while bucket and bucket[0] <= cutoff:
         bucket.popleft()

@@ -50,6 +50,10 @@ cat > "${PLIST_PATH}" <<EOF
     <string>0.0.0.0</string>
     <string>--port</string>
     <string>${PORT}</string>
+    <string>--loop</string>
+    <string>uvloop</string>
+    <string>--http</string>
+    <string>httptools</string>
     <string>--proxy-headers</string>
     <string>--forwarded-allow-ips=*</string>
   </array>

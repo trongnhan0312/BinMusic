@@ -1,24 +1,46 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Home, ListMusic, Loader2, Lock, RefreshCw, Search, Settings } from 'lucide-react';
 import { AddToPlaylistModal } from './components/AddToPlaylistModal';
-import { FullPlayerModal } from './components/FullPlayerModal';
 import { MiniPlayerBar } from './components/MiniPlayerBar';
-import { QueueDrawer } from './components/QueueDrawer';
 import { TrackActionSheet } from './components/TrackActionSheet';
-import { UpgradeModal } from './components/UpgradeModal';
 import { EntitlementProvider, useEntitlement } from './context/EntitlementContext';
 import { LibraryProvider } from './context/LibraryContext';
 import { OfflineProvider } from './context/OfflineContext';
 import { PlayerProvider, usePlayer } from './context/PlayerContext';
-import { AdminPage } from './pages/AdminPage';
-import { DownloadsPage } from './pages/DownloadsPage';
 import { HomePage } from './pages/HomePage';
-import { LibraryPage } from './pages/LibraryPage';
-import { PlaylistDetailPage } from './pages/PlaylistDetailPage';
-import { RemotePlaylistPage } from './pages/RemotePlaylistPage';
-import { SearchPage } from './pages/SearchPage';
-import { SettingsPage } from './pages/SettingsPage';
+
+// Lazy-loaded chunks to shrink initial mobile JS bundle
+const AdminPage = lazy(() =>
+  import('./pages/AdminPage').then((m) => ({ default: m.AdminPage }))
+);
+const UpgradeModal = lazy(() =>
+  import('./components/UpgradeModal').then((m) => ({ default: m.UpgradeModal }))
+);
+const FullPlayerModal = lazy(() =>
+  import('./components/FullPlayerModal').then((m) => ({ default: m.FullPlayerModal }))
+);
+const QueueDrawer = lazy(() =>
+  import('./components/QueueDrawer').then((m) => ({ default: m.QueueDrawer }))
+);
+const SearchPage = lazy(() =>
+  import('./pages/SearchPage').then((m) => ({ default: m.SearchPage }))
+);
+const LibraryPage = lazy(() =>
+  import('./pages/LibraryPage').then((m) => ({ default: m.LibraryPage }))
+);
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+);
+const DownloadsPage = lazy(() =>
+  import('./pages/DownloadsPage').then((m) => ({ default: m.DownloadsPage }))
+);
+const PlaylistDetailPage = lazy(() =>
+  import('./pages/PlaylistDetailPage').then((m) => ({ default: m.PlaylistDetailPage }))
+);
+const RemotePlaylistPage = lazy(() =>
+  import('./pages/RemotePlaylistPage').then((m) => ({ default: m.RemotePlaylistPage }))
+);
 import {
   fetchAuthStatus,
   fetchHomeFeed,
@@ -43,7 +65,7 @@ const AppShell: React.FC = () => {
     playNext,
     appendToQueue,
   } = usePlayer();
-  const { refreshEntitlement } = useEntitlement();
+  const { refreshEntitlement, upgradeModalOpen } = useEntitlement();
 
   const [checkingAccess, setCheckingAccess] = useState(true);
   const [lockedByPasscode, setLockedByPasscode] = useState(false);
@@ -330,7 +352,17 @@ const AppShell: React.FC = () => {
         </button>
       )}
 
-      <main className={`app-main ${currentTrack ? 'has-mini' : ''}`}>{renderMainContent()}</main>
+      <main className={`app-main ${currentTrack ? 'has-mini' : ''}`}>
+        <Suspense
+          fallback={
+            <div className="center-state" style={{ paddingTop: 64 }}>
+              <Loader2 size={22} className="spin accent-text" />
+            </div>
+          }
+        >
+          {renderMainContent()}
+        </Suspense>
+      </main>
 
       {/* Bottom Floating MiniPlayer + Docked Tab Bar (portaled to document.body for true iOS PWA bottom: 0) */}
       {typeof document !== 'undefined' &&
@@ -388,16 +420,24 @@ const AppShell: React.FC = () => {
           document.body
         )}
 
-      {/* Overlays */}
-      <FullPlayerModal
-        isOpen={showFullPlayer}
-        onClose={() => setShowFullPlayer(false)}
-        onOpenQueue={() => setShowQueue(true)}
-        onAddToPlaylist={(tr) => setPlaylistModalTrack(tr)}
-        onShowToast={showToast}
-      />
+      {/* Overlays (lazy-loaded on demand) */}
+      {showFullPlayer && (
+        <Suspense fallback={null}>
+          <FullPlayerModal
+            isOpen={showFullPlayer}
+            onClose={() => setShowFullPlayer(false)}
+            onOpenQueue={() => setShowQueue(true)}
+            onAddToPlaylist={(tr) => setPlaylistModalTrack(tr)}
+            onShowToast={showToast}
+          />
+        </Suspense>
+      )}
 
-      <QueueDrawer isOpen={showQueue} onClose={() => setShowQueue(false)} />
+      {showQueue && (
+        <Suspense fallback={null}>
+          <QueueDrawer isOpen={showQueue} onClose={() => setShowQueue(false)} />
+        </Suspense>
+      )}
 
       <TrackActionSheet
         track={actionTrack}
@@ -424,13 +464,17 @@ const AppShell: React.FC = () => {
         onAdded={(plName) => showToast(`Đã thêm vào "${plName}"`)}
       />
 
-      <UpgradeModal
-        isYoutubeLoggedIn={isYoutubeLoggedIn && !isYoutubeSessionExpired}
-        youtubeAccountEmail={youtubeAccountEmail}
-        youtubeAccountName={youtubeAccountName}
-        onAuthChanged={handleAuthChanged}
-        onShowToast={showToast}
-      />
+      {upgradeModalOpen && (
+        <Suspense fallback={null}>
+          <UpgradeModal
+            isYoutubeLoggedIn={isYoutubeLoggedIn && !isYoutubeSessionExpired}
+            youtubeAccountEmail={youtubeAccountEmail}
+            youtubeAccountName={youtubeAccountName}
+            onAuthChanged={handleAuthChanged}
+            onShowToast={showToast}
+          />
+        </Suspense>
+      )}
 
       {toastMessage && <div className="toast-pill">{toastMessage}</div>}
 
@@ -458,7 +502,19 @@ export const App: React.FC = () => {
     typeof window !== 'undefined' && /^\/admin\/?$/.test(window.location.pathname);
 
   if (isAdminRoute) {
-    return <AdminPage />;
+    return (
+      <Suspense
+        fallback={
+          <div className="app-shell">
+            <div className="center-state" style={{ flex: 1 }}>
+              <Loader2 size={24} className="spin accent-text" />
+            </div>
+          </div>
+        }
+      >
+        <AdminPage />
+      </Suspense>
+    );
   }
 
   return (

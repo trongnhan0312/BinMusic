@@ -2718,7 +2718,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   useEffect(() => {
+    if (document.hidden && !isPlaying) return;
     const t = window.setTimeout(() => {
+      if (document.hidden && !livePlayingRef.current) return;
       void sendDeviceHeartbeat({
         isPlaying,
         currentTrack: isPlayingAd && currentAd ? currentAd.title : currentTrack?.title ?? null,

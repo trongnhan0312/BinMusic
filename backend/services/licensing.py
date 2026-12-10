@@ -166,6 +166,10 @@ class LicensingStore:
         self._entitlement_sf = SingleFlight()
         self._last_seen_throttle: Dict[str, float] = {}
         self.online_devices: Dict[str, Dict[str, Any]] = {}
+        # Write-batching buffer flushed to SQLite in 1 transaction every 60s
+        self._pending_activity: Dict[str, Dict[str, Any]] = {}
+        self._blocked_devices: set = set()
+        self._activity_lock = threading.Lock()
 
     def _get_conn(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -175,6 +179,7 @@ class LicensingStore:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA cache_size=-64000;")
             conn.execute("PRAGMA temp_store=MEMORY;")
             conn.executescript(
                 """
@@ -293,6 +298,9 @@ class LicensingStore:
                 (mig_now + 365 * 86400,),
             )
             conn.commit()
+            blocked_rows = conn.execute("SELECT device_id FROM devices WHERE is_blocked = 1").fetchall()
+            with self._activity_lock:
+                self._blocked_devices = {str(r[0]) for r in blocked_rows}
             self._conn = conn
         return self._conn
 
@@ -511,6 +519,77 @@ class LicensingStore:
         for did in stale:
             self.online_devices.pop(did, None)
 
+    def _buffer_activity(
+        self,
+        device_id: str,
+        now: float,
+        user_agent: str = "",
+        device_model: Optional[str] = None,
+        increment_play: bool = False,
+    ) -> None:
+        clean_model = unquote((device_model or "").strip())[:120]
+        clean_ua = (user_agent or "")[:240]
+        with self._activity_lock:
+            entry = self._pending_activity.get(device_id)
+            if entry is None:
+                self._pending_activity[device_id] = {
+                    "last_seen_at": now,
+                    "delta_plays": 1 if increment_play else 0,
+                    "device_model": clean_model,
+                    "user_agent": clean_ua,
+                }
+            else:
+                if now > entry["last_seen_at"]:
+                    entry["last_seen_at"] = now
+                if increment_play:
+                    entry["delta_plays"] += 1
+                if clean_model:
+                    entry["device_model"] = clean_model
+                if clean_ua:
+                    entry["user_agent"] = clean_ua
+
+    def flush_pending_activity_sync(self) -> int:
+        """Flushes all buffered last_seen_at and play_count updates to SQLite in 1 transaction."""
+        with self._activity_lock:
+            if not self._pending_activity:
+                return 0
+            batch = self._pending_activity
+            self._pending_activity = {}
+
+        flushed = 0
+        with self._lock:
+            conn = self._get_conn()
+            for dev_id, item in batch.items():
+                last_seen = float(item["last_seen_at"])
+                delta_plays = int(item["delta_plays"] or 0)
+                model = str(item.get("device_model") or "")
+                ua = str(item.get("user_agent") or "")
+                cur = conn.execute(
+                    """
+                    UPDATE devices
+                    SET last_seen_at = MAX(last_seen_at, ?),
+                        total_plays = total_plays + ?,
+                        device_model = CASE WHEN ? != '' THEN ? ELSE device_model END,
+                        user_agent = CASE WHEN ? != '' THEN ? ELSE user_agent END
+                    WHERE device_id = ?
+                    """,
+                    (last_seen, delta_plays, model, model, ua, ua, dev_id),
+                )
+                if cur.rowcount == 0:
+                    platform = detect_platform(ua)
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO devices (
+                            device_id, platform, device_model, user_agent, plan, expires_at,
+                            is_blocked, created_at, last_seen_at, total_plays, active_license_key
+                        ) VALUES (?, ?, ?, ?, 'FREE', NULL, 0, ?, ?, ?, NULL)
+                        """,
+                        (dev_id, platform, model, ua, last_seen, last_seen, delta_plays),
+                    )
+                flushed += 1
+            conn.commit()
+        return flushed
+
     def record_heartbeat_sync(
         self,
         device_id: str,
@@ -519,7 +598,7 @@ class LicensingStore:
         current_track: Optional[str] = None,
         user_agent: str = "",
     ) -> dict:
-        """Ultra-lightweight in-memory heartbeat (only touches SQLite when new/model changed/throttled)."""
+        """Ultra-lightweight RAM-only heartbeat (batched to SQLite every 60s)."""
         now = time.time()
         clean_model = unquote((device_model or "").strip())[:120]
         clean_track = (current_track or "").strip()[:160] or None
@@ -533,19 +612,13 @@ class LicensingStore:
         if len(self.online_devices) > 500:
             self._prune_stale_online(now)
 
-        # Only touch SQLite if needed (throttled every 45s or on first seen / model change)
-        last_touch = self._last_seen_throttle.get(device_id, 0.0)
-        if now - last_touch >= 45.0 or last_touch == 0.0:
-            with self._lock:
-                conn = self._get_conn()
-                self._ensure_device_row_locked(
-                    conn,
-                    device_id,
-                    user_agent=user_agent,
-                    device_model=clean_model,
-                    increment_play=False,
-                )
-
+        self._buffer_activity(
+            device_id,
+            now=now,
+            user_agent=user_agent,
+            device_model=clean_model,
+            increment_play=False,
+        )
         return {"ok": True, "online": True}
 
     def mark_device_offline(self, device_id: str) -> None:
@@ -657,17 +730,16 @@ class LicensingStore:
         device_model: Optional[str] = None,
         increment_play: bool = False,
     ) -> bool:
-        """Touches device presence / play count and returns whether the device is blocked."""
-        with self._lock:
-            conn = self._get_conn()
-            row = self._ensure_device_row_locked(
-                conn,
-                device_id,
-                user_agent=user_agent,
-                device_model=device_model,
-                increment_play=increment_play,
-            )
-            return bool(row["is_blocked"])
+        """Buffers device presence / play count in RAM (flushed every 60s) and checks blocked set in 0ms."""
+        self._buffer_activity(
+            device_id,
+            now=time.time(),
+            user_agent=user_agent,
+            device_model=device_model,
+            increment_play=increment_play,
+        )
+        with self._activity_lock:
+            return device_id in self._blocked_devices
 
     def _issue_unique_key_locked(
         self,
@@ -1108,6 +1180,7 @@ class LicensingStore:
         }
 
     def admin_stats_sync(self, server_uptime_seconds: float = 0.0) -> dict:
+        self.flush_pending_activity_sync()
         now = time.time()
         self._prune_stale_online(now)
         online_now = len(self.online_devices)
@@ -1282,6 +1355,7 @@ class LicensingStore:
             }
 
     def admin_list_devices_sync(self, query: str = "", limit: int = 100) -> List[dict]:
+        self.flush_pending_activity_sync()
         q = (query or "").strip().lower()
         lim = max(1, min(500, int(limit)))
         now = time.time()
@@ -1352,6 +1426,11 @@ class LicensingStore:
 
             if is_blocked is not None:
                 next_blocked = 1 if is_blocked else 0
+                with self._activity_lock:
+                    if next_blocked:
+                        self._blocked_devices.add(device_id)
+                    else:
+                        self._blocked_devices.discard(device_id)
 
             conn.execute(
                 "UPDATE devices SET plan = ?, expires_at = ?, is_blocked = ? WHERE device_id = ?",
