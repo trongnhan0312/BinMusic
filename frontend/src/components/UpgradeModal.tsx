@@ -1,11 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
   Copy,
   Crown,
+  ExternalLink,
   KeyRound,
   Loader2,
+  LogIn,
+  ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -14,10 +17,17 @@ import {
   activateLicenseKey,
   createBillingOrder,
   fetchBillingOrderStatus,
+  pollYouTubeDeviceLogin,
+  saveYouTubeOAuth,
+  startYouTubeDeviceLogin,
 } from '../services/api';
-import { BillingOrder } from '../types/music';
+import { BillingOrder, YouTubeAuthStatus } from '../types/music';
 
 interface UpgradeModalProps {
+  isYoutubeLoggedIn: boolean;
+  youtubeAccountEmail: string | null;
+  youtubeAccountName: string | null;
+  onAuthChanged: (override?: YouTubeAuthStatus) => void;
   onShowToast: (msg: string) => void;
 }
 
@@ -28,7 +38,13 @@ function formatVnd(amount: number, currency = 'VND'): string {
   return `${amount.toLocaleString()} ${currency}`;
 }
 
-export const UpgradeModal: React.FC<UpgradeModalProps> = ({ onShowToast }) => {
+export const UpgradeModal: React.FC<UpgradeModalProps> = ({
+  isYoutubeLoggedIn,
+  youtubeAccountEmail,
+  youtubeAccountName,
+  onAuthChanged,
+  onShowToast,
+}) => {
   const {
     entitlement,
     isPro,
@@ -38,6 +54,7 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ onShowToast }) => {
     upgradeReason,
     closeUpgradeModal,
     applyEntitlement,
+    refreshEntitlement,
   } = useEntitlement();
 
   const [selectedPlan, setSelectedPlan] = useState<'MONTHLY' | 'YEARLY'>('YEARLY');
@@ -47,12 +64,127 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ onShowToast }) => {
   const [activatingKey, setActivatingKey] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // Embedded Google/YouTube login flow for users who haven't signed in before purchasing
+  const [showInlineLogin, setShowInlineLogin] = useState(false);
+  const [loginLoading, setLoginLoading] = useState(false);
+  const [loginPolling, setLoginPolling] = useState(false);
+  const [loginInfo, setLoginInfo] = useState<{
+    device_code: string;
+    user_code: string;
+    verification_url: string;
+    interval: number;
+  } | null>(null);
+  const loginPollLockRef = useRef(false);
+
   useEffect(() => {
     if (!upgradeModalOpen) {
       setFeedback(null);
       setOrder(null);
+      setShowInlineLogin(false);
+      setLoginInfo(null);
     }
   }, [upgradeModalOpen]);
+
+  const startInlineLogin = useCallback(async () => {
+    setShowInlineLogin(true);
+    setLoginLoading(true);
+    setFeedback(null);
+    try {
+      const res = await startYouTubeDeviceLogin();
+      setLoginInfo({
+        device_code: res.device_code,
+        user_code: res.user_code,
+        verification_url: res.verification_url || 'https://www.google.com/device',
+        interval: Math.max(5, res.interval || 5),
+      });
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Không thể tạo mã đăng nhập Google.',
+      });
+    } finally {
+      setLoginLoading(false);
+    }
+  }, []);
+
+  const pollInlineLoginOnce = useCallback(
+    async (deviceCode: string, manual = false) => {
+      if (!deviceCode || loginPollLockRef.current) return;
+      loginPollLockRef.current = true;
+      if (manual) setLoginPolling(true);
+      try {
+        const res = await pollYouTubeDeviceLogin(deviceCode);
+        if (res.status === 'authorized' && res.access_token) {
+          const name = res.user?.name ?? null;
+          const email = res.user?.email ?? null;
+          const avatar = res.user?.avatar ?? null;
+          saveYouTubeOAuth({
+            access_token: res.access_token,
+            refresh_token: res.refresh_token,
+            expires_in: res.expires_in,
+            name,
+            email,
+            avatar,
+          });
+          setShowInlineLogin(false);
+          setLoginInfo(null);
+          onAuthChanged({
+            loggedIn: true,
+            connected: true,
+            accountName: name,
+            accountEmail: email,
+            accountAvatar: avatar,
+            expired: false,
+          });
+          const refreshed = await refreshEntitlement(true);
+          if (refreshed?.isPro) {
+            setFeedback({
+              ok: true,
+              text: 'Tài khoản này đã có gói Pro — đã tự động khôi phục quyền Pro trên thiết bị của bạn!',
+            });
+            onShowToast('Đã khôi phục gói BinMusic Pro!');
+          } else {
+            setFeedback({
+              ok: true,
+              text: 'Đăng nhập thành công! Bạn có thể bấm Thanh toán ngay.',
+            });
+            onShowToast('Đăng nhập thành công!');
+          }
+        } else if (res.status === 'error') {
+          setFeedback({
+            ok: false,
+            text: res.error || 'Mã đăng nhập đã hết hạn hoặc bị từ chối.',
+          });
+        } else if (manual) {
+          onShowToast('Google chưa xác nhận xong, vui lòng hoàn tất nhập mã.');
+        }
+      } catch {
+        // ignore transient errors
+      } finally {
+        loginPollLockRef.current = false;
+        if (manual) setLoginPolling(false);
+      }
+    },
+    [onAuthChanged, onShowToast, refreshEntitlement]
+  );
+
+  useEffect(() => {
+    if (!upgradeModalOpen || !showInlineLogin || !loginInfo?.device_code) return;
+    const code = loginInfo.device_code;
+    const timer = window.setInterval(() => {
+      void pollInlineLoginOnce(code, false);
+    }, loginInfo.interval * 1000);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        void pollInlineLoginOnce(code, false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [upgradeModalOpen, showInlineLogin, loginInfo, pollInlineLoginOnce]);
 
   // Poll pending order every 3s until PAID or EXPIRED
   useEffect(() => {
@@ -87,8 +219,13 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ onShowToast }) => {
   const monthlyPrice = entitlement.pricing?.monthly?.amount ?? 29000;
   const yearlyPrice = entitlement.pricing?.yearly?.amount ?? 249000;
   const currency = entitlement.pricing?.monthly?.currency ?? 'VND';
+  const accountDisplay = youtubeAccountEmail || youtubeAccountName || entitlement.userEmail || null;
 
   const handleCreateOrder = async () => {
+    if (!isYoutubeLoggedIn) {
+      await startInlineLogin();
+      return;
+    }
     setCreatingOrder(true);
     setFeedback(null);
     try {
@@ -199,8 +336,75 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ onShowToast }) => {
             </div>
           </div>
 
-          {/* Plan Selection or Active Payment Order */}
-          {!order ? (
+          {/* Inline Google Login Step (when user taps Login to purchase) */}
+          {showInlineLogin && !isYoutubeLoggedIn ? (
+            <div className="upgrade-order-box">
+              <div style={{ fontWeight: 700, fontSize: 14 }}>
+                Đăng nhập Google để tiếp tục thanh toán
+              </div>
+              <div className="row-sub-text" style={{ lineHeight: 1.45 }}>
+                Sao chép mã bên dưới và xác nhận tại trang đăng nhập chính thức của Google:
+              </div>
+              {loginLoading ? (
+                <div style={{ display: 'flex', justifyContent: 'center', padding: '14px 0' }}>
+                  <Loader2 size={22} className="spin accent-text" />
+                </div>
+              ) : loginInfo ? (
+                <>
+                  <div
+                    style={{
+                      textAlign: 'center',
+                      padding: '12px 10px',
+                      borderRadius: 12,
+                      background: 'rgba(255,255,255,0.06)',
+                      border: '1px solid var(--hairline)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: 22,
+                        fontWeight: 800,
+                        letterSpacing: 3,
+                        color: 'var(--accent)',
+                      }}
+                    >
+                      {loginInfo.user_code}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="pill-accent"
+                    style={{ width: '100%' }}
+                    onClick={() => {
+                      copyText(loginInfo.user_code, 'mã đăng nhập');
+                      window.open(loginInfo.verification_url, '_blank', 'noopener,noreferrer');
+                    }}
+                  >
+                    <Copy size={14} />
+                    <span>Sao chép mã &amp; Mở Google Đăng nhập</span>
+                    <ExternalLink size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-secondary"
+                    style={{ width: '100%' }}
+                    disabled={loginPolling}
+                    onClick={() => void pollInlineLoginOnce(loginInfo.device_code, true)}
+                  >
+                    {loginPolling ? 'Đang kiểm tra...' : 'Tôi đã xác nhận trên Google'}
+                  </button>
+                </>
+              ) : null}
+              <button
+                type="button"
+                className="text-btn"
+                style={{ color: 'var(--text-secondary)', alignSelf: 'center' }}
+                onClick={() => setShowInlineLogin(false)}
+              >
+                Quay lại
+              </button>
+            </div>
+          ) : !order ? (
             <>
               <div className="upgrade-plan-grid">
                 <button
@@ -225,6 +429,19 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ onShowToast }) => {
                 </button>
               </div>
 
+              {isYoutubeLoggedIn ? (
+                <div className="upgrade-account-note">
+                  <ShieldCheck size={14} className="accent-text shrink-0" />
+                  <span>
+                    Tài khoản nhận gói: <strong>{accountDisplay || 'Google Account'}</strong>
+                  </span>
+                </div>
+              ) : (
+                <div className="upgrade-login-notice">
+                  Vui lòng đăng nhập để bảo vệ gói Pro và dễ dàng khôi phục khi đổi thiết bị.
+                </div>
+              )}
+
               <button
                 type="button"
                 className="pill-accent"
@@ -232,12 +449,21 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ onShowToast }) => {
                 disabled={creatingOrder}
                 onClick={handleCreateOrder}
               >
-                {creatingOrder ? (
+                {!isYoutubeLoggedIn ? (
+                  <>
+                    <LogIn size={16} /> Đăng nhập để tiếp tục thanh toán
+                  </>
+                ) : creatingOrder ? (
                   <>
                     <Loader2 size={16} className="spin" /> Đang tạo mã thanh toán...
                   </>
                 ) : (
-                  <>Thanh toán ngay — {selectedPlan === 'YEARLY' ? formatVnd(yearlyPrice, currency) : formatVnd(monthlyPrice, currency)}</>
+                  <>
+                    Thanh toán ngay —{' '}
+                    {selectedPlan === 'YEARLY'
+                      ? formatVnd(yearlyPrice, currency)
+                      : formatVnd(monthlyPrice, currency)}
+                  </>
                 )}
               </button>
             </>

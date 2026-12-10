@@ -198,6 +198,7 @@ class LicensingStore:
                     device_id TEXT PRIMARY KEY,
                     platform TEXT NOT NULL DEFAULT 'Web',
                     device_model TEXT NOT NULL DEFAULT '',
+                    user_email TEXT NOT NULL DEFAULT '',
                     user_agent TEXT NOT NULL DEFAULT '',
                     plan TEXT NOT NULL DEFAULT 'FREE',
                     expires_at REAL,
@@ -217,6 +218,7 @@ class LicensingStore:
                     max_devices INTEGER NOT NULL DEFAULT 1,
                     assigned_device_id TEXT,
                     activated_device_ids TEXT NOT NULL DEFAULT '[]',
+                    user_email TEXT NOT NULL DEFAULT '',
                     note TEXT NOT NULL DEFAULT '',
                     created_by TEXT NOT NULL DEFAULT 'ADMIN',
                     status TEXT NOT NULL DEFAULT 'ACTIVE',
@@ -229,6 +231,7 @@ class LicensingStore:
                 CREATE TABLE IF NOT EXISTS orders (
                     order_code TEXT PRIMARY KEY,
                     device_id TEXT NOT NULL,
+                    user_email TEXT NOT NULL DEFAULT '',
                     plan_type TEXT NOT NULL,
                     amount INTEGER NOT NULL,
                     currency TEXT NOT NULL DEFAULT 'VND',
@@ -241,10 +244,22 @@ class LicensingStore:
                 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
                 """
             )
-            # Auto-migrate existing DBs that predate the device_model column
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(devices)").fetchall()}
-            if "device_model" not in cols:
+            # Auto-migrate existing DBs that predate device_model or user_email columns
+            dev_cols = {r[1] for r in conn.execute("PRAGMA table_info(devices)").fetchall()}
+            if "device_model" not in dev_cols:
                 conn.execute("ALTER TABLE devices ADD COLUMN device_model TEXT NOT NULL DEFAULT ''")
+            if "user_email" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN user_email TEXT NOT NULL DEFAULT ''")
+            key_cols = {r[1] for r in conn.execute("PRAGMA table_info(license_keys)").fetchall()}
+            if "user_email" not in key_cols:
+                conn.execute("ALTER TABLE license_keys ADD COLUMN user_email TEXT NOT NULL DEFAULT ''")
+            ord_cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+            if "user_email" not in ord_cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN user_email TEXT NOT NULL DEFAULT ''")
+            # Create email indexes AFTER ensuring columns exist on migrated DBs
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_devices_email ON devices(user_email)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_keys_email ON license_keys(user_email)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_email ON orders(user_email)")
             conn.commit()
             self._conn = conn
         return self._conn
@@ -264,21 +279,32 @@ class LicensingStore:
         user_agent: str = "",
         platform_override: Optional[str] = None,
         device_model: Optional[str] = None,
+        user_email: Optional[str] = None,
         increment_play: bool = False,
     ) -> sqlite3.Row:
         now = time.time()
         row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
         platform = (platform_override or "").strip() or detect_platform(user_agent)
         clean_model = unquote((device_model or "").strip())[:120]
+        clean_email = (user_email or "").strip().lower()[:180]
         if row is None:
             conn.execute(
                 """
                 INSERT INTO devices (
-                    device_id, platform, device_model, user_agent, plan, expires_at,
+                    device_id, platform, device_model, user_email, user_agent, plan, expires_at,
                     is_blocked, created_at, last_seen_at, total_plays, active_license_key
-                ) VALUES (?, ?, ?, ?, 'FREE', NULL, 0, ?, ?, ?, NULL)
+                ) VALUES (?, ?, ?, ?, ?, 'FREE', NULL, 0, ?, ?, ?, NULL)
                 """,
-                (device_id, platform, clean_model, user_agent[:300], now, now, 1 if increment_play else 0),
+                (
+                    device_id,
+                    platform,
+                    clean_model,
+                    clean_email,
+                    user_agent[:300],
+                    now,
+                    now,
+                    1 if increment_play else 0,
+                ),
             )
             conn.commit()
             row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
@@ -295,9 +321,11 @@ class LicensingStore:
 
         # Throttle last_seen_at writes to avoid SQLite write contention on every single API call
         existing_model = str(row["device_model"] or "") if "device_model" in row.keys() else ""
+        existing_email = str(row["user_email"] or "") if "user_email" in row.keys() else ""
         model_changed = bool(clean_model and clean_model != existing_model)
+        email_changed = bool(clean_email and clean_email != existing_email)
         last_touch = self._last_seen_throttle.get(device_id, 0.0)
-        if increment_play or model_changed or (now - last_touch >= 45.0):
+        if increment_play or model_changed or email_changed or (now - last_touch >= 45.0):
             self._last_seen_throttle[device_id] = now
             if len(self._last_seen_throttle) > 4000:
                 self._last_seen_throttle.clear()
@@ -308,6 +336,7 @@ class LicensingStore:
                     SET last_seen_at = ?, total_plays = total_plays + 1,
                         platform = CASE WHEN ? != '' THEN ? ELSE platform END,
                         device_model = CASE WHEN ? != '' THEN ? ELSE device_model END,
+                        user_email = CASE WHEN ? != '' THEN ? ELSE user_email END,
                         user_agent = CASE WHEN ? != '' THEN ? ELSE user_agent END
                     WHERE device_id = ?
                     """,
@@ -317,6 +346,8 @@ class LicensingStore:
                         platform,
                         clean_model,
                         clean_model,
+                        clean_email,
+                        clean_email,
                         user_agent[:300],
                         user_agent[:300],
                         device_id,
@@ -329,6 +360,7 @@ class LicensingStore:
                     SET last_seen_at = ?,
                         platform = CASE WHEN ? != '' THEN ? ELSE platform END,
                         device_model = CASE WHEN ? != '' THEN ? ELSE device_model END,
+                        user_email = CASE WHEN ? != '' THEN ? ELSE user_email END,
                         user_agent = CASE WHEN ? != '' THEN ? ELSE user_agent END
                     WHERE device_id = ?
                     """,
@@ -338,6 +370,8 @@ class LicensingStore:
                         platform,
                         clean_model,
                         clean_model,
+                        clean_email,
+                        clean_email,
                         user_agent[:300],
                         user_agent[:300],
                         device_id,
@@ -347,6 +381,94 @@ class LicensingStore:
             row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
 
         return row
+
+    def _restore_account_pro_to_device_locked(
+        self,
+        conn: sqlite3.Connection,
+        device_id: str,
+        user_email: str,
+    ) -> List[str]:
+        """If the signed-in account owns an active Pro key, restores it to this device and evicts older device if > max_devices."""
+        clean_email = (user_email or "").strip().lower()
+        if not clean_email:
+            return []
+        now = time.time()
+        dev_row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+        if dev_row is None or dev_row["is_blocked"]:
+            return []
+        # Already has active paid/VIP plan on this device
+        if dev_row["plan"] in ("PRO_MONTHLY", "PRO_YEARLY", "VIP_FREE") and (
+            dev_row["expires_at"] is None or float(dev_row["expires_at"]) > now
+        ):
+            return []
+
+        key_row = conn.execute(
+            """
+            SELECT * FROM license_keys
+            WHERE LOWER(user_email) = ?
+              AND status = 'ACTIVE'
+              AND (expires_at IS NULL OR expires_at > ?)
+            ORDER BY CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END DESC, expires_at DESC, created_at DESC
+            LIMIT 1
+            """,
+            (clean_email, now),
+        ).fetchone()
+        if key_row is None:
+            return []
+
+        spec = PLAN_DEFINITIONS.get(str(key_row["plan_type"]))
+        if not spec:
+            return []
+
+        try:
+            activated: List[str] = json.loads(key_row["activated_device_ids"] or "[]")
+        except Exception:
+            activated = []
+
+        max_devices = max(1, int(key_row["max_devices"] or 1))
+        evicted: List[str] = []
+        if device_id not in activated:
+            while len(activated) >= max_devices:
+                old_dev = activated.pop(0)
+                if old_dev and old_dev != device_id:
+                    evicted.append(old_dev)
+            activated.append(device_id)
+
+        code = str(key_row["code"])
+        key_exp = float(key_row["expires_at"]) if key_row["expires_at"] is not None else None
+        if key_exp is None and key_row["duration_days"] is not None:
+            key_exp = now + int(key_row["duration_days"]) * 86400
+
+        conn.execute(
+            """
+            UPDATE license_keys
+            SET activated_device_ids = ?, assigned_device_id = ?, expires_at = ?
+            WHERE code = ?
+            """,
+            (json.dumps(activated), device_id if max_devices == 1 else key_row["assigned_device_id"], key_exp, code),
+        )
+
+        # Revoke Pro on evicted old device(s) to strictly honor max_devices (e.g., 1 device)
+        for old_dev in evicted:
+            conn.execute(
+                """
+                UPDATE devices
+                SET plan = 'FREE', expires_at = NULL, active_license_key = NULL
+                WHERE device_id = ? AND active_license_key = ?
+                """,
+                (old_dev, code),
+            )
+
+        conn.execute(
+            """
+            UPDATE devices
+            SET plan = ?, expires_at = ?, active_license_key = ?, user_email = ?, last_seen_at = ?
+            WHERE device_id = ?
+            """,
+            (spec["device_plan"], key_exp, code, clean_email, now, device_id),
+        )
+        conn.commit()
+        return evicted
 
     def _prune_stale_online(self, now: float) -> None:
         stale = [
@@ -419,6 +541,7 @@ class LicensingStore:
         return {
             "deviceId": row["device_id"],
             "platform": row["platform"],
+            "userEmail": (str(row["user_email"]) or None) if "user_email" in row.keys() else None,
             "plan": plan,
             "isPro": is_paid_active,
             "isTrial": is_trial,
@@ -448,7 +571,9 @@ class LicensingStore:
         user_agent: str = "",
         platform_override: Optional[str] = None,
         device_model: Optional[str] = None,
+        user_email: Optional[str] = None,
     ) -> dict:
+        evicted: List[str] = []
         with self._lock:
             conn = self._get_conn()
             row = self._ensure_device_row_locked(
@@ -457,9 +582,16 @@ class LicensingStore:
                 user_agent=user_agent,
                 platform_override=platform_override,
                 device_model=device_model,
+                user_email=user_email,
                 increment_play=False,
             )
-            return self._row_to_entitlement(row)
+            if user_email:
+                evicted = self._restore_account_pro_to_device_locked(conn, device_id, user_email)
+                row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+            ent = self._row_to_entitlement(row)
+        for old_dev in evicted:
+            self.invalidate_device_cache(old_dev)
+        return ent
 
     async def get_entitlement_async(
         self,
@@ -467,9 +599,10 @@ class LicensingStore:
         user_agent: str = "",
         platform_override: Optional[str] = None,
         device_model: Optional[str] = None,
+        user_email: Optional[str] = None,
         bypass_cache: bool = False,
     ) -> dict:
-        if not bypass_cache:
+        if not bypass_cache and not user_email:
             cached = self._entitlement_cache.get(device_id)
             if cached is not None:
                 return cached
@@ -481,11 +614,12 @@ class LicensingStore:
                 user_agent,
                 platform_override,
                 device_model,
+                user_email,
             )
             self._entitlement_cache.set(device_id, result, ENTITLEMENT_CACHE_TTL)
             return result
 
-        return await self._entitlement_sf.do(device_id, _load)
+        return await self._entitlement_sf.do(f"{device_id}:{user_email or ''}", _load)
 
     def record_device_activity_sync(
         self,
@@ -515,12 +649,14 @@ class LicensingStore:
         note: str = "",
         created_by: str = "ADMIN",
         auto_activate_device_id: Optional[str] = None,
+        user_email: str = "",
     ) -> dict:
         if plan_type not in PLAN_DEFINITIONS:
             raise ValueError(f"Gói không hợp lệ: {plan_type}")
         spec = PLAN_DEFINITIONS[plan_type]
         duration_days = spec["duration_days"]
         now = time.time()
+        clean_email = (user_email or "").strip().lower()[:180]
 
         code = generate_license_code()
         for _ in range(12):
@@ -540,8 +676,8 @@ class LicensingStore:
             """
             INSERT INTO license_keys (
                 code, plan_type, duration_days, max_devices, assigned_device_id,
-                activated_device_ids, note, created_by, status, created_at, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+                activated_device_ids, user_email, note, created_by, status, created_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
             """,
             (
                 code,
@@ -550,6 +686,7 @@ class LicensingStore:
                 max(1, min(20, int(max_devices))),
                 assigned_device_id,
                 json.dumps(activated),
+                clean_email,
                 (note or "").strip()[:240],
                 created_by,
                 now,
@@ -564,6 +701,7 @@ class LicensingStore:
                 device_plan=spec["device_plan"],
                 duration_days=duration_days,
                 license_code=code,
+                user_email=clean_email,
             )
 
         conn.commit()
@@ -577,9 +715,11 @@ class LicensingStore:
         device_plan: str,
         duration_days: Optional[int],
         license_code: Optional[str],
+        user_email: str = "",
     ) -> None:
         now = time.time()
-        row = self._ensure_device_row_locked(conn, device_id)
+        clean_email = (user_email or "").strip().lower()[:180]
+        row = self._ensure_device_row_locked(conn, device_id, user_email=clean_email or None)
         if duration_days is None:
             new_expires: Optional[float] = None
         else:
@@ -591,10 +731,12 @@ class LicensingStore:
         conn.execute(
             """
             UPDATE devices
-            SET plan = ?, expires_at = ?, active_license_key = COALESCE(?, active_license_key), last_seen_at = ?
+            SET plan = ?, expires_at = ?, active_license_key = COALESCE(?, active_license_key),
+                user_email = CASE WHEN ? != '' THEN ? ELSE user_email END,
+                last_seen_at = ?
             WHERE device_id = ?
             """,
-            (device_plan, new_expires, license_code, now, device_id),
+            (device_plan, new_expires, license_code, clean_email, clean_email, now, device_id),
         )
 
     def activate_license_sync(self, code_raw: str, device_id: str, user_agent: str = "") -> dict:
@@ -694,7 +836,18 @@ class LicensingStore:
     # Billing / Orders / Webhook
     # -----------------------------------------------------------------------
 
-    def create_order_sync(self, device_id: str, plan_choice: str, user_agent: str = "") -> dict:
+    def create_order_sync(
+        self,
+        device_id: str,
+        plan_choice: str,
+        user_email: str,
+        user_agent: str = "",
+        device_model: str = "",
+    ) -> dict:
+        clean_email = (user_email or "").strip().lower()[:180]
+        if not clean_email:
+            raise PermissionError("Vui lòng đăng nhập trước khi mua gói.")
+
         choice = (plan_choice or "").strip().upper()
         pricing = get_pricing_config()
         if choice in ("MONTHLY", "PRO_MONTHLY", "MONTHLY_30D"):
@@ -711,7 +864,13 @@ class LicensingStore:
         now = time.time()
         with self._lock:
             conn = self._get_conn()
-            self._ensure_device_row_locked(conn, device_id, user_agent=user_agent)
+            self._ensure_device_row_locked(
+                conn,
+                device_id,
+                user_agent=user_agent,
+                device_model=device_model,
+                user_email=clean_email,
+            )
 
             order_code = generate_order_code()
             for _ in range(10):
@@ -722,16 +881,17 @@ class LicensingStore:
             conn.execute(
                 """
                 INSERT INTO orders (
-                    order_code, device_id, plan_type, amount, currency, status, issued_key, created_at, paid_at
-                ) VALUES (?, ?, ?, ?, ?, 'PENDING', NULL, ?, NULL)
+                    order_code, device_id, user_email, plan_type, amount, currency, status, issued_key, created_at, paid_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', NULL, ?, NULL)
                 """,
-                (order_code, device_id, plan_type, amount, currency, now),
+                (order_code, device_id, clean_email, plan_type, amount, currency, now),
             )
             conn.commit()
 
         return {
             "orderCode": order_code,
             "deviceId": device_id,
+            "userEmail": clean_email,
             "planType": plan_type,
             "amount": amount,
             "currency": currency,
@@ -814,6 +974,7 @@ class LicensingStore:
                 )
 
             device_id = str(row["device_id"])
+            order_email = str(row["user_email"] or "") if "user_email" in row.keys() else ""
             plan_type = str(row["plan_type"])
             key_info = self._issue_unique_key_locked(
                 conn,
@@ -823,6 +984,7 @@ class LicensingStore:
                 note=f"{note} ({code})",
                 created_by="AUTO_PAYMENT",
                 auto_activate_device_id=device_id,
+                user_email=order_email,
             )
 
             now = time.time()
@@ -868,6 +1030,8 @@ class LicensingStore:
             "platform": row["platform"],
             "deviceModel": resolved_model,
             "device_model": resolved_model,
+            "userEmail": (str(row["user_email"]) or None) if "user_email" in row.keys() else None,
+            "user_email": (str(row["user_email"]) or None) if "user_email" in row.keys() else None,
             "userAgent": row["user_agent"],
             "plan": ent["plan"],
             "isPro": ent["isPro"],
@@ -906,6 +1070,8 @@ class LicensingStore:
             "assignedDeviceId": row["assigned_device_id"],
             "activatedDeviceIds": activated,
             "activatedCount": len(activated),
+            "userEmail": (str(row["user_email"]) or None) if "user_email" in row.keys() else None,
+            "user_email": (str(row["user_email"]) or None) if "user_email" in row.keys() else None,
             "note": row["note"] or "",
             "createdBy": row["created_by"] or "ADMIN",
             "status": status,
@@ -1117,11 +1283,12 @@ class LicensingStore:
                        OR LOWER(COALESCE(d.active_license_key, '')) LIKE ?
                        OR LOWER(COALESCE(d.platform, '')) LIKE ?
                        OR LOWER(COALESCE(d.device_model, '')) LIKE ?
+                       OR LOWER(COALESCE(d.user_email, '')) LIKE ?
                        OR LOWER(COALESCE(k.note, '')) LIKE ?
                     ORDER BY d.last_seen_at DESC
                     LIMIT ?
                     """,
-                    (like, like, like, like, like, lim),
+                    (like, like, like, like, like, like, lim),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -1228,9 +1395,9 @@ class LicensingStore:
             if q:
                 like = f"%{q}%"
                 clauses.append(
-                    "(LOWER(code) LIKE ? OR LOWER(note) LIKE ? OR LOWER(COALESCE(assigned_device_id, '')) LIKE ? OR LOWER(activated_device_ids) LIKE ?)"
+                    "(LOWER(code) LIKE ? OR LOWER(note) LIKE ? OR LOWER(COALESCE(user_email, '')) LIKE ? OR LOWER(COALESCE(assigned_device_id, '')) LIKE ? OR LOWER(activated_device_ids) LIKE ?)"
                 )
-                params.extend([like, like, like, like])
+                params.extend([like, like, like, like, like])
             if st in ("ACTIVE", "REVOKED", "EXPIRED"):
                 clauses.append("status = ?")
                 params.append(st)

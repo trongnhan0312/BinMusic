@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import hmac
 import logging
 import mimetypes
@@ -24,7 +25,7 @@ load_dotenv(_ROOT_DIR / "backend" / ".env")
 load_dotenv(_ROOT_DIR / ".env")
 
 try:
-    from backend.services.cache_store import persistent_cache
+    from backend.services.cache_store import TTLCache, persistent_cache
     from backend.services.licensing import (
         get_admin_access_token,
         licensing_store,
@@ -73,7 +74,7 @@ try:
         verify_youtube_auth_status,
     )
 except ImportError:
-    from services.cache_store import persistent_cache
+    from services.cache_store import TTLCache, persistent_cache
     from services.licensing import (
         get_admin_access_token,
         licensing_store,
@@ -195,6 +196,7 @@ class DeviceHeartbeatPayload(BaseModel):
 class CreateOrderPayload(BaseModel):
     device_id: Optional[str] = None
     plan: str = "MONTHLY"
+    user_email: Optional[str] = None
 
 
 class AdminUpdateDevicePayload(BaseModel):
@@ -1151,20 +1153,68 @@ async def api_sponsorblock(video_id: str) -> dict:
 # ---------------------------------------------------------------------------
 
 _ORDER_CODE_RE = re.compile(r"\b(BIN[A-Z0-9]{8})\b", re.IGNORECASE)
+_auth_identity_cache: TTLCache[Optional[str]] = TTLCache(max_entries=500)
+
+
+async def _resolve_verified_user_email(
+    authorization: Optional[str],
+    x_youtube_oauth: Optional[str],
+    x_youtube_refresh: Optional[str],
+    x_youtube_cookie: Optional[str],
+    fallback_email: Optional[str] = None,
+) -> Optional[str]:
+    """Verifies active Google/YouTube session and returns canonical account email/identifier (cached 5m)."""
+    oauth_tok = _extract_bearer_or_oauth(authorization, x_youtube_oauth)
+    if not oauth_tok and not x_youtube_refresh and not x_youtube_cookie:
+        return None
+
+    cred_seed = f"{oauth_tok or ''}|{x_youtube_refresh or ''}|{x_youtube_cookie or ''}"
+    cache_key = hashlib.sha256(cred_seed.encode("utf-8")).hexdigest()[:24]
+    cached = _auth_identity_cache.get(cache_key)
+    if cached is not None:
+        return cached or None
+
+    status = await verify_youtube_auth_status(
+        cookie_header=x_youtube_cookie,
+        oauth_token=oauth_tok,
+        refresh_token=x_youtube_refresh,
+    )
+    if not status.get("loggedIn"):
+        _auth_identity_cache.set(cache_key, "", 30.0)
+        return None
+
+    resolved = (
+        (status.get("accountEmail") or "").strip()
+        or (fallback_email or "").strip()
+        or (status.get("accountName") or "").strip()
+    )
+    if not resolved:
+        resolved = f"google_{cache_key[:10]}"
+    resolved = resolved.lower()[:180]
+    _auth_identity_cache.set(cache_key, resolved, 300.0)
+    return resolved
 
 
 @protected_router.get("/device/entitlement")
 async def api_device_entitlement(
     request: Request,
     refresh: bool = Query(False),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
+    x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
+    x_youtube_refresh: Optional[str] = Header(None, alias="X-YouTube-Refresh"),
 ) -> dict:
     dev_id = _resolve_request_device_id(request)
     if not dev_id:
         raise HTTPException(status_code=400, detail="Thiếu header X-Device-Id hợp lệ.")
+    user_email = await _resolve_verified_user_email(
+        authorization, x_youtube_oauth, x_youtube_refresh, x_youtube_cookie
+    )
     return await licensing_store.get_entitlement_async(
         dev_id,
         user_agent=request.headers.get("user-agent") or "",
         device_model=_resolve_request_device_model(request),
+        user_email=user_email,
         bypass_cache=refresh,
     )
 
@@ -1221,17 +1271,40 @@ async def api_activate_license(request: Request, payload: LicenseActivatePayload
 
 
 @protected_router.post("/billing/order")
-async def api_create_billing_order(request: Request, payload: CreateOrderPayload) -> dict:
+@protected_router.post("/billing/create-order")
+async def api_create_billing_order(
+    request: Request,
+    payload: CreateOrderPayload,
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
+    x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
+    x_youtube_refresh: Optional[str] = Header(None, alias="X-YouTube-Refresh"),
+) -> dict:
     dev_id = _resolve_request_device_id(request, payload.device_id)
     if not dev_id:
         raise HTTPException(status_code=400, detail="Thiếu device_id hợp lệ.")
+
+    user_email = await _resolve_verified_user_email(
+        authorization,
+        x_youtube_oauth,
+        x_youtube_refresh,
+        x_youtube_cookie,
+        fallback_email=payload.user_email,
+    )
+    if not user_email:
+        raise HTTPException(status_code=401, detail="Vui lòng đăng nhập trước khi mua gói.")
+
     try:
         return await asyncio.to_thread(
             licensing_store.create_order_sync,
             dev_id,
             payload.plan,
+            user_email,
             request.headers.get("user-agent") or "",
+            _resolve_request_device_model(request),
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -772,6 +772,11 @@ export const AdminPage: React.FC = () => {
                           <Copy size={12} />
                         </button>
                       </div>
+                      {(dev.userEmail || dev.user_email) && (
+                        <div className="admin-sub" style={{ color: '#00c2f3' }}>
+                          {dev.userEmail || dev.user_email}
+                        </div>
+                      )}
                       {online && playing && playingTrack && (
                         <div className="admin-now-playing" title={playingTrack}>
                           ♫ Đang nghe: {playingTrack}
@@ -988,6 +993,11 @@ export const AdminPage: React.FC = () => {
                     </td>
                     <td>
                       <div>{k.note || '—'}</div>
+                      {(k.userEmail || k.user_email) && (
+                        <div className="admin-sub" style={{ color: '#00c2f3' }}>
+                          {k.userEmail || k.user_email}
+                        </div>
+                      )}
                       <div className="admin-sub">
                         {k.durationDays === null
                           ? 'Vĩnh viễn'

@@ -6,7 +6,7 @@ import { MiniPlayerBar } from './components/MiniPlayerBar';
 import { QueueDrawer } from './components/QueueDrawer';
 import { TrackActionSheet } from './components/TrackActionSheet';
 import { UpgradeModal } from './components/UpgradeModal';
-import { EntitlementProvider } from './context/EntitlementContext';
+import { EntitlementProvider, useEntitlement } from './context/EntitlementContext';
 import { LibraryProvider } from './context/LibraryContext';
 import { OfflineProvider } from './context/OfflineContext';
 import { PlayerProvider, usePlayer } from './context/PlayerContext';
@@ -42,6 +42,7 @@ const AppShell: React.FC = () => {
     playNext,
     appendToQueue,
   } = usePlayer();
+  const { refreshEntitlement } = useEntitlement();
 
   const [checkingAccess, setCheckingAccess] = useState(true);
   const [lockedByPasscode, setLockedByPasscode] = useState(false);
@@ -162,6 +163,8 @@ const AppShell: React.FC = () => {
       setYoutubeAccountAvatar(stored?.avatar ?? null);
       setIsYoutubeSessionExpired(false);
     }
+    // Auto-restore Pro entitlement for the newly signed-in account on this device
+    void refreshEntitlement(true);
     // Pre-refresh home music feed in background so Home tab updates immediately
     fetchHomeFeed('music', null, true)
       .catch(() => null)
@@ -416,7 +419,13 @@ const AppShell: React.FC = () => {
         onAdded={(plName) => showToast(`Đã thêm vào "${plName}"`)}
       />
 
-      <UpgradeModal onShowToast={showToast} />
+      <UpgradeModal
+        isYoutubeLoggedIn={isYoutubeLoggedIn && !isYoutubeSessionExpired}
+        youtubeAccountEmail={youtubeAccountEmail}
+        youtubeAccountName={youtubeAccountName}
+        onAuthChanged={handleAuthChanged}
+        onShowToast={showToast}
+      />
 
       {toastMessage && <div className="toast-pill">{toastMessage}</div>}
 

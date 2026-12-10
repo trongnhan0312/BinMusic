@@ -836,10 +836,16 @@ export async function activateLicenseKey(code: string): Promise<{
 }
 
 export async function createBillingOrder(plan: 'MONTHLY' | 'YEARLY'): Promise<BillingOrder> {
+  await ensureFreshYouTubeOAuth();
+  const oauth = getStoredYouTubeOAuth();
   return fetchJson<BillingOrder>('/billing/order', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ device_id: getDeviceIdSync(), plan }),
+    body: JSON.stringify({
+      device_id: getDeviceIdSync(),
+      plan,
+      user_email: oauth?.email || oauth?.name || undefined,
+    }),
   });
 }
 

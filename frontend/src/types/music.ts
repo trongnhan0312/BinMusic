@@ -102,6 +102,7 @@ export type LicensePlanType =
 export interface DeviceEntitlement {
   deviceId: string;
   platform: string;
+  userEmail?: string | null;
   plan: DevicePlan;
   isPro: boolean;
   isTrial: boolean;
@@ -205,6 +206,8 @@ export interface AdminDeviceRecord {
   platform: string;
   deviceModel?: string;
   device_model?: string;
+  userEmail?: string | null;
+  user_email?: string | null;
   userAgent: string;
   plan: DevicePlan;
   isPro: boolean;
@@ -233,6 +236,8 @@ export interface AdminLicenseKey {
   assignedDeviceId: string | null;
   activatedDeviceIds: string[];
   activatedCount: number;
+  userEmail?: string | null;
+  user_email?: string | null;
   note: string;
   createdBy: 'ADMIN' | 'AUTO_PAYMENT';
   status: 'ACTIVE' | 'REVOKED' | 'EXPIRED';
