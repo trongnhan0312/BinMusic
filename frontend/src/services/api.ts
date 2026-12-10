@@ -938,6 +938,17 @@ export function getCachedHomeCollections(): RemotePlaylist[] | null {
   return _collectionsClientCache.items;
 }
 
+export function invalidateClientCollectionsCache(): void {
+  _collectionsClientCache = null;
+  _collectionDetailCache.clear();
+  try {
+    localStorage.removeItem(CLIENT_COLLECTIONS_KEY);
+    localStorage.removeItem(CLIENT_COLLECTION_DETAIL_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 export async function fetchHomeCollections(
   limit = 12,
   forceRefresh = false
@@ -946,8 +957,12 @@ export async function fetchHomeCollections(
     const cached = getCachedHomeCollections();
     if (cached) return cached;
   }
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (forceRefresh) {
+    params.set('refresh', '1');
+  }
   const data = await fetchJson<{ collections?: RemotePlaylist[] }>(
-    `/home/collections?limit=${encodeURIComponent(String(limit))}`
+    `/home/collections?${params.toString()}`
   );
   const items = Array.isArray(data?.collections) ? data.collections : [];
   if (items.length > 0) {

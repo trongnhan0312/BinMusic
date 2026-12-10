@@ -4211,3 +4211,41 @@ button:disabled {
 .mini-player.is-dismissing {
   transition: transform 200ms ease-out, opacity 200ms ease-out !important;
 }
+
+/* ============================================================================
+   Global iOS-Style Pull-to-Refresh Indicator
+   ============================================================================ */
+
+.global-ptr-wrap {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  overflow: hidden;
+  padding-top: env(safe-area-inset-top, 0px);
+  transition: height 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+  pointer-events: none;
+}
+
+.global-ptr-wrap.is-refreshing {
+  padding-bottom: 6px;
+}
+
+.global-ptr-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  margin-bottom: 4px;
+  border-radius: 9999px;
+  background: rgba(22, 26, 34, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+}
+
+.global-ptr-pill.is-ready {
+  border-color: rgba(0, 229, 163, 0.45);
+  color: #ffffff;
+}

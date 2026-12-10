@@ -98,7 +98,9 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
 
   useEffect(() => {
     let active = true;
-    if (getCachedHomeCollections()) {
+    const cached = getCachedHomeCollections();
+    if (cached) {
+      setCollections(cached);
       setCollectionsLoading(false);
       return;
     }
@@ -114,7 +116,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
     return () => {
       active = false;
     };
-  }, []);
+  }, [authRevision]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [bannerDismissed, setBannerDismissed] = useState(false);
 
@@ -181,67 +183,11 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
     }
   }, [loadInitial]);
 
-  useEffect(() => {
-    const scrollEl = pageRef.current?.closest('.app-main') as HTMLElement | null;
-    if (!scrollEl) return;
-
-    const PTR_THRESHOLD = 52;
-    const PTR_MAX = 82;
-
-    const onTouchStart = (e: TouchEvent) => {
-      if (isRefreshingRef.current || e.touches.length !== 1) return;
-      if (scrollEl.scrollTop <= 2) {
-        pullStartYRef.current = e.touches[0].clientY;
-      } else {
-        pullStartYRef.current = null;
-      }
-    };
-
-    const onTouchMove = (e: TouchEvent) => {
-      if (pullStartYRef.current === null || isRefreshingRef.current) return;
-      if (scrollEl.scrollTop > 2) {
-        pullStartYRef.current = null;
-        if (pullDistanceRef.current > 0) {
-          pullDistanceRef.current = 0;
-          setPullDistance(0);
-        }
-        return;
-      }
-      const dy = e.touches[0].clientY - pullStartYRef.current;
-      if (dy > 6) {
-        const damped = Math.min(PTR_MAX, (dy - 6) * 0.48);
-        pullDistanceRef.current = damped;
-        setPullDistance(damped);
-      } else if (pullDistanceRef.current > 0) {
-        pullDistanceRef.current = 0;
-        setPullDistance(0);
-      }
-    };
-
-    const onTouchEnd = () => {
-      if (pullStartYRef.current === null) return;
-      pullStartYRef.current = null;
-      if (pullDistanceRef.current >= PTR_THRESHOLD && !isRefreshingRef.current) {
-        setPullDistance(48);
-        pullDistanceRef.current = 48;
-        void triggerPullRefresh();
-      } else {
-        pullDistanceRef.current = 0;
-        setPullDistance(0);
-      }
-    };
-
-    scrollEl.addEventListener('touchstart', onTouchStart, { passive: true });
-    scrollEl.addEventListener('touchmove', onTouchMove, { passive: true });
-    scrollEl.addEventListener('touchend', onTouchEnd, { passive: true });
-    scrollEl.addEventListener('touchcancel', onTouchEnd, { passive: true });
-    return () => {
-      scrollEl.removeEventListener('touchstart', onTouchStart);
-      scrollEl.removeEventListener('touchmove', onTouchMove);
-      scrollEl.removeEventListener('touchend', onTouchEnd);
-      scrollEl.removeEventListener('touchcancel', onTouchEnd);
-    };
-  }, [triggerPullRefresh]);
+  // Global PullToRefresh wrapper in App.tsx handles pull-to-refresh for Home & all tabs
+  void triggerPullRefresh;
+  void pullStartYRef;
+  void pullDistanceRef;
+  void setPullDistance;
 
   useEffect(() => {
     const cached = getCachedHomeFeed(feedMode);

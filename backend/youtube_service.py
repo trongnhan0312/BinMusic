@@ -3309,14 +3309,17 @@ def _extract_collections_from_node(node: Any, out: List[dict], seen_ids: Set[str
             _extract_collections_from_node(val, out, seen_ids)
 
 
-async def fetch_home_collections(limit: int = 12) -> List[dict]:
+async def fetch_home_collections(limit: int = 12, force_refresh: bool = False) -> List[dict]:
     """
     Fetches curated multi-artist playlists/albums popular in Vietnam via YouTube Music InnerTube.
     Cached for 60 minutes in RAM with Singleflight deduplication.
     """
-    cached = _collections_cache.get("vn_collections")
-    if cached is not None:
-        return cached[:limit]
+    if not force_refresh:
+        cached = _collections_cache.get("vn_collections")
+        if cached is not None:
+            return cached[:limit]
+    else:
+        _collections_cache.delete("vn_collections")
 
     async def _load() -> List[dict]:
         seen_ids: Set[str] = set()

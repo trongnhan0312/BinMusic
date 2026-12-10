@@ -414,10 +414,13 @@ async def cache_control_headers_middleware(request: Request, call_next):
         elif norm.startswith("/cover"):
             response.headers["Cache-Control"] = "public, max-age=604800, immutable"
         elif norm.startswith(("/home", "/trending", "/recommendations", "/collections")):
+            is_explicit_refresh = request.query_params.get("refresh", "").lower() in ("1", "true")
             has_user_auth = bool(
                 request.headers.get("authorization") or request.headers.get("x-youtube-oauth")
             )
-            if has_user_auth:
+            if is_explicit_refresh:
+                response.headers["Cache-Control"] = "no-store"
+            elif has_user_auth:
                 response.headers["Cache-Control"] = "private, max-age=60"
             else:
                 response.headers["Cache-Control"] = (
@@ -1219,9 +1222,30 @@ async def api_search_suggestions(
     return {"suggestions": suggestions}
 
 
+_REFRESH_COOLDOWN_SECONDS = 30.0
+_refresh_cooldown_map: Dict[str, float] = {}
+
+
+def _allow_force_refresh(request: Request, scope: str) -> bool:
+    """Enforces a 30s per-device cooldown on ?refresh=1 so repeated pulls cannot flood Mac mini."""
+    now = time.monotonic()
+    key = f"{scope}:{_extract_rate_limit_key(request)}"
+    last = _refresh_cooldown_map.get(key, 0.0)
+    if now - last < _REFRESH_COOLDOWN_SECONDS:
+        return False
+    _refresh_cooldown_map[key] = now
+    if len(_refresh_cooldown_map) > 512:
+        cutoff = now - _REFRESH_COOLDOWN_SECONDS
+        stale = [k for k, ts in _refresh_cooldown_map.items() if ts <= cutoff]
+        for k in stale:
+            _refresh_cooldown_map.pop(k, None)
+    return True
+
+
 @protected_router.get("/home")
 @protected_router.get("/recommendations")
 async def api_home(
+    request: Request,
     mode: str = Query("music"),
     continuation: Optional[str] = Query(None),
     refresh: bool = Query(False),
@@ -1231,6 +1255,7 @@ async def api_home(
     x_youtube_refresh: Optional[str] = Header(None, alias="X-YouTube-Refresh"),
 ) -> dict:
     oauth_tok = _extract_bearer_or_oauth(authorization, x_youtube_oauth)
+    effective_refresh = bool(refresh and _allow_force_refresh(request, f"home:{mode}"))
     try:
         if continuation:
             return await fetch_home_page(
@@ -1244,7 +1269,7 @@ async def api_home(
             cookie_header=x_youtube_cookie,
             oauth_token=oauth_tok,
             refresh_token=x_youtube_refresh,
-            force_refresh=refresh,
+            force_refresh=effective_refresh,
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Home feed failed: {exc}") from exc
@@ -1273,10 +1298,13 @@ async def api_playlist(
 
 @protected_router.get("/home/collections")
 async def api_home_collections(
+    request: Request,
     limit: int = Query(12, ge=4, le=20),
+    refresh: bool = Query(False),
 ) -> dict:
+    effective_refresh = bool(refresh and _allow_force_refresh(request, "collections"))
     try:
-        collections = await fetch_home_collections(limit=limit)
+        collections = await fetch_home_collections(limit=limit, force_refresh=effective_refresh)
         return {"collections": collections}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Collections failed: {exc}") from exc

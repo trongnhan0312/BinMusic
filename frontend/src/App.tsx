@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Home, ListMusic, Loader2, Lock, RefreshCw, Search, Settings } from 'lucide-react';
 import { AddToPlaylistModal } from './components/AddToPlaylistModal';
 import { MiniPlayerBar } from './components/MiniPlayerBar';
+import { PullToRefresh } from './components/PullToRefresh';
 import { SplashScreen } from './components/SplashScreen';
 import { TrackActionSheet } from './components/TrackActionSheet';
 import { EntitlementProvider, useEntitlement } from './context/EntitlementContext';
@@ -44,9 +45,11 @@ const RemotePlaylistPage = lazy(() =>
 );
 import {
   fetchAuthStatus,
+  fetchHomeCollections,
   fetchHomeFeed,
   fetchYouTubeAuthStatus,
   getStoredYouTubeOAuth,
+  invalidateClientCollectionsCache,
   invalidateClientHomeCache,
   isYouTubeLoggedIn,
   verifyPasscode,
@@ -337,6 +340,34 @@ const AppShell: React.FC = () => {
     );
   };
 
+  const handleGlobalPullRefresh = async () => {
+    invalidateClientHomeCache();
+    invalidateClientCollectionsCache();
+
+    if (activeTab === 'home' && !selectedRemotePlaylist) {
+      // Refresh Home recommendations + Collections + Account/Plan in place without interrupting playback
+      syncYouTubeAuthStatus();
+      await Promise.allSettled([
+        fetchHomeFeed('music', null, true),
+        fetchHomeCollections(12, true),
+        refreshEntitlement(true),
+      ]);
+      setAuthRevision((r) => r + 1);
+      showToast('Đã làm mới đề xuất Trang chủ');
+      return;
+    }
+
+    // All other tabs: update Service Worker, clear caches, and cleanly reload the entire app
+    await applyAppUpdateNow();
+  };
+
+  const isOverlayOpen =
+    showFullPlayer ||
+    showQueue ||
+    upgradeModalOpen ||
+    Boolean(actionTrack) ||
+    Boolean(playlistModalTrack);
+
   return (
     <div className="app-shell">
       <SplashScreen ready={!checkingAccess} />
@@ -351,7 +382,11 @@ const AppShell: React.FC = () => {
         </button>
       )}
 
-      <main className={`app-main ${currentTrack ? 'has-mini' : ''}`}>
+      <PullToRefresh
+        className={`app-main ${currentTrack ? 'has-mini' : ''}`}
+        disabled={isOverlayOpen}
+        onRefresh={handleGlobalPullRefresh}
+      >
         <Suspense
           fallback={
             <div className="center-state" style={{ paddingTop: 64 }}>
@@ -361,7 +396,7 @@ const AppShell: React.FC = () => {
         >
           {renderMainContent()}
         </Suspense>
-      </main>
+      </PullToRefresh>
 
       {/* Bottom Floating MiniPlayer + Docked Tab Bar (portaled to document.body for true iOS PWA bottom: 0) */}
       {typeof document !== 'undefined' &&
