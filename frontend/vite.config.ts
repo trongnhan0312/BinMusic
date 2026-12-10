@@ -7,20 +7,33 @@ import { VitePWA } from 'vite-plugin-pwa';
 
 const APP_BUILD_ID = Date.now().toString();
 
+const VERSION_BASE_COMMIT = 63; // Commit baseline before switching to 1..10 patch rollover
+const VERSION_BASE_MAJOR = 2;
+const VERSION_BASE_MINOR = 4;
+const VERSION_MAX_PATCH = 10;
+const VERSION_MAX_MINOR = 10;
+
 function resolveAutoVersion(): string {
   try {
-    const count = execSync('git rev-list --count HEAD', {
+    const raw = execSync('git rev-list --count HEAD', {
       stdio: ['ignore', 'pipe', 'ignore'],
     })
       .toString()
       .trim();
-    if (/^\d+$/.test(count)) {
-      return `2.3.${count}`;
+    if (/^\d+$/.test(raw)) {
+      const commitCount = Number(raw);
+      const step = Math.max(1, commitCount - VERSION_BASE_COMMIT);
+      const idx = step - 1;
+      const patch = (idx % VERSION_MAX_PATCH) + 1; // 1..10
+      const totalMinor = VERSION_BASE_MINOR + Math.floor(idx / VERSION_MAX_PATCH);
+      const major = VERSION_BASE_MAJOR + Math.floor(totalMinor / (VERSION_MAX_MINOR + 1));
+      const minor = totalMinor % (VERSION_MAX_MINOR + 1);
+      return `${major}.${minor}.${patch}`;
     }
   } catch {
     // fallback if git is unavailable
   }
-  return `2.3.${APP_BUILD_ID.slice(-4)}`;
+  return `${VERSION_BASE_MAJOR}.${VERSION_BASE_MINOR}.1`;
 }
 
 const APP_VERSION = resolveAutoVersion();
