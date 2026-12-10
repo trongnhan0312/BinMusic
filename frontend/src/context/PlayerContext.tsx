@@ -277,25 +277,129 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return () => window.clearTimeout(timer);
   }, [entitlement.plan, entitlement.hasAds, entitlement.has_ads]);
 
-  // Cold-start / post-update instant restore: silently prefetch URL into cache (NEVER auto-play or trigger isLoading spinner)
+  // Cold-start / post-reload restore: prefetch URL & auto-resume if playback was active before reload
+  // (with safe iOS NotAllowedError fallback so loading spinner NEVER gets stuck)
   useEffect(() => {
     const saved = initialPersisted.current;
     if (!saved) return;
     const savedTrack = saved.lastQueue[saved.lastIndex];
     if (!savedTrack?.videoID) return;
 
-    // Guarantee idle state on cold start / page reload so iOS Safari never gets stuck in loading spinner
-    shouldPlayRef.current = false;
+    let cancelled = false;
+    let gestureResumeCleanup: (() => void) | null = null;
+
+    // Never show a stuck spinner during background restore
     isBufferingRef.current = false;
-    setIsPlaying(false);
     setIsLoading(false);
     setIsBuffering(false);
 
     const quality = audioQualityRef.current;
+    const wantsAutoResume = Boolean(saved.wasPlayingBeforeSuspend);
+
+    const attemptAutoResumeWithUrl = (streamUrl: string) => {
+      if (cancelled) return;
+      const audio = audioRef.current;
+      // Do not overwrite if user has already started playing or switched tracks
+      if (!audio || playRequestIdRef.current > 0) return;
+      if (audio.getAttribute('src')) return;
+
+      activeStreamModeRef.current = 'direct';
+      audio.removeAttribute('crossorigin');
+      audio.preload = 'auto';
+      audio.src = streamUrl;
+      if (saved.lastPosition > 0) {
+        pendingSeekRef.current = saved.lastPosition;
+        try {
+          audio.currentTime = saved.lastPosition;
+        } catch {
+          // will apply on loadedmetadata/canplay
+        }
+      }
+
+      if (!wantsAutoResume) {
+        shouldPlayRef.current = false;
+        setIsPlaying(false);
+        return;
+      }
+
+      const tryPlayNow = () => {
+        if (cancelled || playRequestIdRef.current > 0 || audioRef.current !== audio) return;
+        shouldPlayRef.current = true;
+        audio
+          .play()
+          .then(() => {
+            if (cancelled) return;
+            isBufferingRef.current = false;
+            setIsBuffering(false);
+            setIsLoading(false);
+            setIsPlaying(true);
+            syncMediaSessionMetadata(savedTrack);
+            syncMediaSessionPlaybackState(true);
+          })
+          .catch((err) => {
+            if (cancelled) return;
+            // iOS Safari blocks autoplay without a user gesture -> clear spinner cleanly & resume on first tap
+            shouldPlayRef.current = false;
+            isBufferingRef.current = false;
+            setIsBuffering(false);
+            setIsLoading(false);
+            setIsPlaying(false);
+            syncMediaSessionPlaybackState(false);
+
+            if (err?.name === 'NotAllowedError') {
+              const resumeOnFirstTap = () => {
+                gestureResumeCleanup?.();
+                gestureResumeCleanup = null;
+                if (cancelled || playRequestIdRef.current > 0 || audioRef.current !== audio) return;
+                if (!audio.paused) return;
+                shouldPlayRef.current = true;
+                audio
+                  .play()
+                  .then(() => {
+                    isBufferingRef.current = false;
+                    setIsBuffering(false);
+                    setIsLoading(false);
+                    setIsPlaying(true);
+                    syncMediaSessionMetadata(savedTrack);
+                    syncMediaSessionPlaybackState(true);
+                  })
+                  .catch(() => {
+                    shouldPlayRef.current = false;
+                    setIsPlaying(false);
+                    setIsLoading(false);
+                    setIsBuffering(false);
+                  });
+              };
+              window.addEventListener('pointerdown', resumeOnFirstTap, { once: true, passive: true });
+              window.addEventListener('touchstart', resumeOnFirstTap, { once: true, passive: true });
+              gestureResumeCleanup = () => {
+                window.removeEventListener('pointerdown', resumeOnFirstTap);
+                window.removeEventListener('touchstart', resumeOnFirstTap);
+              };
+            }
+          });
+      };
+
+      // Wait until metadata/canplay is ready before auto-playing so it resumes smoothly without stutter
+      if (audio.readyState >= 2) {
+        tryPlayNow();
+      } else {
+        audio.addEventListener('canplay', tryPlayNow, { once: true });
+        audio.load();
+      }
+    };
+
     const cached = getCachedDirectAudioInfo(savedTrack.videoID, quality);
-    if (!cached?.stream_url) {
-      // Silently warm the client stream cache in background without touching <audio> src until user taps Play
-      resolveDirectAudioStream(savedTrack.videoID, { quality }).catch(() => {});
+    if (cached?.stream_url) {
+      attemptAutoResumeWithUrl(cached.stream_url);
+    } else {
+      resolveDirectAudioStream(savedTrack.videoID, { quality })
+        .then((info) => {
+          if (info?.stream_url) {
+            attemptAutoResumeWithUrl(info.stream_url);
+          }
+        })
+        .catch(() => {});
     }
 
     // Also silently warm the next 2 tracks in the restored queue
@@ -308,6 +412,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         void prefetchBatchDirectStreams(nextIds, quality);
       }, 1200);
     }
+
+    return () => {
+      cancelled = true;
+      gestureResumeCleanup?.();
+    };
   }, []);
 
   const updateSongsSinceLastAd = useCallback((next: number) => {
