@@ -445,7 +445,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       onClick={() => {
                         setTransitionMode(opt.key);
                         if (opt.key === 'automix') {
-                          onShowToast('Đã bật AutoMix — Chuyển tiếp thông minh kiểu DJ');
+                          if (isPro) {
+                            onShowToast('Đã bật AutoMix — Chuyển tiếp thông minh kiểu DJ');
+                          }
                         } else if (opt.key === 'crossfade') {
                           onShowToast(`Đã bật Đan xen (${crossfadeSeconds} giây)`);
                         } else {
@@ -453,7 +455,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         }
                       }}
                     >
-                      {opt.label}
+                      {opt.key === 'automix' && !isPro ? 'AutoMix (Pro)' : opt.label}
                     </button>
                   ))}
                 </div>
@@ -472,7 +474,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 {transitionMode === 'crossfade' && (
                   <div className="crossfade-slider-wrap">
                     <div className="crossfade-slider-head">
-                      <span>Thời gian đan xen</span>
+                      <span>Thời gian đan xen {!isPro ? '(Free tối đa 3s)' : ''}</span>
                       <strong className="accent-text">{crossfadeSeconds} giây</strong>
                     </div>
                     <input

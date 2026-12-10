@@ -189,7 +189,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
   } = usePlayer();
 
   const { isDownloaded, isDownloading, downloadTrack, removeDownload } = useOffline();
-  const { openUpgradeModal } = useEntitlement();
+  const { isPro, openUpgradeModal } = useEntitlement();
 
   const [centerPage, setCenterPage] = useState<0 | 1>(0);
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
@@ -589,6 +589,12 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
       await removeDownload(currentTrack.videoID);
       onShowToast('Đã xóa bản tải Offline');
     } else {
+      if (!isPro) {
+        openUpgradeModal(
+          'Tải nhạc nghe Offline là tính năng dành cho BinMusic Pro. Nâng cấp Pro hoặc nhập License Key để mở khóa.'
+        );
+        return;
+      }
       onShowToast('Đang tải về nghe Offline...');
       try {
         await downloadTrack(currentTrack);
@@ -910,7 +916,9 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
                     : 'automix';
               cycleTransitionMode();
               if (nextMode === 'automix') {
-                onShowToast('AutoMix — Chuyển tiếp thông minh kiểu DJ');
+                if (isPro) {
+                  onShowToast('AutoMix — Chuyển tiếp thông minh kiểu DJ');
+                }
               } else if (nextMode === 'crossfade') {
                 onShowToast(`Đan xen (Crossfade) — ${crossfadeSeconds} giây`);
               } else {
@@ -927,6 +935,10 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             type="button"
             className={`fp-pill-btn ${audioQuality === 'saver' ? 'is-active' : ''}`}
             onClick={() => {
+              if (!isPro) {
+                cycleQualityMode();
+                return;
+              }
               const nextMode =
                 qualityMode === 'auto' ? 'high' : qualityMode === 'high' ? 'saver' : 'auto';
               cycleQualityMode();

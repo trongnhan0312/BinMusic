@@ -134,6 +134,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const {
     entitlement,
     canUseAutoMix,
+    canUseHighQuality,
     maxCrossfadeSeconds,
     maxQueueLength,
     openUpgradeModal,
@@ -143,12 +144,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     entitlement.plan === 'FREE' || Boolean(entitlement.hasAds ?? entitlement.has_ads)
   );
   const canUseAutoMixRef = useRef(canUseAutoMix);
+  const canUseHighQualityRef = useRef(canUseHighQuality);
   const maxCrossfadeRef = useRef(maxCrossfadeSeconds);
   const maxQueueLengthRef = useRef(maxQueueLength);
   entitlementPlanRef.current = entitlement.plan;
   isFreePlanRef.current =
     entitlement.plan === 'FREE' || Boolean(entitlement.hasAds ?? entitlement.has_ads);
   canUseAutoMixRef.current = canUseAutoMix;
+  canUseHighQualityRef.current = canUseHighQuality;
   maxCrossfadeRef.current = maxCrossfadeSeconds;
   maxQueueLengthRef.current = maxQueueLength;
 
@@ -222,6 +225,33 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       adPlayWatchdogRef.current = null;
     }
   }, []);
+
+  // Strictly enforce FREE-tier limits whenever entitlement loads or downgrades
+  useEffect(() => {
+    if (!canUseAutoMix && transitionModeRef.current === 'automix') {
+      transitionModeRef.current = 'off';
+      setTransitionModeState('off');
+      setStoredTransitionMode('off');
+    }
+    if (crossfadeSecondsRef.current > maxCrossfadeSeconds) {
+      const capped = Math.max(1, maxCrossfadeSeconds);
+      crossfadeSecondsRef.current = capped;
+      setCrossfadeSecondsState(capped);
+      setStoredCrossfadeSeconds(capped);
+    }
+    if (!canUseHighQuality) {
+      if (qualityModeRef.current !== 'saver') {
+        qualityModeRef.current = 'saver';
+        setQualityModeState('saver');
+        setStoredAudioQualityMode('saver');
+      }
+      if (audioQualityRef.current !== 'saver') {
+        audioQualityRef.current = 'saver';
+        setAudioQualityState('saver');
+        setStoredAudioQuality('saver');
+      }
+    }
+  }, [canUseAutoMix, canUseHighQuality, maxCrossfadeSeconds]);
 
   // Silently preload ad MP3s into RAM Blob URLs for FREE users so ads start in 0ms
   useEffect(() => {
@@ -1841,6 +1871,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const setQualityMode = useCallback(
     (mode: AudioQualityMode) => {
+      if (!canUseHighQualityRef.current && mode !== 'saver') {
+        openUpgradeModal(
+          'Chất lượng âm thanh cao (HQ / Tự động) là tính năng dành cho BinMusic Pro. Bản Free sử dụng chất lượng tiêu chuẩn 4G (48k).'
+        );
+        return;
+      }
       setStoredAudioQualityMode(mode);
       qualityModeRef.current = mode;
       setQualityModeState(mode);
@@ -1864,14 +1900,20 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       }
     },
-    [applyEffectiveQuality, playTrackAt]
+    [applyEffectiveQuality, openUpgradeModal, playTrackAt]
   );
 
   const cycleQualityMode = useCallback(() => {
+    if (!canUseHighQualityRef.current) {
+      openUpgradeModal(
+        'Chất lượng âm thanh cao (HQ / Tự động) là tính năng dành cho BinMusic Pro. Nâng cấp Pro hoặc nhập License Key để mở khóa.'
+      );
+      return;
+    }
     const cur = qualityModeRef.current;
     const next: AudioQualityMode = cur === 'auto' ? 'high' : cur === 'high' ? 'saver' : 'auto';
     setQualityMode(next);
-  }, [setQualityMode]);
+  }, [openUpgradeModal, setQualityMode]);
 
   const setAudioQuality = useCallback(
     (quality: AudioQuality) => {

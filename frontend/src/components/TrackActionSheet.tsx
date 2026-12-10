@@ -7,6 +7,7 @@ import {
   Radio,
   Trash2,
 } from 'lucide-react';
+import { useEntitlement } from '../context/EntitlementContext';
 import { useOffline } from '../context/OfflineContext';
 import { Track } from '../types/music';
 import { getThumbnailFallback } from '../utils/time';
@@ -31,6 +32,7 @@ export const TrackActionSheet: React.FC<TrackActionSheetProps> = ({
   onShowToast,
 }) => {
   const { isDownloaded, downloadTrack, removeDownload } = useOffline();
+  const { isPro, openUpgradeModal } = useEntitlement();
 
   if (!track) return null;
 
@@ -123,6 +125,13 @@ export const TrackActionSheet: React.FC<TrackActionSheetProps> = ({
               className="action-sheet-item"
               onClick={async () => {
                 const target = track;
+                if (!isPro) {
+                  onClose();
+                  openUpgradeModal(
+                    'Tải nhạc nghe Offline là tính năng dành cho BinMusic Pro. Nâng cấp Pro hoặc nhập License Key để mở khóa.'
+                  );
+                  return;
+                }
                 onClose();
                 onShowToast('Đang tải về nghe Offline...');
                 try {
