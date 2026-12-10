@@ -23,7 +23,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ ready }) => {
     }
   }, []);
 
-  // Hard maximum cap (1500ms) so slow networks never stall launch
+  // Hard maximum cap (4000ms) so slow networks never stall launch
   useEffect(() => {
     const maxTimer = window.setTimeout(() => {
       if (!triggeredRef.current) {
@@ -34,7 +34,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ ready }) => {
     return () => window.clearTimeout(maxTimer);
   }, []);
 
-  // Dismiss cleanly once basic app readiness is reached (respecting 450ms minimum for smooth animation)
+  // Dismiss cleanly once basic app readiness is reached (respecting 3.2s minimum for smooth load)
   useEffect(() => {
     if (!ready || triggeredRef.current) return;
     const elapsed = Date.now() - mountedAtRef.current;
@@ -64,18 +64,38 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ ready }) => {
       aria-hidden={fadingOut}
     >
       <div className="bin-splash-glow" aria-hidden="true" />
+      <div className="bin-splash-glow-secondary" aria-hidden="true" />
+
       <div className="bin-splash-center">
-        <img
-          src="/icons/icon-192.png"
-          alt="BinMusic"
-          className="bin-splash-logo"
-        />
-        <div className="bin-splash-brand">BinMusic</div>
-        <div className="bin-splash-wave" aria-label="Đang tải">
-          <span />
-          <span />
-          <span />
-          <span />
+        <div className="bin-splash-logo-stage">
+          <span className="bin-splash-ripple r1" aria-hidden="true" />
+          <span className="bin-splash-ripple r2" aria-hidden="true" />
+          <div className="bin-splash-logo-ring" aria-hidden="true" />
+          <img
+            src="/icons/icon-192.png"
+            alt="BinMusic"
+            className="bin-splash-logo"
+          />
+        </div>
+
+        <div className="bin-splash-wordmark">
+          <div className="bin-splash-brand">BinMusic</div>
+          <div className="bin-splash-tagline">Âm nhạc liền mạch</div>
+        </div>
+
+        <div className="bin-splash-loader" aria-label="Đang tải">
+          <div className="bin-splash-eq">
+            <span />
+            <span />
+            <span />
+            <span />
+            <span />
+            <span />
+            <span />
+          </div>
+          <div className="bin-splash-bar-track">
+            <div className="bin-splash-bar-fill" />
+          </div>
         </div>
       </div>
     </div>,
