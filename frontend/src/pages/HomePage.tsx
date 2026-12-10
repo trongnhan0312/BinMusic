@@ -489,10 +489,11 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                             }}
                           >
                             <img
-                              src={getThumbnailFallback(tr.videoID, tr.thumbnailURL)}
+                              src={getThumbnailFallback(tr.videoID, tr.thumbnailURL, 'small')}
                               alt={tr.title}
                               className="quick-pick-thumb"
                               loading="lazy"
+                              decoding="async"
                             />
                             <div className="quick-pick-meta">
                               <div className={`quick-pick-title ${isCurrent ? 'accent-text' : ''}`}>
@@ -538,10 +539,11 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                         >
                           <div className="home-card-art-wrap is-playlist">
                             <img
-                              src={getThumbnailFallback(pl.seedVideoId ?? '', pl.thumbnailURL)}
+                              src={getThumbnailFallback(pl.seedVideoId ?? '', pl.thumbnailURL, 'medium')}
                               alt={pl.title}
                               className="home-card-img"
                               loading="lazy"
+                              decoding="async"
                             />
                             <span className={`card-badge ${pl.isMix ? 'is-mix' : ''}`}>
                               <ListMusic size={10} />
@@ -588,10 +590,11 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                       >
                         <div className={`home-card-art-wrap ${isCurrent ? 'is-current' : ''}`}>
                           <img
-                            src={getThumbnailFallback(tr.videoID, tr.thumbnailURL)}
+                            src={getThumbnailFallback(tr.videoID, tr.thumbnailURL, 'medium')}
                             alt={tr.title}
                             className="home-card-img"
                             loading="lazy"
+                            decoding="async"
                           />
                           {tr.duration > 0 && (
                             <span className="card-duration-pill">{formatTime(tr.duration)}</span>

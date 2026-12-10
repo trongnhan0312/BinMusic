@@ -81,9 +81,10 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
     >
       <div className="mini-player-inner">
         <img
-          src={getThumbnailFallback(currentTrack.videoID, currentTrack.thumbnailURL)}
+          src={getThumbnailFallback(currentTrack.videoID, currentTrack.thumbnailURL, 'small')}
           alt={currentTrack.title}
           className="mini-player-thumb"
+          decoding="async"
         />
 
         <div className="mini-player-info">

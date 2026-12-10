@@ -43,10 +43,11 @@ export const TrackRow: React.FC<TrackRowProps> = React.memo(({
       }}
     >
       <img
-        src={getThumbnailFallback(track.videoID, track.thumbnailURL)}
+        src={getThumbnailFallback(track.videoID, track.thumbnailURL, 'small')}
         alt={track.title}
         className={`track-thumb ${isCurrentTrack ? 'is-current' : ''}`}
         loading="lazy"
+        decoding="async"
       />
 
       <div className="track-meta">

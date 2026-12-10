@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Airplay,
   ArrowDownCircle,
@@ -30,7 +30,8 @@ import {
   getFallbackArtworkPalette,
 } from '../utils/color';
 import { formatTime, getThumbnailFallback } from '../utils/time';
-import { LyricsPanel } from './LyricsPanel';
+import { LyricsView } from './LyricsView';
+import { MeshGradientBg, RgbTuple } from './MeshGradientBg';
 
 interface FullPlayerModalProps {
   isOpen: boolean;
@@ -124,7 +125,7 @@ const FullPlayerLyricsSection: React.FC<{
 }> = React.memo(({ track, isPlaying, isActivePage, isAudioLoading, getAudioElement, onSeek }) => {
   const { currentTime, duration } = usePlayerProgress();
   return (
-    <LyricsPanel
+    <LyricsView
       track={track}
       currentTime={currentTime}
       isPlaying={isPlaying}
@@ -210,7 +211,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
       return;
     }
 
-    const url = getThumbnailFallback(vid, currentTrack.thumbnailURL);
+    const url = getThumbnailFallback(vid, currentTrack.thumbnailURL, 'small');
     setArtworkPalette(getFallbackArtworkPalette(vid));
 
     let idleId: number | null = null;
@@ -274,7 +275,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
         wrapper.style.transform = 'translate3d(0, 0, 0) scale(1)';
       }
       if (aura) {
-        aura.style.opacity = '0.52';
+        aura.style.opacity = '0.9';
         aura.style.transform = 'translate3d(0, 0, 0) scale(1)';
       }
       clearCanvas();
@@ -420,8 +421,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
       }
 
       if (ambientAuraRef.current) {
-        const auraOpacity = (0.52 + pulseIntensity * 0.3).toFixed(3);
-        const auraScale = (1 + pulseIntensity * 0.12).toFixed(4);
+        const auraOpacity = (0.9 + pulseIntensity * 0.1).toFixed(3);
+        const auraScale = (1 + pulseIntensity * 0.05).toFixed(4);
         ambientAuraRef.current.style.opacity = auraOpacity;
         ambientAuraRef.current.style.transform = `translate3d(0, 0, 0) scale(${auraScale})`;
       }
@@ -518,6 +519,18 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
     };
   }, [isOpen, isPlaying, isBuffering, isLoading, getAnalyserNode]);
 
+  const meshColors = useMemo<[RgbTuple, RgbTuple, RgbTuple, RgbTuple]>(() => {
+    const [pr, pg, pb] = artworkPalette.primary;
+    const [sr, sg, sb] = artworkPalette.secondary;
+    const deep: RgbTuple = [Math.round(pr * 0.32), Math.round(pg * 0.32), Math.round(pb * 0.38)];
+    const mid: RgbTuple = [
+      Math.round((pr + sr) * 0.45),
+      Math.round((pg + sg) * 0.45),
+      Math.round((pb + sb) * 0.5),
+    ];
+    return [artworkPalette.primary, artworkPalette.secondary, deep, mid];
+  }, [artworkPalette]);
+
   if (!isOpen || !currentTrack) return null;
 
   const handleHeaderTouchStart = (e: React.TouchEvent) => {
@@ -584,7 +597,9 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
     }
   };
 
-  const thumbUrl = getThumbnailFallback(currentTrack.videoID, currentTrack.thumbnailURL);
+  const thumbUrl = getThumbnailFallback(currentTrack.videoID, currentTrack.thumbnailURL, 'high');
+  const thumbFallbackUrl = `https://i.ytimg.com/vi/${currentTrack.videoID}/hqdefault.jpg`;
+  const thumbSmallUrl = getThumbnailFallback(currentTrack.videoID, currentTrack.thumbnailURL, 'small');
   const hasSleepTimer = sleepTimerRemaining !== null || stopAfterCurrentTrack;
   const downloadingNow = isDownloading(currentTrack.videoID);
   const downloadedNow = isDownloaded(currentTrack.videoID);
@@ -599,9 +614,6 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
         : 'Tắt mix';
 
   const formatSpeed = (rate: number) => `${Number.isInteger(rate) ? rate.toFixed(0) : rate}x`;
-  const [pr, pg, pb] = artworkPalette.primary;
-  const [sr, sg, sb] = artworkPalette.secondary;
-  const ambientGlowBackground = `radial-gradient(ellipse 74% 64% at 50% 34%, rgba(${pr}, ${pg}, ${pb}, 0.58) 0%, rgba(${sr}, ${sg}, ${sb}, 0.34) 45%, rgba(${pr}, ${pg}, ${pb}, 0.12) 75%, rgba(10, 11, 12, 0) 100%)`;
 
   return (
     <div
@@ -613,15 +625,15 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
         transition: sheetDragY > 0 ? 'none' : 'transform 0.25s cubic-bezier(0.22, 1, 0.36, 1)',
       }}
     >
-      {/* Zero-blur hardware-composited multi-stop radial-gradient Ambient Glow */}
+      {/* 60fps WebGL Shader Mesh Gradient Background (288x288 internal res, 800ms color lerp, auto-fallback) */}
       <div className="full-player-bg" aria-hidden="true">
-        <div
-          ref={ambientAuraRef}
-          className="fp-ambient-aura"
-          style={{
-            background: ambientGlowBackground,
-          }}
-        />
+        <div ref={ambientAuraRef} className="fp-ambient-mesh-wrap">
+          <MeshGradientBg
+            colors={meshColors}
+            isActive={isOpen}
+            isPlaying={isPlaying && !isBuffering && !isLoading}
+          />
+        </div>
         <div className="full-player-bg-scrim" />
       </div>
 
@@ -703,12 +715,27 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
                     >
                       <div className="vinyl-sheen" />
                       <div className="vinyl-label">
-                        <img src={thumbUrl} alt="" className="vinyl-label-img" />
+                        <img
+                          src={thumbSmallUrl}
+                          alt=""
+                          className="vinyl-label-img"
+                          decoding="async"
+                        />
                         <div className="vinyl-spindle" />
                       </div>
                     </div>
                   </div>
-                  <img src={thumbUrl} alt={currentTrack.title} className="fp-artwork" />
+                  <img
+                    src={thumbUrl}
+                    alt={currentTrack.title}
+                    className="fp-artwork"
+                    decoding="async"
+                    onError={(e) => {
+                      if (e.currentTarget.src !== thumbFallbackUrl) {
+                        e.currentTarget.src = thumbFallbackUrl;
+                      }
+                    }}
+                  />
                 </div>
               </div>
             </div>
