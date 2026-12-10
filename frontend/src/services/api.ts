@@ -850,15 +850,17 @@ export async function fetchRemotePlaylistTracks(playlist: RemotePlaylist): Promi
 export async function fetchRadioTracks(
   seedTrack: Track,
   excludeVideoIDs: string[],
-  limit = 22
+  limit = 20
 ): Promise<Track[]> {
   const params = new URLSearchParams({
-    v: seedTrack.videoID,
     title: seedTrack.title,
-    exclude: excludeVideoIDs.join(','),
+    duration: String(seedTrack.duration || 0),
+    exclude_ids: excludeVideoIDs.slice(0, 80).join(','),
     limit: String(limit),
   });
-  const data = await fetchJson<{ tracks: Track[] }>(`/radio?${params.toString()}`);
+  const data = await fetchJson<{ tracks: Track[] }>(
+    `/radio/${encodeURIComponent(seedTrack.videoID)}?${params.toString()}`
+  );
   return data.tracks ?? [];
 }
 

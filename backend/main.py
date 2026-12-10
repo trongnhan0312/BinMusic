@@ -1240,25 +1240,58 @@ async def api_playlist(
         raise HTTPException(status_code=502, detail=f"Playlist load failed: {exc}") from exc
 
 
+@protected_router.get("/radio/{video_id}")
+async def api_radio_by_id(
+    video_id: str,
+    title: str = Query(""),
+    duration: float = Query(0.0),
+    exclude_ids: str = Query(""),
+    exclude: str = Query(""),
+    limit: int = Query(20, ge=1, le=50),
+    x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
+) -> dict:
+    clean_vid = validate_video_id(video_id)
+    if not clean_vid:
+        raise HTTPException(status_code=400, detail="Invalid video ID")
+    raw_exclude = exclude_ids or exclude
+    excluded: List[str] = [item.strip() for item in raw_exclude.split(",") if item.strip()]
+    try:
+        tracks = await fetch_radio_tracks(
+            video_id=clean_vid,
+            seed_title=title,
+            exclude_ids=excluded,
+            cookie_header=x_youtube_cookie,
+            limit=limit,
+            seed_duration=duration,
+        )
+        return {"tracks": tracks}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Radio failed: {exc}") from exc
+
+
 @protected_router.get("/radio")
 async def api_radio(
     v: str = Query(...),
     title: str = Query(""),
+    duration: float = Query(0.0),
+    exclude_ids: str = Query(""),
     exclude: str = Query(""),
-    limit: int = Query(22, ge=1, le=50),
+    limit: int = Query(20, ge=1, le=50),
     x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
 ) -> dict:
     video_id = validate_video_id(v)
     if not video_id:
         raise HTTPException(status_code=400, detail="Invalid video ID")
-    exclude_ids: List[str] = [item.strip() for item in exclude.split(",") if item.strip()]
+    raw_exclude = exclude_ids or exclude
+    excluded: List[str] = [item.strip() for item in raw_exclude.split(",") if item.strip()]
     try:
         tracks = await fetch_radio_tracks(
             video_id=video_id,
             seed_title=title,
-            exclude_ids=exclude_ids,
+            exclude_ids=excluded,
             cookie_header=x_youtube_cookie,
             limit=limit,
+            seed_duration=duration,
         )
         return {"tracks": tracks}
     except Exception as exc:

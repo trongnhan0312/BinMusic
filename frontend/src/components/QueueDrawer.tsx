@@ -137,8 +137,17 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = React.memo(({ isOpen, onC
           className="sheet-body"
           style={isTouchDragging ? { overflowY: 'hidden', touchAction: 'none' } : undefined}
         >
-          <div className="section-label-row">
-            <span>{isRadioMode ? 'Đang phát & Tự nối bài cùng gu' : 'Danh sách chờ phát'}</span>
+          <div className="section-label-row" style={{ alignItems: 'flex-start' }}>
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
+                DANH SÁCH CHỜ PHÁT
+              </div>
+              <div style={{ fontSize: 11.5, color: 'rgba(255, 255, 255, 0.55)', marginTop: 2, fontWeight: 400 }}>
+                {isRadioMode
+                  ? 'Tự động chọn theo vibe bài đang nghe'
+                  : 'Tự động nối bài cùng vibe khi hết danh sách'}
+              </div>
+            </div>
             {isFetchingRadio && (
               <span className="inline-status">
                 <Loader2 size={13} className="spin" /> Đang gợi ý...

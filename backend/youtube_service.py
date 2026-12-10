@@ -1,4 +1,5 @@
 import asyncio
+import difflib
 import hashlib
 import json
 import re
@@ -46,6 +47,7 @@ SEARCH_CACHE_TTL = 15 * 60  # 15 minutes (up to 500 normalized queries)
 SUGGESTIONS_CACHE_TTL = 15 * 60  # 15 minutes
 LYRICS_CACHE_TTL = 24 * 60 * 60  # 24 hours in RAM (backed by 7-day SQLite persistent cache)
 SPONSORBLOCK_CACHE_TTL = 24 * 60 * 60  # 24 hours in RAM
+RADIO_CACHE_TTL = 30 * 60  # 30 minutes in RAM
 LYRICS_CACHE_VERSION = "v3"
 _stream_cache: Dict[str, Tuple[dict, float]] = {}
 _home_cache: Dict[str, Tuple[dict, float]] = {}
@@ -53,11 +55,13 @@ _search_cache: TTLCache[List[dict]] = TTLCache(max_entries=500)
 _suggestions_cache: TTLCache[List[str]] = TTLCache(max_entries=400)
 _lyrics_cache: TTLCache[dict] = TTLCache(max_entries=400)
 _sponsorblock_cache: TTLCache[dict] = TTLCache(max_entries=1000)
+_radio_cache: TTLCache[List[dict]] = TTLCache(max_entries=300)
 _search_sf = SingleFlight()
 _suggestions_sf = SingleFlight()
 _home_sf = SingleFlight()
 _lyrics_sf = SingleFlight()
 _sponsorblock_sf = SingleFlight()
+_radio_sf = SingleFlight()
 _yt_shared_http_client: Optional[httpx.AsyncClient] = None
 
 
@@ -1111,67 +1115,162 @@ def _collect_radio_items(node: Any, panel: List[dict], secondary: List[dict], se
             _collect_radio_items(elem, panel, secondary, seen)
 
 
+_RADIO_NOISE_RE = re.compile(
+    r"\b(official|music\s+video|mv|m/v|lyrics?|audio|hd|4k|8k|full|video|visualizer|prod\.?|ft\.?|feat\.?)\b",
+    re.IGNORECASE,
+)
+_RADIO_BRACKET_RE = re.compile(r"(\([^)]*\)|\[[^\]]*\]|【[^】]*】|「[^」]*」)")
+_RADIO_PUNCT_RE = re.compile(r"[^\w\s]", re.UNICODE)
+
+
+def _clean_radio_title(title: str) -> str:
+    s = unicodedata.normalize("NFKC", title or "").lower()
+    s = _RADIO_BRACKET_RE.sub(" ", s)
+    s = _RADIO_NOISE_RE.sub(" ", s)
+    s = _RADIO_PUNCT_RE.sub(" ", s)
+    return " ".join(s.split())
+
+
+def _is_radio_title_similar(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if _is_duplicate_core(a, b):
+        return True
+    if len(a) >= 6 and len(b) >= 6:
+        if difflib.SequenceMatcher(None, a, b).ratio() > 0.85:
+            return True
+    return False
+
+
+def _normalize_artist_key(name: str) -> str:
+    s = unicodedata.normalize("NFKC", name or "").lower()
+    s = re.sub(r"\s*-\s*topic$", "", s)
+    s = re.sub(r"\b(official|vevo|channel|music)\b", "", s)
+    s = _RADIO_PUNCT_RE.sub(" ", s)
+    return " ".join(s.split()) or "unknown"
+
+
+def _diversify_artists(tracks: List[dict], max_consecutive: int = 2) -> List[dict]:
+    """Ensures no more than `max_consecutive` tracks in a row come from the same artist."""
+    remaining = list(tracks)
+    ordered: List[dict] = []
+    while remaining:
+        picked_idx = -1
+        for i, item in enumerate(remaining):
+            artist = _normalize_artist_key(item.get("channelName", ""))
+            if len(ordered) >= max_consecutive:
+                prev_artists = [
+                    _normalize_artist_key(ordered[-k].get("channelName", ""))
+                    for k in range(1, max_consecutive + 1)
+                ]
+                if all(pa == artist for pa in prev_artists):
+                    continue
+            picked_idx = i
+            break
+        if picked_idx == -1:
+            picked_idx = 0
+        ordered.append(remaining.pop(picked_idx))
+    return ordered
+
+
+async def _fetch_raw_radio_candidates(
+    video_id: str,
+    cookie_header: Optional[str] = None,
+) -> List[dict]:
+    """Fetches raw vibe-matched radio candidates from YouTube Music InnerTube (cached 30 min + Singleflight)."""
+    cache_key = video_id if not cookie_header else f"{video_id}:{hashlib.sha1(cookie_header.encode()).hexdigest()[:8]}"
+    cached = _radio_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    async def _load() -> List[dict]:
+        candidates: List[dict] = []
+        # Priority 1: YouTube Music Radio (WEB_REMIX + RDAMVM{video_id})
+        for playlist_prefix in ("RDAMVM", "RD"):
+            try:
+                music_json = await post_innertube(
+                    "https://music.youtube.com/youtubei/v1/next?prettyPrint=false",
+                    "https://music.youtube.com",
+                    "WEB_REMIX",
+                    "1.20250602.01.00",
+                    {
+                        "videoId": video_id,
+                        "playlistId": f"{playlist_prefix}{video_id}",
+                        "isAudioOnly": True,
+                    },
+                    cookie_header=cookie_header,
+                )
+                panel, secondary = [], []
+                _collect_radio_items(music_json, panel, secondary, set())
+                candidates = panel + secondary
+                if candidates:
+                    break
+            except Exception:
+                candidates = []
+
+        # Priority 2: YouTube Web Mix fallback (RD{video_id})
+        if not candidates:
+            try:
+                web_json = await post_innertube(
+                    "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
+                    "https://www.youtube.com",
+                    "WEB",
+                    "2.20250602.01.00",
+                    {"videoId": video_id, "playlistId": f"RD{video_id}"},
+                    cookie_header=cookie_header,
+                )
+                panel, secondary = [], []
+                _collect_radio_items(web_json, panel, secondary, set())
+                candidates = panel + secondary
+            except Exception:
+                candidates = []
+
+        if candidates:
+            _radio_cache.set(cache_key, candidates, RADIO_CACHE_TTL)
+        return candidates
+
+    return await _radio_sf.do(cache_key, _load)
+
+
 async def fetch_radio_tracks(
     video_id: str,
     seed_title: str = "",
     exclude_ids: Optional[List[str]] = None,
     cookie_header: Optional[str] = None,
-    limit: int = 22,
+    limit: int = 20,
+    seed_duration: float = 0.0,
 ) -> List[dict]:
     excluded_vids: Set[str] = set(exclude_ids or [])
     excluded_vids.add(video_id)
-    seed_core = normalize_song_title(seed_title)
-    seen_cores: Set[str] = {seed_core} if seed_core else set()
+    seed_clean = _clean_radio_title(seed_title)
+    seen_titles: List[str] = [seed_clean] if seed_clean else []
 
-    raw_candidates: List[dict] = []
-    # Priority 1: YouTube Music Radio (WEB_REMIX)
-    try:
-        music_json = await post_innertube(
-            "https://music.youtube.com/youtubei/v1/next?prettyPrint=false",
-            "https://music.youtube.com",
-            "WEB_REMIX",
-            "1.20240826.01.00",
-            {"videoId": video_id, "playlistId": f"RDAMVM{video_id}", "isAudioOnly": True},
-            cookie_header=cookie_header,
-        )
-        panel, secondary = [], []
-        _collect_radio_items(music_json, panel, secondary, set())
-        raw_candidates = panel + secondary
-    except Exception:
-        raw_candidates = []
+    raw_candidates = await _fetch_raw_radio_candidates(video_id, cookie_header=cookie_header)
+    enforce_short_song_cap = (seed_duration <= 0) or (seed_duration < 600)
 
-    if not raw_candidates:
-        web_json = await post_innertube(
-            "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
-            "https://www.youtube.com",
-            "WEB",
-            "2.20240826.01.00",
-            {"videoId": video_id, "playlistId": f"RD{video_id}"},
-            cookie_header=cookie_header,
-        )
-        panel, secondary = [], []
-        _collect_radio_items(web_json, panel, secondary, set())
-        raw_candidates = panel + secondary
-
-    accepted: List[dict] = []
+    filtered: List[dict] = []
     for item in raw_candidates:
-        if len(accepted) >= limit:
-            break
         vid = item["videoID"]
         if vid in excluded_vids:
             continue
         dur = float(item.get("duration") or 0)
-        if dur > 0 and (dur < 45 or dur > 15 * 60):
-            continue
-        core = normalize_song_title(item.get("title", ""))
-        if core:
-            if _is_duplicate_core(core, seed_core) or any(_is_duplicate_core(core, c) for c in seen_cores):
+        if dur > 0:
+            if dur < 45:
                 continue
-            seen_cores.add(core)
+            if enforce_short_song_cap and dur > 720:
+                continue
+        cleaned = _clean_radio_title(item.get("title", ""))
+        if cleaned:
+            if any(_is_radio_title_similar(cleaned, prev) for prev in seen_titles):
+                continue
+            seen_titles.append(cleaned)
         excluded_vids.add(vid)
-        accepted.append(item)
+        filtered.append(item)
 
-    return accepted
+    diversified = _diversify_artists(filtered, max_consecutive=2)
+    return diversified[:limit]
 
 
 # ---------------------------------------------------------------------------

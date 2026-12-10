@@ -31,6 +31,7 @@ import {
   SKIP_DEBOUNCE_MS,
   STALL_RECOVERY_DELAY_MS,
   TransitionMode,
+  addStoredRecentPlayedId,
   clampCrossfadeSeconds,
   clearPersistedPlaybackState,
   detectNetworkQuality,
@@ -40,6 +41,7 @@ import {
   getStoredAudioQuality,
   getStoredAudioQualityMode,
   getStoredCrossfadeSeconds,
+  getStoredRecentPlayedIds,
   getStoredSkipsSinceLastAd,
   getStoredSongsSinceLastAd,
   getStoredSponsorBlockEnabled,
@@ -556,7 +558,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const autoDowngradedRef = useRef(false);
   const smoothTracksSinceDowngradeRef = useRef(0);
   const autoDowngradeTimerRef = useRef<number | null>(null);
-  const recentPlayedIdsRef = useRef<string[]>([]);
+  const recentPlayedIdsRef = useRef<string[]>(getStoredRecentPlayedIds());
   const stopAfterRef = useRef(false);
   const radioModeRef = useRef(false);
   const fetchingRadioRef = useRef(false);
@@ -796,12 +798,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const extendAutoplayIfNeeded = useCallback(
     (list: Track[], idx: number) => {
-      // Always auto-append similar tracks when <= 2 tracks remain (unless Repeat One/All is active)
+      // Always auto-append vibe-matched tracks when <= 3 tracks remain (unless Repeat One/All is active)
       if (repeatRef.current !== 'off' || fetchingRadioRef.current) {
         return;
       }
       const remaining = list.length - 1 - idx;
-      if (remaining > 2 || list.length === 0) return;
+      if (remaining > 3 || list.length === 0) return;
       if (list.length === 1 && radioModeRef.current) return;
 
       const seed = list[list.length - 1];
@@ -1020,10 +1022,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const track = activeQueue[idx];
       if (track?.videoID) {
-        recentPlayedIdsRef.current = [
-          track.videoID,
-          ...recentPlayedIdsRef.current.filter((id) => id !== track.videoID),
-        ].slice(0, 60);
+        recentPlayedIdsRef.current = addStoredRecentPlayedId(track.videoID);
       }
       const reqId = ++playRequestIdRef.current;
       clearSkipDebounceTimer();
@@ -1366,7 +1365,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       setIsFetchingRadio(true);
       fetchingRadioRef.current = true;
-      fetchRadioTracks(detached, [detached.videoID], 22)
+      const excludeForRadio = Array.from(
+        new Set([detached.videoID, ...recentPlayedIdsRef.current])
+      );
+      fetchRadioTracks(detached, excludeForRadio, 20)
         .then((related) => {
           if (controller.signal.aborted) return;
           if (!related.length) return;

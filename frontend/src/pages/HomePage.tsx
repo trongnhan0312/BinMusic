@@ -483,9 +483,9 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                             onPointerDown={() => {
                               prefetchTrackStreams([tr.videoID], true).catch(() => {});
                             }}
-                            onClick={() => playPlaylist(sectionTracks, trackIdx, false)}
+                            onClick={() => playSingleTrackWithRadio(tr)}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter') playPlaylist(sectionTracks, trackIdx, false);
+                              if (e.key === 'Enter') playSingleTrackWithRadio(tr);
                             }}
                           >
                             <img
@@ -570,7 +570,6 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
 
                     const tr = item.track;
                     const isCurrent = currentTrack?.videoID === tr.videoID;
-                    const trackIdx = sectionTracks.findIndex((t) => t.videoID === tr.videoID);
                     return (
                       <div
                         key={item.id}
@@ -579,11 +578,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                           prefetchTrackStreams([tr.videoID], true).catch(() => {});
                         }}
                         onClick={() => {
-                          if (sectionTracks.length > 1 && trackIdx >= 0) {
-                            playPlaylist(sectionTracks, trackIdx, false);
-                          } else {
-                            playSingleTrackWithRadio(tr);
-                          }
+                          playSingleTrackWithRadio(tr);
                         }}
                         role="button"
                         tabIndex={0}
