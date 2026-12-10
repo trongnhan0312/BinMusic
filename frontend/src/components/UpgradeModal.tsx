@@ -30,7 +30,6 @@ function formatVnd(amount: number, currency = 'VND'): string {
 
 export const UpgradeModal: React.FC<UpgradeModalProps> = ({ onShowToast }) => {
   const {
-    deviceId,
     entitlement,
     isPro,
     isTrial,
@@ -157,7 +156,7 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ onShowToast }) => {
             </div>
           )}
 
-          {/* Device Status Summary */}
+          {/* Plan Status Summary */}
           <div className="upgrade-device-strip">
             <div>
               <div className="upgrade-status-title">
@@ -169,19 +168,13 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({ onShowToast }) => {
                     ? `Đang dùng thử Pro (còn ${trialDaysLeft} ngày)`
                     : 'Đang ở gói Miễn phí (Free)'}
               </div>
-              <div className="upgrade-device-id">
-                Device ID: <code>{deviceId.slice(0, 18)}...</code>
-              </div>
+              {isPro && !entitlement.isLifetime && entitlement.expiresAt && (
+                <div className="upgrade-device-id">
+                  Hạn sử dụng:{' '}
+                  {new Date(entitlement.expiresAt * 1000).toLocaleDateString('vi-VN')}
+                </div>
+              )}
             </div>
-            <button
-              type="button"
-              className="pill-secondary"
-              style={{ padding: '6px 10px', fontSize: 11.5 }}
-              onClick={() => copyText(deviceId, 'Device ID')}
-            >
-              <Copy size={12} style={{ marginRight: 4, verticalAlign: 'middle' }} />
-              Copy ID
-            </button>
           </div>
 
           {/* Pro Benefits */}

@@ -310,36 +310,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         <div className="settings-group">
           <div className="settings-group-title">GÓI BINMUSIC PRO &amp; THIẾT BỊ</div>
           <div className="card-block settings-card">
-            <div className="settings-status-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                <Crown size={20} className="accent-text shrink-0" />
-                <div style={{ minWidth: 0 }}>
-                  <div className="row-main-text">
-                    {isPro
-                      ? entitlement.isLifetime
-                        ? 'VIP Vĩnh viễn'
-                        : `BinMusic Pro (${entitlement.plan})`
-                      : isTrial
-                        ? `Đang dùng thử Pro (còn ${trialDaysLeft} ngày)`
-                        : 'Bản Miễn phí (Free)'}
-                  </div>
-                  <div className="row-sub-text truncate">
-                    ID: {deviceId.slice(0, 18)}...
-                  </div>
-                </div>
+            <div className="settings-status-row" style={{ alignItems: 'center', gap: 10 }}>
+              <Crown size={20} className="accent-text shrink-0" />
+              <div className="row-main-text" style={{ minWidth: 0 }}>
+                {isPro
+                  ? entitlement.isLifetime
+                    ? 'VIP Vĩnh viễn'
+                    : `BinMusic Pro (${entitlement.plan})`
+                  : isTrial
+                    ? `Đang dùng thử Pro (còn ${trialDaysLeft} ngày)`
+                    : 'Bản Miễn phí (Free)'}
               </div>
-              <button
-                type="button"
-                className="pill-secondary"
-                style={{ padding: '6px 10px', fontSize: 11.5 }}
-                onClick={() => {
-                  navigator.clipboard?.writeText(deviceId).catch(() => {});
-                  onShowToast('Đã sao chép Device ID');
-                }}
-              >
-                <Copy size={12} style={{ marginRight: 4, verticalAlign: 'middle' }} />
-                Copy ID
-              </button>
             </div>
 
             <button
