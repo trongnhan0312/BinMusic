@@ -185,6 +185,13 @@ class LicenseActivatePayload(BaseModel):
     device_id: Optional[str] = None
 
 
+class DeviceHeartbeatPayload(BaseModel):
+    device_id: Optional[str] = None
+    device_model: Optional[str] = None
+    is_playing: bool = False
+    current_track: Optional[str] = None
+
+
 class CreateOrderPayload(BaseModel):
     device_id: Optional[str] = None
     plan: str = "MONTHLY"
@@ -377,6 +384,11 @@ def _resolve_request_device_id(request: Request, fallback_id: Optional[str] = No
     )
 
 
+def _resolve_request_device_model(request: Request, fallback_model: Optional[str] = None) -> str:
+    raw = (fallback_model or request.headers.get("x-device-model") or "").strip()
+    return raw[:180]
+
+
 @public_router.api_route("/health", methods=["GET", "HEAD"])
 def health() -> dict:
     return {
@@ -544,6 +556,7 @@ async def get_audio_stream(
             licensing_store.record_device_activity_sync,
             dev_id,
             request.headers.get("user-agent") or "",
+            _resolve_request_device_model(request),
             True,
         )
         if is_blocked:
@@ -1151,8 +1164,42 @@ async def api_device_entitlement(
     return await licensing_store.get_entitlement_async(
         dev_id,
         user_agent=request.headers.get("user-agent") or "",
+        device_model=_resolve_request_device_model(request),
         bypass_cache=refresh,
     )
+
+
+@protected_router.post("/device/heartbeat")
+async def api_device_heartbeat(request: Request, payload: DeviceHeartbeatPayload) -> dict:
+    dev_id = _resolve_request_device_id(request, payload.device_id)
+    if not dev_id:
+        raise HTTPException(status_code=400, detail="Thiếu device_id hợp lệ.")
+    return await asyncio.to_thread(
+        licensing_store.record_heartbeat_sync,
+        dev_id,
+        _resolve_request_device_model(request, payload.device_model),
+        payload.is_playing,
+        payload.current_track,
+        request.headers.get("user-agent") or "",
+    )
+
+
+@public_router.post("/device/offline")
+async def api_device_offline(request: Request) -> dict:
+    fallback_id: Optional[str] = None
+    try:
+        raw = await request.body()
+        if raw:
+            import json as _json
+            parsed = _json.loads(raw.decode("utf-8", errors="ignore"))
+            if isinstance(parsed, dict):
+                fallback_id = parsed.get("device_id") or parsed.get("deviceId")
+    except Exception:
+        pass
+    dev_id = _resolve_request_device_id(request, fallback_id)
+    if dev_id:
+        licensing_store.mark_device_offline(dev_id)
+    return {"ok": True}
 
 
 @protected_router.post("/license/activate")

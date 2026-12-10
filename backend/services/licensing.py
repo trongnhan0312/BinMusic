@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 try:
     from backend.services.cache_store import SingleFlight, TTLCache
@@ -25,6 +25,7 @@ _BACKEND_DIR = Path(__file__).resolve().parent.parent
 USERS_DB_PATH = _BACKEND_DIR / "data" / "binmusic_users.db"
 
 ENTITLEMENT_CACHE_TTL = 20.0  # seconds
+ONLINE_TTL_SECONDS = 45.0  # Device considered Online if pinged within last 45s
 TRIAL_DAYS = 7
 FREE_MAX_CROSSFADE_SECONDS = 3
 PRO_MAX_CROSSFADE_SECONDS = 12
@@ -180,6 +181,7 @@ class LicensingStore:
         self._entitlement_cache: TTLCache[dict] = TTLCache(max_entries=2000)
         self._entitlement_sf = SingleFlight()
         self._last_seen_throttle: Dict[str, float] = {}
+        self.online_devices: Dict[str, Dict[str, Any]] = {}
 
     def _get_conn(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -195,6 +197,7 @@ class LicensingStore:
                 CREATE TABLE IF NOT EXISTS devices (
                     device_id TEXT PRIMARY KEY,
                     platform TEXT NOT NULL DEFAULT 'Web',
+                    device_model TEXT NOT NULL DEFAULT '',
                     user_agent TEXT NOT NULL DEFAULT '',
                     plan TEXT NOT NULL DEFAULT 'FREE',
                     expires_at REAL,
@@ -238,6 +241,10 @@ class LicensingStore:
                 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
                 """
             )
+            # Auto-migrate existing DBs that predate the device_model column
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(devices)").fetchall()}
+            if "device_model" not in cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN device_model TEXT NOT NULL DEFAULT ''")
             conn.commit()
             self._conn = conn
         return self._conn
@@ -256,20 +263,22 @@ class LicensingStore:
         device_id: str,
         user_agent: str = "",
         platform_override: Optional[str] = None,
+        device_model: Optional[str] = None,
         increment_play: bool = False,
     ) -> sqlite3.Row:
         now = time.time()
         row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
         platform = (platform_override or "").strip() or detect_platform(user_agent)
+        clean_model = unquote((device_model or "").strip())[:120]
         if row is None:
             conn.execute(
                 """
                 INSERT INTO devices (
-                    device_id, platform, user_agent, plan, expires_at,
+                    device_id, platform, device_model, user_agent, plan, expires_at,
                     is_blocked, created_at, last_seen_at, total_plays, active_license_key
-                ) VALUES (?, ?, ?, 'FREE', NULL, 0, ?, ?, ?, NULL)
+                ) VALUES (?, ?, ?, ?, 'FREE', NULL, 0, ?, ?, ?, NULL)
                 """,
-                (device_id, platform, user_agent[:300], now, now, 1 if increment_play else 0),
+                (device_id, platform, clean_model, user_agent[:300], now, now, 1 if increment_play else 0),
             )
             conn.commit()
             row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
@@ -285,8 +294,10 @@ class LicensingStore:
             row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
 
         # Throttle last_seen_at writes to avoid SQLite write contention on every single API call
+        existing_model = str(row["device_model"] or "") if "device_model" in row.keys() else ""
+        model_changed = bool(clean_model and clean_model != existing_model)
         last_touch = self._last_seen_throttle.get(device_id, 0.0)
-        if increment_play or (now - last_touch >= 45.0):
+        if increment_play or model_changed or (now - last_touch >= 45.0):
             self._last_seen_throttle[device_id] = now
             if len(self._last_seen_throttle) > 4000:
                 self._last_seen_throttle.clear()
@@ -296,10 +307,20 @@ class LicensingStore:
                     UPDATE devices
                     SET last_seen_at = ?, total_plays = total_plays + 1,
                         platform = CASE WHEN ? != '' THEN ? ELSE platform END,
+                        device_model = CASE WHEN ? != '' THEN ? ELSE device_model END,
                         user_agent = CASE WHEN ? != '' THEN ? ELSE user_agent END
                     WHERE device_id = ?
                     """,
-                    (now, platform, platform, user_agent[:300], user_agent[:300], device_id),
+                    (
+                        now,
+                        platform,
+                        platform,
+                        clean_model,
+                        clean_model,
+                        user_agent[:300],
+                        user_agent[:300],
+                        device_id,
+                    ),
                 )
             else:
                 conn.execute(
@@ -307,15 +328,74 @@ class LicensingStore:
                     UPDATE devices
                     SET last_seen_at = ?,
                         platform = CASE WHEN ? != '' THEN ? ELSE platform END,
+                        device_model = CASE WHEN ? != '' THEN ? ELSE device_model END,
                         user_agent = CASE WHEN ? != '' THEN ? ELSE user_agent END
                     WHERE device_id = ?
                     """,
-                    (now, platform, platform, user_agent[:300], user_agent[:300], device_id),
+                    (
+                        now,
+                        platform,
+                        platform,
+                        clean_model,
+                        clean_model,
+                        user_agent[:300],
+                        user_agent[:300],
+                        device_id,
+                    ),
                 )
             conn.commit()
             row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
 
         return row
+
+    def _prune_stale_online(self, now: float) -> None:
+        stale = [
+            did
+            for did, info in self.online_devices.items()
+            if now - float(info.get("last_ping") or 0) > ONLINE_TTL_SECONDS
+        ]
+        for did in stale:
+            self.online_devices.pop(did, None)
+
+    def record_heartbeat_sync(
+        self,
+        device_id: str,
+        device_model: str = "",
+        is_playing: bool = False,
+        current_track: Optional[str] = None,
+        user_agent: str = "",
+    ) -> dict:
+        """Ultra-lightweight in-memory heartbeat (only touches SQLite when new/model changed/throttled)."""
+        now = time.time()
+        clean_model = unquote((device_model or "").strip())[:120]
+        clean_track = (current_track or "").strip()[:160] or None
+
+        self.online_devices[device_id] = {
+            "last_ping": now,
+            "is_playing": bool(is_playing),
+            "current_track": clean_track if is_playing else None,
+            "device_model": clean_model,
+        }
+        if len(self.online_devices) > 500:
+            self._prune_stale_online(now)
+
+        # Only touch SQLite if needed (throttled every 45s or on first seen / model change)
+        last_touch = self._last_seen_throttle.get(device_id, 0.0)
+        if now - last_touch >= 45.0 or last_touch == 0.0:
+            with self._lock:
+                conn = self._get_conn()
+                self._ensure_device_row_locked(
+                    conn,
+                    device_id,
+                    user_agent=user_agent,
+                    device_model=clean_model,
+                    increment_play=False,
+                )
+
+        return {"ok": True, "online": True}
+
+    def mark_device_offline(self, device_id: str) -> None:
+        self.online_devices.pop(device_id, None)
 
     def _row_to_entitlement(self, row: sqlite3.Row) -> dict:
         now = time.time()
@@ -367,6 +447,7 @@ class LicensingStore:
         device_id: str,
         user_agent: str = "",
         platform_override: Optional[str] = None,
+        device_model: Optional[str] = None,
     ) -> dict:
         with self._lock:
             conn = self._get_conn()
@@ -375,6 +456,7 @@ class LicensingStore:
                 device_id,
                 user_agent=user_agent,
                 platform_override=platform_override,
+                device_model=device_model,
                 increment_play=False,
             )
             return self._row_to_entitlement(row)
@@ -384,6 +466,7 @@ class LicensingStore:
         device_id: str,
         user_agent: str = "",
         platform_override: Optional[str] = None,
+        device_model: Optional[str] = None,
         bypass_cache: bool = False,
     ) -> dict:
         if not bypass_cache:
@@ -393,7 +476,11 @@ class LicensingStore:
 
         async def _load() -> dict:
             result = await asyncio.to_thread(
-                self.get_entitlement_sync, device_id, user_agent, platform_override
+                self.get_entitlement_sync,
+                device_id,
+                user_agent,
+                platform_override,
+                device_model,
             )
             self._entitlement_cache.set(device_id, result, ENTITLEMENT_CACHE_TTL)
             return result
@@ -404,6 +491,7 @@ class LicensingStore:
         self,
         device_id: str,
         user_agent: str = "",
+        device_model: Optional[str] = None,
         increment_play: bool = False,
     ) -> bool:
         """Touches device presence / play count and returns whether the device is blocked."""
@@ -413,6 +501,7 @@ class LicensingStore:
                 conn,
                 device_id,
                 user_agent=user_agent,
+                device_model=device_model,
                 increment_play=increment_play,
             )
             return bool(row["is_blocked"])
@@ -759,11 +848,26 @@ class LicensingStore:
     # Admin Operations
     # -----------------------------------------------------------------------
 
-    def _serialize_device(self, row: sqlite3.Row) -> dict:
+    def _serialize_device(self, row: sqlite3.Row, now: Optional[float] = None) -> dict:
+        ts_now = now if now is not None else time.time()
         ent = self._row_to_entitlement(row)
+        dev_id = row["device_id"]
+        live = self.online_devices.get(dev_id)
+        is_online = bool(live and (ts_now - float(live.get("last_ping") or 0) <= ONLINE_TTL_SECONDS))
+        is_playing = bool(is_online and live and live.get("is_playing"))
+        current_track = (live.get("current_track") if (is_online and live) else None)
+        db_model = str(row["device_model"] or "") if "device_model" in row.keys() else ""
+        live_model = str(live.get("device_model") or "") if (is_online and live) else ""
+        resolved_model = live_model or db_model or str(row["platform"] or "Web")
+        effective_last_seen = max(
+            float(row["last_seen_at"]),
+            float(live.get("last_ping") or 0) if (is_online and live) else 0.0,
+        )
         return {
-            "deviceId": row["device_id"],
+            "deviceId": dev_id,
             "platform": row["platform"],
+            "deviceModel": resolved_model,
+            "device_model": resolved_model,
             "userAgent": row["user_agent"],
             "plan": ent["plan"],
             "isPro": ent["isPro"],
@@ -772,8 +876,14 @@ class LicensingStore:
             "expiresAt": ent["expiresAt"],
             "isLifetime": ent["isLifetime"],
             "isBlocked": bool(row["is_blocked"]),
+            "isOnline": is_online,
+            "is_online": is_online,
+            "isPlaying": is_playing,
+            "is_playing": is_playing,
+            "currentTrack": current_track,
+            "current_track": current_track,
             "createdAt": float(row["created_at"]),
-            "lastSeenAt": float(row["last_seen_at"]),
+            "lastSeenAt": effective_last_seen,
             "totalPlays": int(row["total_plays"] or 0),
             "activeLicenseKey": row["active_license_key"],
         }
@@ -805,6 +915,8 @@ class LicensingStore:
 
     def admin_stats_sync(self) -> dict:
         now = time.time()
+        self._prune_stale_online(now)
+        online_now = len(self.online_devices)
         day_ago = now - 86400
         with self._lock:
             conn = self._get_conn()
@@ -834,7 +946,9 @@ class LicensingStore:
             ).fetchone()
             return {
                 "totalDevices": int(total_devices),
-                "activeDevices24h": int(active_24h),
+                "onlineNow": int(online_now),
+                "online_now": int(online_now),
+                "activeDevices24h": int(max(active_24h, online_now)),
                 "proDevices": int(paid_devices),
                 "blockedDevices": int(blocked_devices),
                 "totalKeys": int(total_keys),
@@ -846,6 +960,8 @@ class LicensingStore:
     def admin_list_devices_sync(self, query: str = "", limit: int = 100) -> List[dict]:
         q = (query or "").strip().lower()
         lim = max(1, min(500, int(limit)))
+        now = time.time()
+        self._prune_stale_online(now)
         with self._lock:
             conn = self._get_conn()
             if q:
@@ -859,17 +975,21 @@ class LicensingStore:
                     WHERE LOWER(d.device_id) LIKE ?
                        OR LOWER(COALESCE(d.active_license_key, '')) LIKE ?
                        OR LOWER(COALESCE(d.platform, '')) LIKE ?
+                       OR LOWER(COALESCE(d.device_model, '')) LIKE ?
                        OR LOWER(COALESCE(k.note, '')) LIKE ?
                     ORDER BY d.last_seen_at DESC
                     LIMIT ?
                     """,
-                    (like, like, like, like, lim),
+                    (like, like, like, like, like, lim),
                 ).fetchall()
             else:
                 rows = conn.execute(
                     "SELECT * FROM devices ORDER BY last_seen_at DESC LIMIT ?", (lim,)
                 ).fetchall()
-            return [self._serialize_device(r) for r in rows]
+            serialized = [self._serialize_device(r, now=now) for r in rows]
+            # Sort online devices to the top, then by most recent activity
+            serialized.sort(key=lambda d: (0 if d["isOnline"] else 1, -float(d["lastSeenAt"] or 0)))
+            return serialized
 
     def admin_update_device_sync(
         self,

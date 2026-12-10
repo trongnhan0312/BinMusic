@@ -15,6 +15,7 @@ import {
   YouTubeAuthStatus,
 } from '../types/music';
 import { getDeviceIdSync } from '../utils/deviceId';
+import { getCachedDeviceModelSync, getDetailedDeviceName } from '../utils/deviceInfo';
 
 const API_BASE_KEY = 'binmusic_api_base_url';
 const LEGACY_YOUTUBE_COOKIE_KEY = 'binmusic_youtube_cookie';
@@ -124,6 +125,7 @@ export function logoutYouTubeAll(): void {
 function buildHeaders(): HeadersInit {
   const headers: Record<string, string> = {
     'X-Device-Id': getDeviceIdSync(),
+    'X-Device-Model': encodeURIComponent(getCachedDeviceModelSync()),
   };
   const oauth = getStoredYouTubeOAuth();
   if (oauth?.access_token) {
@@ -783,6 +785,41 @@ export async function clearBackendCache(): Promise<void> {
 export async function fetchDeviceEntitlement(forceRefresh = false): Promise<DeviceEntitlement> {
   const q = forceRefresh ? '?refresh=1' : '';
   return fetchJson<DeviceEntitlement>(`/device/entitlement${q}`);
+}
+
+export async function sendDeviceHeartbeat(state: {
+  isPlaying: boolean;
+  currentTrack: string | null;
+}): Promise<void> {
+  try {
+    const model = await getDetailedDeviceName();
+    await fetchJson('/device/heartbeat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id: getDeviceIdSync(),
+        device_model: model,
+        is_playing: state.isPlaying,
+        current_track: state.currentTrack,
+      }),
+    });
+  } catch {
+    // non-critical telemetry — ignore transient failures
+  }
+}
+
+export function sendDeviceOfflineBeacon(): void {
+  try {
+    const base = getApiBaseUrl();
+    const url = `${base}/device/offline`;
+    const body = JSON.stringify({ device_id: getDeviceIdSync() });
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      const blob = new Blob([body], { type: 'application/json' });
+      navigator.sendBeacon(url, blob);
+    }
+  } catch {
+    // ignore
+  }
 }
 
 export async function activateLicenseKey(code: string): Promise<{

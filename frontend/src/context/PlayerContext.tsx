@@ -16,6 +16,8 @@ import {
   invalidateDirectAudioCache,
   recordPickedTrack,
   resolveDirectAudioStream,
+  sendDeviceHeartbeat,
+  sendDeviceOfflineBeacon,
 } from '../services/api';
 import { detachTrack } from '../services/libraryStore';
 import { getOfflineBlobUrl, hasOfflineTrackSync } from '../services/offlineStore';
@@ -2446,6 +2448,50 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     syncMediaSessionPlaybackState,
     syncMediaSessionPosition,
   ]);
+
+  // Real-time lightweight presence heartbeat (every 25s + instant update on play/track change + offline sendBeacon)
+  const liveTrackTitleRef = useRef<string | null>(null);
+  const livePlayingRef = useRef<boolean>(false);
+  liveTrackTitleRef.current = isPlayingAd && currentAd ? currentAd.title : currentTrack?.title ?? null;
+  livePlayingRef.current = isPlaying;
+
+  useEffect(() => {
+    const pingNow = () => {
+      if (document.hidden && !livePlayingRef.current) return;
+      void sendDeviceHeartbeat({
+        isPlaying: livePlayingRef.current,
+        currentTrack: liveTrackTitleRef.current,
+      });
+    };
+
+    pingNow();
+    const timer = window.setInterval(pingNow, 25_000);
+    const onOffline = () => sendDeviceOfflineBeacon();
+    const onVisible = () => {
+      if (!document.hidden) pingNow();
+    };
+
+    window.addEventListener('pagehide', onOffline);
+    window.addEventListener('beforeunload', onOffline);
+    document.addEventListener('visibilitychange', onVisible);
+
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('pagehide', onOffline);
+      window.removeEventListener('beforeunload', onOffline);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      void sendDeviceHeartbeat({
+        isPlaying,
+        currentTrack: isPlayingAd && currentAd ? currentAd.title : currentTrack?.title ?? null,
+      });
+    }, 500);
+    return () => window.clearTimeout(t);
+  }, [isPlaying, currentTrack?.videoID, isPlayingAd, currentAd?.id]);
 
   const getAudioElement = useCallback(() => audioRef.current, []);
   const clearError = useCallback(() => setErrorMessage(null), []);

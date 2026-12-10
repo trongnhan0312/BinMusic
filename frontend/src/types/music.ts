@@ -152,6 +152,8 @@ export interface BillingOrder {
 
 export interface AdminStats {
   totalDevices: number;
+  onlineNow?: number;
+  online_now?: number;
   activeDevices24h: number;
   proDevices: number;
   blockedDevices: number;
@@ -164,6 +166,8 @@ export interface AdminStats {
 export interface AdminDeviceRecord {
   deviceId: string;
   platform: string;
+  deviceModel?: string;
+  device_model?: string;
   userAgent: string;
   plan: DevicePlan;
   isPro: boolean;
@@ -172,6 +176,12 @@ export interface AdminDeviceRecord {
   expiresAt: number | null;
   isLifetime: boolean;
   isBlocked: boolean;
+  isOnline?: boolean;
+  is_online?: boolean;
+  isPlaying?: boolean;
+  is_playing?: boolean;
+  currentTrack?: string | null;
+  current_track?: string | null;
   createdAt: number;
   lastSeenAt: number;
   totalPlays: number;

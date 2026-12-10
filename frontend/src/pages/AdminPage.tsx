@@ -70,6 +70,8 @@ export const AdminPage: React.FC = () => {
   const [keys, setKeys] = useState<AdminLicenseKey[]>([]);
 
   const [deviceQuery, setDeviceQuery] = useState('');
+  const [deviceOnlineFilter, setDeviceOnlineFilter] = useState<'all' | 'online'>('all');
+  const [livePolling, setLivePolling] = useState(true);
   const [keyQuery, setKeyQuery] = useState('');
   const [keyStatusFilter, setKeyStatusFilter] = useState('');
   const [activeTab, setActiveTab] = useState<'devices' | 'keys'>('devices');
@@ -92,10 +94,18 @@ export const AdminPage: React.FC = () => {
   }, []);
 
   const loadAll = useCallback(
-    async (activeToken: string, devQ = deviceQuery, kQ = keyQuery, kSt = keyStatusFilter) => {
+    async (
+      activeToken: string,
+      devQ = deviceQuery,
+      kQ = keyQuery,
+      kSt = keyStatusFilter,
+      silent = false
+    ) => {
       if (!activeToken.trim()) return;
-      setLoading(true);
-      setAuthError(null);
+      if (!silent) {
+        setLoading(true);
+        setAuthError(null);
+      }
       try {
         const [st, devs, kList] = await Promise.all([
           adminFetchStats(activeToken),
@@ -108,10 +118,14 @@ export const AdminPage: React.FC = () => {
         setAuthed(true);
         sessionStorage.setItem(ADMIN_TOKEN_SESSION_KEY, activeToken.trim());
       } catch (err) {
-        setAuthed(false);
-        setAuthError(err instanceof Error ? err.message : 'Xác thực Admin thất bại.');
+        if (!silent) {
+          setAuthed(false);
+          setAuthError(err instanceof Error ? err.message : 'Xác thực Admin thất bại.');
+        }
       } finally {
-        setLoading(false);
+        if (!silent) {
+          setLoading(false);
+        }
       }
     },
     [deviceQuery, keyQuery, keyStatusFilter]
@@ -123,6 +137,16 @@ export const AdminPage: React.FC = () => {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Auto-refresh Admin dashboard every 5 seconds while tab is open and Live mode is ON
+  useEffect(() => {
+    if (!authed || !livePolling || !token) return;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void loadAll(token, deviceQuery, keyQuery, keyStatusFilter, true);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [authed, livePolling, token, deviceQuery, keyQuery, keyStatusFilter, loadAll]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -249,7 +273,16 @@ export const AdminPage: React.FC = () => {
             </div>
           </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={`pill-secondary admin-live-toggle ${livePolling ? 'is-on' : ''}`}
+            onClick={() => setLivePolling((v) => !v)}
+            title="Tự động cập nhật mỗi 5 giây"
+          >
+            <span className={`live-dot ${livePolling ? 'is-online live-dot-pulse' : ''}`} />
+            <span>Live: {livePolling ? 'Bật' : 'Tắt'}</span>
+          </button>
           <button
             type="button"
             className="pill-secondary"
@@ -271,13 +304,21 @@ export const AdminPage: React.FC = () => {
       {/* 1. Quick Stats */}
       {stats && (
         <section className="admin-stats-grid">
+          <div className="admin-stat-card admin-stat-online">
+            <div className="admin-stat-label">
+              <span className="live-dot is-online live-dot-pulse" /> Đang Online
+            </div>
+            <div className="admin-stat-val accent-text">
+              {stats.onlineNow ?? stats.online_now ?? 0}
+            </div>
+          </div>
           <div className="admin-stat-card">
             <div className="admin-stat-label"><Users size={14} /> Tổng thiết bị</div>
             <div className="admin-stat-val">{stats.totalDevices}</div>
           </div>
           <div className="admin-stat-card">
             <div className="admin-stat-label"><Smartphone size={14} /> Hoạt động 24h</div>
-            <div className="admin-stat-val accent-text">{stats.activeDevices24h}</div>
+            <div className="admin-stat-val">{stats.activeDevices24h}</div>
           </div>
           <div className="admin-stat-card">
             <div className="admin-stat-label"><Crown size={14} /> Đang Pro / VIP</div>
@@ -454,10 +495,26 @@ export const AdminPage: React.FC = () => {
               <input
                 type="text"
                 className="search-input"
-                placeholder="Tìm theo device_id, key, nền tảng, hoặc ghi chú..."
+                placeholder="Tìm theo dòng máy, device_id, key, hoặc ghi chú..."
                 value={deviceQuery}
                 onChange={(e) => setDeviceQuery(e.target.value)}
               />
+            </div>
+            <div className="admin-filter-pills">
+              <button
+                type="button"
+                className={`admin-mini-btn ${deviceOnlineFilter === 'all' ? 'is-accent' : ''}`}
+                onClick={() => setDeviceOnlineFilter('all')}
+              >
+                Tất cả
+              </button>
+              <button
+                type="button"
+                className={`admin-mini-btn ${deviceOnlineFilter === 'online' ? 'is-accent' : ''}`}
+                onClick={() => setDeviceOnlineFilter('online')}
+              >
+                <span className="live-dot is-online" /> Đang Online
+              </button>
             </div>
             <button type="submit" className="pill-accent">
               Tìm
@@ -468,7 +525,7 @@ export const AdminPage: React.FC = () => {
             <table className="admin-table">
               <thead>
                 <tr>
-                  <th>Device ID / Nền tảng</th>
+                  <th>Thiết bị / Device ID</th>
                   <th>Gói / Hạn dùng</th>
                   <th>Lần cuối / Lượt phát</th>
                   <th>Key đang dùng</th>
@@ -476,21 +533,43 @@ export const AdminPage: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {devices.map((dev) => (
+                {devices
+                  .filter((d) =>
+                    deviceOnlineFilter === 'online' ? Boolean(d.isOnline ?? d.is_online) : true
+                  )
+                  .map((dev) => {
+                    const online = Boolean(dev.isOnline ?? dev.is_online);
+                    const playing = Boolean(dev.isPlaying ?? dev.is_playing);
+                    const playingTrack = dev.currentTrack ?? dev.current_track ?? null;
+                    const modelLabel = dev.deviceModel || dev.device_model || dev.platform;
+
+                    return (
                   <tr key={dev.deviceId} className={dev.isBlocked ? 'is-blocked-row' : ''}>
                     <td>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <code className="admin-mono">{dev.deviceId.slice(0, 14)}...</code>
+                      <div className="admin-device-model-row">
+                        <span
+                          className={`live-dot ${online ? 'is-online live-dot-pulse' : ''}`}
+                          title={online ? 'Đang Online' : 'Offline'}
+                        />
+                        <strong className="admin-device-model-name">{modelLabel}</strong>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 2 }}>
+                        <code className="admin-mono admin-sub">{dev.deviceId.slice(0, 14)}...</code>
                         <button
                           type="button"
                           className="icon-hit-btn-sm"
+                          style={{ width: 22, height: 22 }}
                           onClick={() => copyText(dev.deviceId, 'Device ID')}
                           title="Copy Device ID"
                         >
-                          <Copy size={13} />
+                          <Copy size={12} />
                         </button>
                       </div>
-                      <div className="admin-sub">{dev.platform}</div>
+                      {online && playing && playingTrack && (
+                        <div className="admin-now-playing" title={playingTrack}>
+                          ♫ Đang nghe: {playingTrack}
+                        </div>
+                      )}
                     </td>
                     <td>
                       <span className={`admin-badge ${dev.isPro ? 'is-pro' : dev.isTrial ? 'is-trial' : ''}`}>
@@ -604,8 +683,11 @@ export const AdminPage: React.FC = () => {
                       </div>
                     </td>
                   </tr>
-                ))}
-                {devices.length === 0 && (
+                    );
+                  })}
+                {devices.filter((d) =>
+                  deviceOnlineFilter === 'online' ? Boolean(d.isOnline ?? d.is_online) : true
+                ).length === 0 && (
                   <tr>
                     <td colSpan={5} style={{ textAlign: 'center', padding: 24, color: 'var(--text-secondary)' }}>
                       Chưa có thiết bị nào khớp bộ lọc.
