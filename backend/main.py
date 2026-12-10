@@ -182,14 +182,19 @@ def _run_boot_version_bump() -> str:
 
 
 def _read_current_app_version() -> str:
-    ver_path = _PROJECT_ROOT / "version.json"
-    if ver_path.exists():
-        try:
-            ver = str(json.loads(ver_path.read_text(encoding="utf-8")).get("version") or "").strip()
-            if ver:
-                return ver
-        except Exception:
-            pass
+    # Prefer built frontend/dist/version.json so /api/version always matches the live PWA bundle (prevents reload loops)
+    for candidate in (
+        _PROJECT_ROOT / "frontend" / "dist" / "version.json",
+        _PROJECT_ROOT / "frontend" / "public" / "version.json",
+        _PROJECT_ROOT / "version.json",
+    ):
+        if candidate.exists():
+            try:
+                ver = str(json.loads(candidate.read_text(encoding="utf-8")).get("version") or "").strip()
+                if ver:
+                    return ver
+            except Exception:
+                pass
     return _BOOT_APP_VERSION
 
 

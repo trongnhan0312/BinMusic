@@ -57,6 +57,9 @@ rebuild_frontend() {
   if ! cp -cR "${REPO_DIR}/frontend" "${BUILD_STAGE}/frontend" 2>/dev/null; then
     cp -R "${REPO_DIR}/frontend" "${BUILD_STAGE}/frontend" || return 1
   fi
+  if [[ -f "${REPO_DIR}/version.json" ]]; then
+    cp "${REPO_DIR}/version.json" "${BUILD_STAGE}/version.json" 2>/dev/null || true
+  fi
 
   cd "${BUILD_STAGE}/frontend" || return 1
   if [[ "$install_needed" -eq 1 || ! -d "node_modules" ]]; then
@@ -71,7 +74,7 @@ rebuild_frontend() {
   fi
 
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] Đang build frontend PWA (npm run build)..."
-  run_with_timeout 180 npm run build || {
+  BINMUSIC_SKIP_BUMP=1 run_with_timeout 180 npm run build || {
     cd "$REPO_DIR" || true
     return 1
   }

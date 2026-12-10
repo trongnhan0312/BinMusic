@@ -7,16 +7,30 @@ import { VitePWA } from 'vite-plugin-pwa';
 const APP_BUILD_ID = Date.now().toString();
 
 function resolveAutoVersion(): string {
-  try {
-    const versionJsonPath = path.resolve(__dirname, '..', 'version.json');
-    if (fs.existsSync(versionJsonPath)) {
-      const parsed = JSON.parse(fs.readFileSync(versionJsonPath, 'utf-8')) as { version?: string };
-      if (parsed?.version && /^\d+\.\d+\.\d+$/.test(parsed.version.trim())) {
-        return parsed.version.trim();
+  const candidates = [
+    path.resolve(__dirname, '..', 'version.json'),
+    path.resolve(__dirname, 'public', 'version.json'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const parsed = JSON.parse(fs.readFileSync(candidate, 'utf-8')) as { version?: string };
+        if (parsed?.version && /^\d+\.\d+\.\d+$/.test(parsed.version.trim())) {
+          return parsed.version.trim();
+        }
       }
+    } catch {
+      // try next candidate
+    }
+  }
+  try {
+    const versionTsPath = path.resolve(__dirname, 'src', 'version.ts');
+    if (fs.existsSync(versionTsPath)) {
+      const m = fs.readFileSync(versionTsPath, 'utf-8').match(/APP_VERSION\s*=\s*["'](\d+\.\d+\.\d+)["']/);
+      if (m?.[1]) return m[1];
     }
   } catch {
-    // fallback below
+    // ignore
   }
   return '1.0.0';
 }

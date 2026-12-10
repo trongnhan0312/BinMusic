@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host",
-    "prebuild": "python3 ../scripts/bump_version.py",
+    "prebuild": "node -e \"const fs=require('fs'),cp=require('child_process');if(!process.env.BINMUSIC_SKIP_BUMP&&fs.existsSync('../scripts/bump_version.py')){cp.execSync('python3 ../scripts/bump_version.py',{stdio:'inherit'})}\"",
     "build": "tsc -b && vite build",
     "preview": "vite preview --host"
   },
