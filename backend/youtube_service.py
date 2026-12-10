@@ -501,8 +501,12 @@ async def verify_youtube_auth_status(
             prof = await fetch_google_user_profile(active_token)
             if prof["valid"]:
                 result = {
+                    "authenticated": True,
                     "loggedIn": True,
                     "connected": True,
+                    "name": prof["name"],
+                    "email": prof["email"],
+                    "avatar": prof["avatar"],
                     "accountName": prof["name"],
                     "accountEmail": prof["email"],
                     "accountAvatar": prof["avatar"],
@@ -514,8 +518,12 @@ async def verify_youtube_auth_status(
                     result["expiresIn"] = refreshed.get("expires_in", 3600)
                 return result
             return {
+                "authenticated": False,
                 "loggedIn": False,
                 "connected": False,
+                "name": None,
+                "email": None,
+                "avatar": None,
                 "accountName": None,
                 "accountEmail": None,
                 "accountAvatar": None,
@@ -523,8 +531,12 @@ async def verify_youtube_auth_status(
                 "hasCredentials": True,
             }
         return {
+            "authenticated": False,
             "loggedIn": False,
             "connected": False,
+            "name": None,
+            "email": None,
+            "avatar": None,
             "accountName": None,
             "accountEmail": None,
             "accountAvatar": None,
@@ -581,17 +593,13 @@ def _yt_oauth_creds() -> Tuple[str, str]:
 
 
 async def start_youtube_device_login() -> dict:
-    import os
     cid, _ = _yt_oauth_creds()
     client = _get_yt_http_client()
-    has_custom_client = bool(os.getenv("YOUTUBE_OAUTH_CLIENT_ID", "").strip())
+    # Always request openid email profile first so Google returns name, email, and picture
     scopes = (
-        (
-            "openid email profile https://www.googleapis.com/auth/youtube.readonly",
-            "https://www.googleapis.com/auth/youtube",
-        )
-        if has_custom_client
-        else ("https://www.googleapis.com/auth/youtube",)
+        "openid email profile https://www.googleapis.com/auth/youtube",
+        "openid email profile https://www.googleapis.com/auth/youtube.readonly",
+        "https://www.googleapis.com/auth/youtube",
     )
     last_resp = None
     for scope in scopes:

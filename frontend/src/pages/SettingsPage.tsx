@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Car,
   Check,
@@ -71,10 +72,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   const [showLoginModal, setShowLoginModal] = useState(false);
   const [showAccountSheet, setShowAccountSheet] = useState(false);
+  const [avatarLoadFailed, setAvatarLoadFailed] = useState(false);
   const [copiedDeviceId, setCopiedDeviceId] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
 
   const isSignedIn = isYoutubeLoggedIn && !isYoutubeSessionExpired;
+
+  useEffect(() => {
+    setAvatarLoadFailed(false);
+  }, [youtubeAccountAvatar]);
 
   useEffect(() => {
     return () => {
@@ -335,10 +341,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           }}
         >
           {isSignedIn ? (
-            youtubeAccountAvatar ? (
+            youtubeAccountAvatar && !avatarLoadFailed ? (
               <img
                 src={youtubeAccountAvatar}
                 alt={youtubeAccountName || 'Avatar'}
+                referrerPolicy="no-referrer"
+                onError={() => setAvatarLoadFailed(true)}
                 className="settings-avatar-img"
               />
             ) : (
@@ -689,187 +697,243 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
       </div>
 
-      {/* Account Management Sheet (when tapping sticky header while signed in) */}
-      {showAccountSheet && isSignedIn && (
-        <div className="sheet-backdrop" onClick={() => setShowAccountSheet(false)}>
-          <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
-            <div className="sheet-handle" />
-            <div className="sheet-header">
-              <h3>Tài khoản của bạn</h3>
-              <button
-                type="button"
-                className="pill-secondary"
-                style={{ padding: '6px 12px', fontSize: 12 }}
-                onClick={() => setShowAccountSheet(false)}
-              >
-                Đóng
-              </button>
-            </div>
-            <div className="sheet-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '4px 0 8px' }}>
-                {youtubeAccountAvatar ? (
-                  <img
-                    src={youtubeAccountAvatar}
-                    alt={youtubeAccountName || 'Avatar'}
-                    className="settings-avatar-img"
-                  />
-                ) : (
-                  <div className="settings-avatar-fallback">{accountInitial}</div>
-                )}
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div className="row-main-text" style={{ fontSize: 16 }}>
-                    {youtubeAccountName || 'Tài khoản Google'}
-                  </div>
-                  {youtubeAccountEmail && (
-                    <div className="row-sub-text truncate">{youtubeAccountEmail}</div>
-                  )}
-                  <div
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      marginTop: 4,
-                      fontSize: 12,
-                      fontWeight: 600,
-                      color: '#22c55e',
-                    }}
-                  >
-                    <CheckCircle2 size={13} />
-                    <span>Đã kết nối YouTube</span>
-                  </div>
-                </div>
+      {/* Account Management Sheet (portaled to document.body at z-index 9999 so it sits above MiniPlayer & BottomNav) */}
+      {typeof document !== 'undefined' &&
+        showAccountSheet &&
+        isSignedIn &&
+        createPortal(
+          <div
+            className="sheet-backdrop"
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 9999,
+              background: 'rgba(0, 0, 0, 0.72)',
+              backdropFilter: 'blur(8px)',
+              WebkitBackdropFilter: 'blur(8px)',
+            }}
+            onClick={() => setShowAccountSheet(false)}
+          >
+            <div
+              className="sheet-panel"
+              style={{
+                paddingBottom: 'max(28px, env(safe-area-inset-bottom, 0px))',
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="sheet-handle" />
+              <div className="sheet-header">
+                <h3>Tài khoản của bạn</h3>
+                <button
+                  type="button"
+                  className="pill-secondary"
+                  style={{ padding: '6px 12px', fontSize: 12 }}
+                  onClick={() => setShowAccountSheet(false)}
+                >
+                  Đóng
+                </button>
               </div>
-
-              <button
-                type="button"
-                className="pill-secondary"
-                style={{ width: '100%', justifyContent: 'center', gap: 8 }}
-                onClick={() => {
-                  setShowAccountSheet(false);
-                  openUpgradeModal();
-                }}
+              <div
+                className="sheet-body"
+                style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
               >
-                <Crown size={15} className="accent-text" />
-                <span>{isPro ? 'Quản lý gói BinMusic Pro' : 'Nâng cấp BinMusic Pro'}</span>
-              </button>
-
-              <button
-                type="button"
-                className="pill-secondary danger-text"
-                style={{
-                  width: '100%',
-                  justifyContent: 'center',
-                  gap: 8,
-                  borderColor: 'rgba(248, 113, 113, 0.35)',
-                }}
-                onClick={handleLogout}
-              >
-                <LogOut size={15} />
-                <span>Đăng xuất tài khoản</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Google OAuth Login Modal */}
-      {showLoginModal && (
-        <div className="sheet-backdrop" onClick={() => setShowLoginModal(false)}>
-          <div className="dialog-card" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()}>
-            <h3>Đăng nhập với Google</h3>
-
-            <div>
-              <p className="row-sub-text" style={{ lineHeight: 1.5, marginBottom: 12 }}>
-                Bấm nút bên dưới để mở trang đăng nhập chính thức của Google và nhập mã này để kết
-                nối tài khoản YouTube của bạn:
-              </p>
-
-              {deviceLoading ? (
-                <div style={{ display: 'flex', justifyContent: 'center', padding: '18px 0' }}>
-                  <Loader2 size={24} className="spin accent-text" />
+                <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '4px 0 10px' }}>
+                  {youtubeAccountAvatar && !avatarLoadFailed ? (
+                    <img
+                      src={youtubeAccountAvatar}
+                      alt={youtubeAccountName || 'Avatar'}
+                      referrerPolicy="no-referrer"
+                      onError={() => setAvatarLoadFailed(true)}
+                      className="settings-avatar-img"
+                    />
+                  ) : (
+                    <div className="settings-avatar-fallback">{accountInitial}</div>
+                  )}
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div className="row-main-text" style={{ fontSize: 17, fontWeight: 700 }}>
+                      {youtubeAccountName || 'Tài khoản Google'}
+                    </div>
+                    {youtubeAccountEmail && (
+                      <div className="row-sub-text truncate" style={{ fontSize: 13 }}>
+                        {youtubeAccountEmail}
+                      </div>
+                    )}
+                    <div
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        marginTop: 5,
+                        fontSize: 12,
+                        fontWeight: 600,
+                        color: '#22c55e',
+                      }}
+                    >
+                      <CheckCircle2 size={13} />
+                      <span>Đã kết nối YouTube</span>
+                    </div>
+                  </div>
                 </div>
-              ) : deviceInfo ? (
-                <div
+
+                <button
+                  type="button"
+                  className="pill-secondary"
                   style={{
-                    background: 'var(--surface-elevated)',
+                    width: '100%',
+                    height: 46,
                     borderRadius: 12,
-                    padding: '14px 12px',
-                    textAlign: 'center',
-                    marginBottom: 12,
-                    border: '1px solid var(--hairline)',
+                    justifyContent: 'center',
+                    gap: 8,
+                    fontWeight: 600,
+                  }}
+                  onClick={() => {
+                    setShowAccountSheet(false);
+                    openUpgradeModal();
                   }}
                 >
+                  <Crown size={16} className="accent-text" />
+                  <span>{isPro ? 'Quản lý gói BinMusic Pro' : 'Nâng cấp BinMusic Pro'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  style={{
+                    width: '100%',
+                    height: 48,
+                    borderRadius: 12,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 8,
+                    fontSize: 15,
+                    fontWeight: 700,
+                    background: 'rgba(244, 63, 94, 0.15)',
+                    color: '#fb7185',
+                    border: '1px solid rgba(244, 63, 94, 0.35)',
+                  }}
+                  onClick={handleLogout}
+                >
+                  <LogOut size={17} />
+                  <span>Đăng xuất</span>
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Google OAuth Login Modal (portaled to document.body at z-index 9999) */}
+      {typeof document !== 'undefined' &&
+        showLoginModal &&
+        createPortal(
+          <div
+            className="sheet-backdrop"
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 9999,
+              background: 'rgba(0, 0, 0, 0.72)',
+              backdropFilter: 'blur(8px)',
+              WebkitBackdropFilter: 'blur(8px)',
+            }}
+            onClick={() => setShowLoginModal(false)}
+          >
+            <div className="dialog-card" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()}>
+              <h3>Đăng nhập với Google</h3>
+
+              <div>
+                <p className="row-sub-text" style={{ lineHeight: 1.5, marginBottom: 12 }}>
+                  Bấm nút bên dưới để mở trang đăng nhập chính thức của Google và nhập mã này để kết
+                  nối tài khoản YouTube của bạn:
+                </p>
+
+                {deviceLoading ? (
+                  <div style={{ display: 'flex', justifyContent: 'center', padding: '18px 0' }}>
+                    <Loader2 size={24} className="spin accent-text" />
+                  </div>
+                ) : deviceInfo ? (
                   <div
                     style={{
-                      fontSize: 24,
-                      fontWeight: 800,
-                      letterSpacing: 3,
-                      color: 'var(--accent)',
-                      fontVariantNumeric: 'tabular-nums',
+                      background: 'var(--surface-elevated)',
+                      borderRadius: 12,
+                      padding: '14px 12px',
+                      textAlign: 'center',
+                      marginBottom: 12,
+                      border: '1px solid var(--hairline)',
                     }}
                   >
-                    {deviceInfo.user_code}
-                  </div>
-                  <div className="row-sub-text" style={{ marginTop: 6 }}>
-                    Đang chờ bạn xác nhận trên Google...
-                  </div>
-                </div>
-              ) : null}
-
-              {deviceError && (
-                <p className="danger-text" style={{ fontSize: 12, marginBottom: 10 }}>
-                  {deviceError}
-                </p>
-              )}
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {deviceInfo && (
-                  <>
-                    <button
-                      type="button"
-                      className="pill-accent"
-                      style={{ width: '100%' }}
-                      onClick={handleCopyAndOpenGoogle}
+                    <div
+                      style={{
+                        fontSize: 24,
+                        fontWeight: 800,
+                        letterSpacing: 3,
+                        color: 'var(--accent)',
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
                     >
-                      <Copy size={15} />
-                      <span>Sao chép mã &amp; Mở Google Đăng nhập</span>
-                      <ExternalLink size={14} />
-                    </button>
+                      {deviceInfo.user_code}
+                    </div>
+                    <div className="row-sub-text" style={{ marginTop: 6 }}>
+                      Đang chờ bạn xác nhận trên Google...
+                    </div>
+                  </div>
+                ) : null}
 
+                {deviceError && (
+                  <p className="danger-text" style={{ fontSize: 12, marginBottom: 10 }}>
+                    {deviceError}
+                  </p>
+                )}
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {deviceInfo && (
+                    <>
+                      <button
+                        type="button"
+                        className="pill-accent"
+                        style={{ width: '100%' }}
+                        onClick={handleCopyAndOpenGoogle}
+                      >
+                        <Copy size={15} />
+                        <span>Sao chép mã &amp; Mở Google Đăng nhập</span>
+                        <ExternalLink size={14} />
+                      </button>
+
+                      <button
+                        type="button"
+                        className="pill-secondary"
+                        style={{ width: '100%' }}
+                        onClick={() => pollDeviceOnce(deviceInfo.device_code, true)}
+                        disabled={devicePollingNow}
+                      >
+                        {devicePollingNow ? 'Đang kiểm tra...' : 'Tôi đã xác nhận trên Google'}
+                      </button>
+                    </>
+                  )}
+
+                  <div className="dialog-actions">
                     <button
                       type="button"
                       className="pill-secondary"
-                      style={{ width: '100%' }}
-                      onClick={() => pollDeviceOnce(deviceInfo.device_code, true)}
-                      disabled={devicePollingNow}
+                      onClick={beginDeviceFlow}
+                      disabled={deviceLoading}
                     >
-                      {devicePollingNow ? 'Đang kiểm tra...' : 'Tôi đã xác nhận trên Google'}
+                      Lấy mã mới
                     </button>
-                  </>
-                )}
-
-                <div className="dialog-actions">
-                  <button
-                    type="button"
-                    className="pill-secondary"
-                    onClick={beginDeviceFlow}
-                    disabled={deviceLoading}
-                  >
-                    Lấy mã mới
-                  </button>
-                  <button
-                    type="button"
-                    className="pill-secondary"
-                    onClick={() => setShowLoginModal(false)}
-                  >
-                    Đóng
-                  </button>
+                    <button
+                      type="button"
+                      className="pill-secondary"
+                      onClick={() => setShowLoginModal(false)}
+                    >
+                      Đóng
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

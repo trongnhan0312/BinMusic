@@ -552,17 +552,31 @@ def _extract_bearer_or_oauth(
 @protected_router.get("/auth/youtube/status")
 @protected_router.get("/auth/me")
 async def youtube_auth_status(
+    request: Request,
     authorization: Optional[str] = Header(None, alias="Authorization"),
     x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
     x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
     x_youtube_refresh: Optional[str] = Header(None, alias="X-YouTube-Refresh"),
 ) -> dict:
     oauth_tok = _extract_bearer_or_oauth(authorization, x_youtube_oauth)
-    return await verify_youtube_auth_status(
+    result = await verify_youtube_auth_status(
         cookie_header=x_youtube_cookie,
         oauth_token=oauth_tok,
         refresh_token=x_youtube_refresh,
     )
+    dev_id = _resolve_request_device_id(request)
+    email = result.get("email") or result.get("accountEmail")
+    if dev_id and result.get("loggedIn") and email:
+        try:
+            await licensing_store.get_entitlement_async(
+                device_id=dev_id,
+                user_agent=request.headers.get("user-agent") or "",
+                device_model=_resolve_request_device_model(request),
+                user_email=str(email),
+            )
+        except Exception:
+            pass
+    return result
 
 
 @protected_router.post("/auth/youtube/logout")
