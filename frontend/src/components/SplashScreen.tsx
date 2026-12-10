@@ -5,9 +5,9 @@ interface SplashScreenProps {
   ready: boolean;
 }
 
-const MIN_VISIBLE_MS = 450;
-const MAX_VISIBLE_MS = 1500;
-const FADE_OUT_MS = 350;
+const MIN_VISIBLE_MS = 3200;
+const MAX_VISIBLE_MS = 4000;
+const FADE_OUT_MS = 550;
 
 export const SplashScreen: React.FC<SplashScreenProps> = ({ ready }) => {
   const [fadingOut, setFadingOut] = useState(false);
