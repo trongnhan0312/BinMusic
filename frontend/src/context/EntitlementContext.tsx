@@ -1,0 +1,199 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { fetchDeviceEntitlement } from '../services/api';
+import { DeviceEntitlement } from '../types/music';
+import { getDeviceIdSync, reconcileDeviceIdWithIndexedDb } from '../utils/deviceId';
+
+const ENTITLEMENT_CACHE_KEY = 'binmusic_entitlement_cache_v1';
+const ENTITLEMENT_LOCAL_TTL_MS = 5 * 60 * 1000;
+
+interface CachedEntitlement {
+  data: DeviceEntitlement;
+  fetchedAt: number;
+}
+
+function buildDefaultEntitlement(deviceId: string): DeviceEntitlement {
+  const nowSec = Math.floor(Date.now() / 1000);
+  return {
+    deviceId,
+    platform: 'Web',
+    plan: 'FREE',
+    isPro: false,
+    isTrial: true,
+    trialEndsAt: nowSec + 7 * 86400,
+    trialDaysLeft: 7,
+    hasProAccess: true,
+    expiresAt: null,
+    isLifetime: false,
+    isBlocked: false,
+    activeLicenseKey: null,
+    totalPlays: 0,
+    createdAt: nowSec,
+    lastSeenAt: nowSec,
+    limits: {
+      maxCrossfadeSeconds: 12,
+      maxQueueLength: null,
+      canUseAutoMix: true,
+      canUseHighQuality: true,
+      freeMaxBitrateKbps: 128,
+    },
+    pricing: {
+      monthly: { planType: 'MONTHLY_30D', amount: 29000, currency: 'VND', days: 30 },
+      yearly: { planType: 'YEARLY_365D', amount: 249000, currency: 'VND', days: 365 },
+    },
+  };
+}
+
+function loadCachedEntitlement(deviceId: string): DeviceEntitlement | null {
+  try {
+    const raw = localStorage.getItem(ENTITLEMENT_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedEntitlement;
+    if (!parsed?.data || parsed.data.deviceId !== deviceId) return null;
+    if (Date.now() - parsed.fetchedAt > ENTITLEMENT_LOCAL_TTL_MS) return null;
+    return parsed.data;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedEntitlement(data: DeviceEntitlement): void {
+  try {
+    const payload: CachedEntitlement = { data, fetchedAt: Date.now() };
+    localStorage.setItem(ENTITLEMENT_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+interface EntitlementContextValue {
+  deviceId: string;
+  entitlement: DeviceEntitlement;
+  hasProAccess: boolean;
+  isPro: boolean;
+  isTrial: boolean;
+  trialDaysLeft: number;
+  maxCrossfadeSeconds: number;
+  maxQueueLength: number | null;
+  canUseAutoMix: boolean;
+  canUseHighQuality: boolean;
+  upgradeModalOpen: boolean;
+  upgradeReason: string | null;
+  openUpgradeModal: (reason?: string) => void;
+  closeUpgradeModal: () => void;
+  refreshEntitlement: (force?: boolean) => Promise<DeviceEntitlement | null>;
+  applyEntitlement: (next: DeviceEntitlement) => void;
+}
+
+const EntitlementContext = createContext<EntitlementContextValue | null>(null);
+
+export const EntitlementProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [deviceId, setDeviceId] = useState<string>(() => getDeviceIdSync());
+  const [entitlement, setEntitlement] = useState<DeviceEntitlement>(
+    () => loadCachedEntitlement(deviceId) ?? buildDefaultEntitlement(deviceId)
+  );
+  const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
+  const [upgradeReason, setUpgradeReason] = useState<string | null>(null);
+  const lastRefreshRef = useRef<number>(0);
+
+  const applyEntitlement = useCallback((next: DeviceEntitlement) => {
+    setEntitlement(next);
+    saveCachedEntitlement(next);
+    lastRefreshRef.current = Date.now();
+  }, []);
+
+  const refreshEntitlement = useCallback(
+    async (force = false): Promise<DeviceEntitlement | null> => {
+      try {
+        const data = await fetchDeviceEntitlement(force);
+        applyEntitlement(data);
+        return data;
+      } catch {
+        return null;
+      }
+    },
+    [applyEntitlement]
+  );
+
+  // Reconcile IndexedDB device_id & refresh entitlement asynchronously without blocking UI
+  useEffect(() => {
+    let active = true;
+    reconcileDeviceIdWithIndexedDb()
+      .then((resolvedId) => {
+        if (!active) return;
+        if (resolvedId !== deviceId) {
+          setDeviceId(resolvedId);
+        }
+        return refreshEntitlement(false);
+      })
+      .catch(() => {});
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastRefreshRef.current > 60_000) {
+        void refreshEntitlement(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [deviceId, refreshEntitlement]);
+
+  const openUpgradeModal = useCallback((reason?: string) => {
+    setUpgradeReason(reason ?? null);
+    setUpgradeModalOpen(true);
+  }, []);
+
+  const closeUpgradeModal = useCallback(() => {
+    setUpgradeModalOpen(false);
+  }, []);
+
+  const value = useMemo<EntitlementContextValue>(
+    () => ({
+      deviceId,
+      entitlement,
+      hasProAccess: entitlement.hasProAccess,
+      isPro: entitlement.isPro,
+      isTrial: entitlement.isTrial,
+      trialDaysLeft: entitlement.trialDaysLeft,
+      maxCrossfadeSeconds: entitlement.limits?.maxCrossfadeSeconds ?? (entitlement.hasProAccess ? 12 : 3),
+      maxQueueLength: entitlement.limits?.maxQueueLength ?? (entitlement.hasProAccess ? null : 25),
+      canUseAutoMix: entitlement.limits?.canUseAutoMix ?? entitlement.hasProAccess,
+      canUseHighQuality: entitlement.limits?.canUseHighQuality ?? entitlement.hasProAccess,
+      upgradeModalOpen,
+      upgradeReason,
+      openUpgradeModal,
+      closeUpgradeModal,
+      refreshEntitlement,
+      applyEntitlement,
+    }),
+    [
+      deviceId,
+      entitlement,
+      upgradeModalOpen,
+      upgradeReason,
+      openUpgradeModal,
+      closeUpgradeModal,
+      refreshEntitlement,
+      applyEntitlement,
+    ]
+  );
+
+  return <EntitlementContext.Provider value={value}>{children}</EntitlementContext.Provider>;
+};
+
+export function useEntitlement(): EntitlementContextValue {
+  const ctx = useContext(EntitlementContext);
+  if (!ctx) {
+    throw new Error('useEntitlement must be used within EntitlementProvider');
+  }
+  return ctx;
+}

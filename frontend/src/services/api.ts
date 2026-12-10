@@ -1,12 +1,20 @@
 import {
+  AdminDeviceRecord,
+  AdminLicenseKey,
+  AdminStats,
   AudioQuality,
+  BillingOrder,
+  DeviceEntitlement,
+  DevicePlan,
   HomeFeedMode,
   HomeFeedPage,
+  LicensePlanType,
   RemotePlaylist,
   Track,
   TrackLyrics,
   YouTubeAuthStatus,
 } from '../types/music';
+import { getDeviceIdSync } from '../utils/deviceId';
 
 const API_BASE_KEY = 'binmusic_api_base_url';
 const LEGACY_YOUTUBE_COOKIE_KEY = 'binmusic_youtube_cookie';
@@ -114,7 +122,9 @@ export function logoutYouTubeAll(): void {
 }
 
 function buildHeaders(): HeadersInit {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    'X-Device-Id': getDeviceIdSync(),
+  };
   const oauth = getStoredYouTubeOAuth();
   if (oauth?.access_token) {
     headers['Authorization'] = `Bearer ${oauth.access_token}`;
@@ -712,4 +722,164 @@ export async function testBackendHealth(customUrl?: string): Promise<string> {
 
 export async function clearBackendCache(): Promise<void> {
   await fetchJson('/cache/clear', { method: 'POST' });
+}
+
+// ---------------------------------------------------------------------------
+// Device Entitlement, License Activation & Billing API
+// ---------------------------------------------------------------------------
+
+export async function fetchDeviceEntitlement(forceRefresh = false): Promise<DeviceEntitlement> {
+  const q = forceRefresh ? '?refresh=1' : '';
+  return fetchJson<DeviceEntitlement>(`/device/entitlement${q}`);
+}
+
+export async function activateLicenseKey(code: string): Promise<{
+  ok: boolean;
+  code: string;
+  planType: string;
+  entitlement: DeviceEntitlement;
+}> {
+  return fetchJson('/license/activate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: code.trim(), device_id: getDeviceIdSync() }),
+  });
+}
+
+export async function createBillingOrder(plan: 'MONTHLY' | 'YEARLY'): Promise<BillingOrder> {
+  return fetchJson<BillingOrder>('/billing/order', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ device_id: getDeviceIdSync(), plan }),
+  });
+}
+
+export async function fetchBillingOrderStatus(orderCode: string): Promise<BillingOrder> {
+  return fetchJson<BillingOrder>(`/billing/order/${encodeURIComponent(orderCode)}`);
+}
+
+// ---------------------------------------------------------------------------
+// Admin API (uses X-Admin-Token entered at /admin, never hardcoded in frontend)
+// ---------------------------------------------------------------------------
+
+async function fetchAdminJson<T>(
+  path: string,
+  adminToken: string,
+  init?: RequestInit
+): Promise<T> {
+  const base = getApiBaseUrl();
+  const res = await fetch(`${base}${path}`, {
+    ...init,
+    headers: {
+      'X-Device-Id': getDeviceIdSync(),
+      'X-Admin-Token': adminToken.trim(),
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const errBody = await res.json();
+      if (errBody?.detail) message = String(errBody.detail);
+    } catch {
+      // ignore
+    }
+    throw new Error(message);
+  }
+  return res.json() as Promise<T>;
+}
+
+export async function adminFetchStats(adminToken: string): Promise<AdminStats> {
+  return fetchAdminJson<AdminStats>('/admin/stats', adminToken);
+}
+
+export async function adminFetchDevices(
+  adminToken: string,
+  query = '',
+  limit = 150
+): Promise<AdminDeviceRecord[]> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (query.trim()) params.set('q', query.trim());
+  const data = await fetchAdminJson<{ devices: AdminDeviceRecord[] }>(
+    `/admin/devices?${params.toString()}`,
+    adminToken
+  );
+  return data.devices ?? [];
+}
+
+export async function adminUpdateDevice(
+  adminToken: string,
+  deviceId: string,
+  payload: {
+    plan?: DevicePlan;
+    extend_days?: number;
+    is_blocked?: boolean;
+    set_lifetime?: boolean;
+  }
+): Promise<AdminDeviceRecord> {
+  const data = await fetchAdminJson<{ device: AdminDeviceRecord }>(
+    `/admin/devices/${encodeURIComponent(deviceId)}`,
+    adminToken,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.device;
+}
+
+export async function adminFetchKeys(
+  adminToken: string,
+  query = '',
+  status = ''
+): Promise<AdminLicenseKey[]> {
+  const params = new URLSearchParams({ limit: '200' });
+  if (query.trim()) params.set('q', query.trim());
+  if (status.trim()) params.set('status', status.trim());
+  const data = await fetchAdminJson<{ keys: AdminLicenseKey[] }>(
+    `/admin/keys?${params.toString()}`,
+    adminToken
+  );
+  return data.keys ?? [];
+}
+
+export async function adminCreateKeys(
+  adminToken: string,
+  payload: {
+    plan_type: LicensePlanType;
+    quantity: number;
+    max_devices: number;
+    note: string;
+    assigned_device_id?: string | null;
+    auto_activate?: boolean;
+  }
+): Promise<AdminLicenseKey[]> {
+  const data = await fetchAdminJson<{ keys: AdminLicenseKey[] }>('/admin/keys', adminToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return data.keys ?? [];
+}
+
+export async function adminRevokeKey(
+  adminToken: string,
+  code: string
+): Promise<AdminLicenseKey> {
+  const data = await fetchAdminJson<{ key: AdminLicenseKey }>(
+    `/admin/keys/${encodeURIComponent(code)}/revoke`,
+    adminToken,
+    { method: 'POST' }
+  );
+  return data.key;
+}
+
+export async function adminMarkOrderPaid(
+  adminToken: string,
+  orderCode: string
+): Promise<{ ok: boolean; issuedKey: string; deviceId: string }> {
+  return fetchAdminJson(`/admin/orders/${encodeURIComponent(orderCode)}/mark-paid`, adminToken, {
+    method: 'POST',
+  });
 }

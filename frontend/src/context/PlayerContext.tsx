@@ -17,6 +17,7 @@ import {
 } from '../services/api';
 import { detachTrack } from '../services/libraryStore';
 import { getOfflineBlobUrl, hasOfflineTrackSync } from '../services/offlineStore';
+import { useEntitlement } from './EntitlementContext';
 import {
   AUTO_DOWNGRADE_STALL_MS,
   AudioErrorGuard,
@@ -111,6 +112,19 @@ const PlayerContext = createContext<PlayerContextValue | null>(null);
 const PlayerProgressContext = createContext<PlayerProgressValue>({ currentTime: 0, duration: 0 });
 
 export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const {
+    canUseAutoMix,
+    maxCrossfadeSeconds,
+    maxQueueLength,
+    openUpgradeModal,
+  } = useEntitlement();
+  const canUseAutoMixRef = useRef(canUseAutoMix);
+  const maxCrossfadeRef = useRef(maxCrossfadeSeconds);
+  const maxQueueLengthRef = useRef(maxQueueLength);
+  canUseAutoMixRef.current = canUseAutoMix;
+  maxCrossfadeRef.current = maxCrossfadeSeconds;
+  maxQueueLengthRef.current = maxQueueLength;
+
   const initialPersisted = useRef(loadPersistedPlaybackState());
 
   const [queue, setQueue] = useState<Track[]>(() => initialPersisted.current?.lastQueue ?? []);
@@ -229,6 +243,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const setTransitionMode = useCallback(
     (mode: TransitionMode) => {
+      if (mode === 'automix' && !canUseAutoMixRef.current) {
+        openUpgradeModal(
+          'AutoMix DJ thông minh là tính năng BinMusic Pro. Nâng cấp Pro hoặc nhập License Key để mở khóa (bản Free hỗ trợ Đan xen tối đa 3 giây).'
+        );
+        return;
+      }
       transitionModeRef.current = mode;
       setTransitionModeState(mode);
       setStoredTransitionMode(mode);
@@ -238,19 +258,41 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         applyOutputGain(1);
       }
     },
-    [applyOutputGain, stopAndResetNextDeck]
+    [applyOutputGain, openUpgradeModal, stopAndResetNextDeck]
   );
 
   const cycleTransitionMode = useCallback(() => {
-    setTransitionMode(getNextTransitionMode(transitionModeRef.current));
-  }, [setTransitionMode]);
+    const next = getNextTransitionMode(transitionModeRef.current);
+    if (next === 'automix' && !canUseAutoMixRef.current) {
+      openUpgradeModal(
+        'AutoMix DJ là tính năng dành cho gói Pro. Bản Free hỗ trợ Đan xen cơ bản tối đa 3 giây.'
+      );
+      setTransitionMode('crossfade');
+      return;
+    }
+    setTransitionMode(next);
+  }, [openUpgradeModal, setTransitionMode]);
 
-  const setCrossfadeSeconds = useCallback((seconds: number) => {
-    const clamped = clampCrossfadeSeconds(seconds);
-    crossfadeSecondsRef.current = clamped;
-    setCrossfadeSecondsState(clamped);
-    setStoredCrossfadeSeconds(clamped);
-  }, []);
+  const setCrossfadeSeconds = useCallback(
+    (seconds: number) => {
+      const limit = maxCrossfadeRef.current;
+      const requested = clampCrossfadeSeconds(seconds);
+      if (requested > limit) {
+        openUpgradeModal(
+          `Bản Free hỗ trợ Đan xen tối đa ${limit} giây. Nâng cấp BinMusic Pro để mở khóa Đan xen 1–12 giây & AutoMix DJ.`
+        );
+        const capped = Math.min(requested, limit);
+        crossfadeSecondsRef.current = capped;
+        setCrossfadeSecondsState(capped);
+        setStoredCrossfadeSeconds(capped);
+        return;
+      }
+      crossfadeSecondsRef.current = requested;
+      setCrossfadeSecondsState(requested);
+      setStoredCrossfadeSeconds(requested);
+    },
+    [openUpgradeModal]
+  );
 
   if (!deckARef.current && typeof Audio !== 'undefined') {
     const createDeck = () => {
@@ -914,6 +956,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const playNext = useCallback(
     (track: Track) => {
+      const limit = maxQueueLengthRef.current;
+      if (limit !== null && queueRef.current.length >= limit) {
+        openUpgradeModal(
+          `Bản Free giới hạn tối đa ${limit} bài trong hàng chờ. Nâng cấp BinMusic Pro để mở khóa hàng chờ không giới hạn.`
+        );
+        return;
+      }
       const detached = detachTrack(track);
       setQueue((prev) => {
         if (!prev.length) {
@@ -928,11 +977,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return updated;
       });
     },
-    [playTrackAt]
+    [openUpgradeModal, playTrackAt]
   );
 
   const appendToQueue = useCallback(
     (track: Track) => {
+      const limit = maxQueueLengthRef.current;
+      if (limit !== null && queueRef.current.length >= limit) {
+        openUpgradeModal(
+          `Bản Free giới hạn tối đa ${limit} bài trong hàng chờ. Nâng cấp BinMusic Pro để mở khóa hàng chờ không giới hạn.`
+        );
+        return;
+      }
       const detached = detachTrack(track);
       setQueue((prev) => {
         const updated = [...prev, detached];
@@ -943,7 +999,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return updated;
       });
     },
-    [playTrackAt]
+    [openUpgradeModal, playTrackAt]
   );
 
   const moveQueueItem = useCallback((fromIndex: number, toIndex: number) => {

@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
   ChevronRight,
   Copy,
+  Crown,
   ExternalLink,
+  KeyRound,
   Loader2,
   LogOut,
   RefreshCw,
@@ -12,6 +15,7 @@ import {
   Trash2,
   Youtube,
 } from 'lucide-react';
+import { useEntitlement } from '../context/EntitlementContext';
 import { useOffline } from '../context/OfflineContext';
 import { usePlayer } from '../context/PlayerContext';
 import {
@@ -52,8 +56,62 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 }) => {
   const { records, totalStorageFormatted, removeAllDownloads } = useOffline();
   const { transitionMode, crossfadeSeconds, setTransitionMode, setCrossfadeSeconds } = usePlayer();
+  const { deviceId, entitlement, isPro, isTrial, trialDaysLeft, openUpgradeModal } =
+    useEntitlement();
 
   const [showLoginModal, setShowLoginModal] = useState(false);
+  const [copiedDeviceId, setCopiedDeviceId] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyDeviceId = useCallback(async () => {
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(deviceId);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = deviceId;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, deviceId.length);
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setCopiedDeviceId(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedDeviceId(false);
+        copyTimerRef.current = null;
+      }, 1800);
+    } else {
+      onShowToast('Không thể sao chép Device ID');
+    }
+  }, [deviceId, onShowToast]);
 
   // Google Device Login state
   const [deviceLoading, setDeviceLoading] = useState(false);
@@ -241,6 +299,56 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       </header>
 
       <div className="settings-stack">
+        {/* BinMusic Pro & Device Identity */}
+        <div className="settings-group">
+          <div className="settings-group-title">GÓI BINMUSIC PRO &amp; THIẾT BỊ</div>
+          <div className="card-block settings-card">
+            <div className="settings-status-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                <Crown size={20} className="accent-text shrink-0" />
+                <div style={{ minWidth: 0 }}>
+                  <div className="row-main-text">
+                    {isPro
+                      ? entitlement.isLifetime
+                        ? 'VIP Vĩnh viễn'
+                        : `BinMusic Pro (${entitlement.plan})`
+                      : isTrial
+                        ? `Đang dùng thử Pro (còn ${trialDaysLeft} ngày)`
+                        : 'Bản Miễn phí (Free)'}
+                  </div>
+                  <div className="row-sub-text truncate">
+                    ID: {deviceId.slice(0, 18)}...
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="pill-secondary"
+                style={{ padding: '6px 10px', fontSize: 11.5 }}
+                onClick={() => {
+                  navigator.clipboard?.writeText(deviceId).catch(() => {});
+                  onShowToast('Đã sao chép Device ID');
+                }}
+              >
+                <Copy size={12} style={{ marginRight: 4, verticalAlign: 'middle' }} />
+                Copy ID
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className="settings-btn-row"
+              onClick={() => openUpgradeModal()}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <KeyRound size={15} className="accent-text" />
+                <span>{isPro ? 'Quản lý gói / Nhập License Key mới' : 'Nâng cấp Pro / Nhập License Key'}</span>
+              </span>
+              <ChevronRight size={16} className="muted-icon" />
+            </button>
+          </div>
+        </div>
+
         {/* Google / YouTube Account */}
         <div className="settings-group">
           <div className="settings-group-title">TÀI KHOẢN GOOGLE / YOUTUBE</div>
@@ -509,6 +617,28 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </div>
             </div>
           </div>
+        </div>
+
+        {/* Compact Tap-to-Copy Device ID Footer */}
+        <div className="settings-device-footer">
+          <button
+            type="button"
+            className={`settings-device-id-btn ${copiedDeviceId ? 'is-copied' : ''}`}
+            onClick={() => void handleCopyDeviceId()}
+            title="Chạm để sao chép đầy đủ Device ID"
+          >
+            {copiedDeviceId ? (
+              <>
+                <Check size={12} className="accent-text shrink-0" />
+                <span className="accent-text">Đã sao chép</span>
+              </>
+            ) : (
+              <>
+                <span className="settings-device-id-text">Device ID: {deviceId}</span>
+                <Copy size={11} className="shrink-0" />
+              </>
+            )}
+          </button>
         </div>
       </div>
 

@@ -1,0 +1,1016 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import math
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
+
+try:
+    from backend.services.cache_store import SingleFlight, TTLCache
+except ImportError:
+    from services.cache_store import SingleFlight, TTLCache
+
+logger = logging.getLogger("binmusic.licensing")
+
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+USERS_DB_PATH = _BACKEND_DIR / "data" / "binmusic_users.db"
+
+ENTITLEMENT_CACHE_TTL = 20.0  # seconds
+TRIAL_DAYS = 7
+FREE_MAX_CROSSFADE_SECONDS = 3
+PRO_MAX_CROSSFADE_SECONDS = 12
+FREE_MAX_QUEUE_LENGTH = 25
+ORDER_TTL_SECONDS = 30 * 60  # 30 minutes
+
+_KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+
+PLAN_DEFINITIONS: Dict[str, Dict[str, Any]] = {
+    "MONTHLY_30D": {
+        "device_plan": "PRO_MONTHLY",
+        "duration_days": 30,
+        "label": "Pro Tháng (30 ngày)",
+    },
+    "YEARLY_365D": {
+        "device_plan": "PRO_YEARLY",
+        "duration_days": 365,
+        "label": "Pro Năm (365 ngày)",
+    },
+    "GIFT_FREE_30D": {
+        "device_plan": "VIP_FREE",
+        "duration_days": 30,
+        "label": "Tặng VIP 30 ngày",
+    },
+    "GIFT_FREE_365D": {
+        "device_plan": "VIP_FREE",
+        "duration_days": 365,
+        "label": "Tặng VIP 1 năm",
+    },
+    "GIFT_LIFETIME": {
+        "device_plan": "VIP_FREE",
+        "duration_days": None,
+        "label": "VIP Vĩnh viễn",
+    },
+}
+
+VALID_DEVICE_PLANS = ("FREE", "PRO_MONTHLY", "PRO_YEARLY", "VIP_FREE")
+
+
+def get_admin_access_token() -> str:
+    return os.getenv("ADMIN_ACCESS_TOKEN", "").strip()
+
+
+def get_billing_webhook_secret() -> str:
+    return os.getenv("BILLING_WEBHOOK_SECRET", "").strip()
+
+
+def get_pricing_config() -> dict:
+    monthly = int(os.getenv("PRO_MONTHLY_PRICE", "29000") or "29000")
+    yearly = int(os.getenv("PRO_YEARLY_PRICE", "249000") or "249000")
+    currency = os.getenv("PAYMENT_CURRENCY", "VND").strip() or "VND"
+    return {
+        "monthly": {"planType": "MONTHLY_30D", "amount": monthly, "currency": currency, "days": 30},
+        "yearly": {"planType": "YEARLY_365D", "amount": yearly, "currency": currency, "days": 365},
+    }
+
+
+def get_payment_bank_info(order_code: str, amount: int) -> dict:
+    bank_code = os.getenv("PAYMENT_BANK_CODE", "").strip().upper()
+    account_no = os.getenv("PAYMENT_ACCOUNT_NO", "").strip()
+    account_name = os.getenv("PAYMENT_ACCOUNT_NAME", "BINMUSIC").strip()
+    qr_url: Optional[str] = None
+    if bank_code and account_no:
+        qr_url = (
+            f"https://img.vietqr.io/image/{quote(bank_code)}-{quote(account_no)}-compact2.png"
+            f"?amount={int(amount)}&addInfo={quote(order_code)}&accountName={quote(account_name)}"
+        )
+    return {
+        "bankCode": bank_code or "MB",
+        "accountNo": account_no or "CHUA_CAU_HINH",
+        "accountName": account_name,
+        "transferContent": order_code,
+        "qrUrl": qr_url,
+        "configured": bool(bank_code and account_no),
+    }
+
+
+def sanitize_device_id(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    return cleaned if _DEVICE_ID_RE.match(cleaned) else None
+
+
+def detect_platform(user_agent: str) -> str:
+    ua = (user_agent or "").lower()
+    if "iphone" in ua:
+        return "iPhone"
+    if "ipad" in ua:
+        return "iPad"
+    if "android" in ua:
+        return "Android"
+    if "macintosh" in ua or "mac os" in ua:
+        return "macOS"
+    if "windows" in ua:
+        return "Windows"
+    if "linux" in ua:
+        return "Linux"
+    return "Web"
+
+
+def generate_license_code() -> str:
+    groups = ["".join(secrets.choice(_KEY_ALPHABET) for _ in range(4)) for _ in range(3)]
+    return f"BINM-{'-'.join(groups)}"
+
+
+def generate_order_code() -> str:
+    suffix = "".join(secrets.choice(_KEY_ALPHABET) for _ in range(8))
+    return f"BIN{suffix}"
+
+
+def verify_webhook_auth(
+    raw_body: bytes,
+    header_secret: Optional[str],
+    auth_header: Optional[str],
+    signature_header: Optional[str],
+) -> bool:
+    expected = get_billing_webhook_secret()
+    if not expected:
+        return False
+
+    if header_secret and hmac.compare_digest(header_secret.strip(), expected):
+        return True
+
+    if auth_header:
+        val = auth_header.strip()
+        if val.lower().startswith("bearer "):
+            val = val[7:].strip()
+        elif val.lower().startswith("apikey "):
+            val = val[7:].strip()
+        if val and hmac.compare_digest(val, expected):
+            return True
+
+    if signature_header:
+        sig = signature_header.strip()
+        if sig.lower().startswith("sha256="):
+            sig = sig[7:].strip()
+        digest = hmac.new(expected.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        if hmac.compare_digest(sig.lower(), digest.lower()):
+            return True
+
+    return False
+
+
+class LicensingStore:
+    """Thread-safe SQLite (WAL) store for devices, license keys, and orders with TTL entitlement caching."""
+
+    def __init__(self, db_path: Path = USERS_DB_PATH) -> None:
+        self._db_path = db_path
+        self._lock = threading.Lock()
+        self._conn: Optional[sqlite3.Connection] = None
+        self._entitlement_cache: TTLCache[dict] = TTLCache(max_entries=2000)
+        self._entitlement_sf = SingleFlight()
+        self._last_seen_throttle: Dict[str, float] = {}
+
+    def _get_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self._db_path), check_same_thread=False, timeout=8.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS devices (
+                    device_id TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL DEFAULT 'Web',
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    plan TEXT NOT NULL DEFAULT 'FREE',
+                    expires_at REAL,
+                    is_blocked INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    last_seen_at REAL NOT NULL,
+                    total_plays INTEGER NOT NULL DEFAULT 0,
+                    active_license_key TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_devices_last_seen ON devices(last_seen_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_devices_plan ON devices(plan);
+
+                CREATE TABLE IF NOT EXISTS license_keys (
+                    code TEXT PRIMARY KEY,
+                    plan_type TEXT NOT NULL,
+                    duration_days INTEGER,
+                    max_devices INTEGER NOT NULL DEFAULT 1,
+                    assigned_device_id TEXT,
+                    activated_device_ids TEXT NOT NULL DEFAULT '[]',
+                    note TEXT NOT NULL DEFAULT '',
+                    created_by TEXT NOT NULL DEFAULT 'ADMIN',
+                    status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    created_at REAL NOT NULL,
+                    expires_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_keys_status ON license_keys(status);
+                CREATE INDEX IF NOT EXISTS idx_keys_created ON license_keys(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS orders (
+                    order_code TEXT PRIMARY KEY,
+                    device_id TEXT NOT NULL,
+                    plan_type TEXT NOT NULL,
+                    amount INTEGER NOT NULL,
+                    currency TEXT NOT NULL DEFAULT 'VND',
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    issued_key TEXT,
+                    created_at REAL NOT NULL,
+                    paid_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_orders_device ON orders(device_id);
+                CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+                """
+            )
+            conn.commit()
+            self._conn = conn
+        return self._conn
+
+    def init_db(self) -> None:
+        with self._lock:
+            self._get_conn()
+
+    def invalidate_device_cache(self, device_id: Optional[str]) -> None:
+        if device_id:
+            self._entitlement_cache.delete(device_id)
+
+    def _ensure_device_row_locked(
+        self,
+        conn: sqlite3.Connection,
+        device_id: str,
+        user_agent: str = "",
+        platform_override: Optional[str] = None,
+        increment_play: bool = False,
+    ) -> sqlite3.Row:
+        now = time.time()
+        row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+        platform = (platform_override or "").strip() or detect_platform(user_agent)
+        if row is None:
+            conn.execute(
+                """
+                INSERT INTO devices (
+                    device_id, platform, user_agent, plan, expires_at,
+                    is_blocked, created_at, last_seen_at, total_plays, active_license_key
+                ) VALUES (?, ?, ?, 'FREE', NULL, 0, ?, ?, ?, NULL)
+                """,
+                (device_id, platform, user_agent[:300], now, now, 1 if increment_play else 0),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+            return row
+
+        # Downgrade expired paid plan back to FREE cleanly
+        if row["plan"] != "FREE" and row["expires_at"] is not None and float(row["expires_at"]) <= now:
+            conn.execute(
+                "UPDATE devices SET plan = 'FREE', expires_at = NULL WHERE device_id = ?",
+                (device_id,),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+
+        # Throttle last_seen_at writes to avoid SQLite write contention on every single API call
+        last_touch = self._last_seen_throttle.get(device_id, 0.0)
+        if increment_play or (now - last_touch >= 45.0):
+            self._last_seen_throttle[device_id] = now
+            if len(self._last_seen_throttle) > 4000:
+                self._last_seen_throttle.clear()
+            if increment_play:
+                conn.execute(
+                    """
+                    UPDATE devices
+                    SET last_seen_at = ?, total_plays = total_plays + 1,
+                        platform = CASE WHEN ? != '' THEN ? ELSE platform END,
+                        user_agent = CASE WHEN ? != '' THEN ? ELSE user_agent END
+                    WHERE device_id = ?
+                    """,
+                    (now, platform, platform, user_agent[:300], user_agent[:300], device_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE devices
+                    SET last_seen_at = ?,
+                        platform = CASE WHEN ? != '' THEN ? ELSE platform END,
+                        user_agent = CASE WHEN ? != '' THEN ? ELSE user_agent END
+                    WHERE device_id = ?
+                    """,
+                    (now, platform, platform, user_agent[:300], user_agent[:300], device_id),
+                )
+            conn.commit()
+            row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+
+        return row
+
+    def _row_to_entitlement(self, row: sqlite3.Row) -> dict:
+        now = time.time()
+        plan = str(row["plan"] or "FREE")
+        expires_at = float(row["expires_at"]) if row["expires_at"] is not None else None
+        is_blocked = bool(row["is_blocked"])
+        created_at = float(row["created_at"])
+
+        is_paid_active = plan in ("PRO_MONTHLY", "PRO_YEARLY", "VIP_FREE") and (
+            expires_at is None or expires_at > now
+        )
+        if not is_paid_active:
+            plan = "FREE"
+            expires_at = None
+
+        trial_ends_at = created_at + TRIAL_DAYS * 86400
+        is_trial = (not is_paid_active) and (trial_ends_at > now)
+        trial_days_left = max(0, int(math.ceil((trial_ends_at - now) / 86400))) if is_trial else 0
+        has_pro_access = (is_paid_active or is_trial) and not is_blocked
+
+        return {
+            "deviceId": row["device_id"],
+            "platform": row["platform"],
+            "plan": plan,
+            "isPro": is_paid_active,
+            "isTrial": is_trial,
+            "trialEndsAt": trial_ends_at if is_trial else None,
+            "trialDaysLeft": trial_days_left,
+            "hasProAccess": has_pro_access,
+            "expiresAt": expires_at,
+            "isLifetime": is_paid_active and expires_at is None,
+            "isBlocked": is_blocked,
+            "activeLicenseKey": row["active_license_key"],
+            "totalPlays": int(row["total_plays"] or 0),
+            "createdAt": created_at,
+            "lastSeenAt": float(row["last_seen_at"]),
+            "limits": {
+                "maxCrossfadeSeconds": PRO_MAX_CROSSFADE_SECONDS if has_pro_access else FREE_MAX_CROSSFADE_SECONDS,
+                "maxQueueLength": None if has_pro_access else FREE_MAX_QUEUE_LENGTH,
+                "canUseAutoMix": has_pro_access,
+                "canUseHighQuality": has_pro_access,
+                "freeMaxBitrateKbps": 128,
+            },
+            "pricing": get_pricing_config(),
+        }
+
+    def get_entitlement_sync(
+        self,
+        device_id: str,
+        user_agent: str = "",
+        platform_override: Optional[str] = None,
+    ) -> dict:
+        with self._lock:
+            conn = self._get_conn()
+            row = self._ensure_device_row_locked(
+                conn,
+                device_id,
+                user_agent=user_agent,
+                platform_override=platform_override,
+                increment_play=False,
+            )
+            return self._row_to_entitlement(row)
+
+    async def get_entitlement_async(
+        self,
+        device_id: str,
+        user_agent: str = "",
+        platform_override: Optional[str] = None,
+        bypass_cache: bool = False,
+    ) -> dict:
+        if not bypass_cache:
+            cached = self._entitlement_cache.get(device_id)
+            if cached is not None:
+                return cached
+
+        async def _load() -> dict:
+            result = await asyncio.to_thread(
+                self.get_entitlement_sync, device_id, user_agent, platform_override
+            )
+            self._entitlement_cache.set(device_id, result, ENTITLEMENT_CACHE_TTL)
+            return result
+
+        return await self._entitlement_sf.do(device_id, _load)
+
+    def record_device_activity_sync(
+        self,
+        device_id: str,
+        user_agent: str = "",
+        increment_play: bool = False,
+    ) -> bool:
+        """Touches device presence / play count and returns whether the device is blocked."""
+        with self._lock:
+            conn = self._get_conn()
+            row = self._ensure_device_row_locked(
+                conn,
+                device_id,
+                user_agent=user_agent,
+                increment_play=increment_play,
+            )
+            return bool(row["is_blocked"])
+
+    def _issue_unique_key_locked(
+        self,
+        conn: sqlite3.Connection,
+        plan_type: str,
+        max_devices: int = 1,
+        assigned_device_id: Optional[str] = None,
+        note: str = "",
+        created_by: str = "ADMIN",
+        auto_activate_device_id: Optional[str] = None,
+    ) -> dict:
+        if plan_type not in PLAN_DEFINITIONS:
+            raise ValueError(f"Gói không hợp lệ: {plan_type}")
+        spec = PLAN_DEFINITIONS[plan_type]
+        duration_days = spec["duration_days"]
+        now = time.time()
+
+        code = generate_license_code()
+        for _ in range(12):
+            exists = conn.execute("SELECT 1 FROM license_keys WHERE code = ?", (code,)).fetchone()
+            if not exists:
+                break
+            code = generate_license_code()
+
+        activated: List[str] = []
+        key_expires_at: Optional[float] = None
+
+        if auto_activate_device_id:
+            activated.append(auto_activate_device_id)
+            key_expires_at = (now + duration_days * 86400) if duration_days is not None else None
+
+        conn.execute(
+            """
+            INSERT INTO license_keys (
+                code, plan_type, duration_days, max_devices, assigned_device_id,
+                activated_device_ids, note, created_by, status, created_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+            """,
+            (
+                code,
+                plan_type,
+                duration_days,
+                max(1, min(20, int(max_devices))),
+                assigned_device_id,
+                json.dumps(activated),
+                (note or "").strip()[:240],
+                created_by,
+                now,
+                key_expires_at,
+            ),
+        )
+
+        if auto_activate_device_id:
+            self._apply_plan_to_device_locked(
+                conn,
+                device_id=auto_activate_device_id,
+                device_plan=spec["device_plan"],
+                duration_days=duration_days,
+                license_code=code,
+            )
+
+        conn.commit()
+        row = conn.execute("SELECT * FROM license_keys WHERE code = ?", (code,)).fetchone()
+        return self._serialize_key(row)
+
+    def _apply_plan_to_device_locked(
+        self,
+        conn: sqlite3.Connection,
+        device_id: str,
+        device_plan: str,
+        duration_days: Optional[int],
+        license_code: Optional[str],
+    ) -> None:
+        now = time.time()
+        row = self._ensure_device_row_locked(conn, device_id)
+        if duration_days is None:
+            new_expires: Optional[float] = None
+        else:
+            # Stack remaining paid time if extending an active paid plan
+            current_exp = float(row["expires_at"]) if row["expires_at"] is not None else 0.0
+            base_ts = current_exp if (row["plan"] != "FREE" and current_exp > now) else now
+            new_expires = base_ts + duration_days * 86400
+
+        conn.execute(
+            """
+            UPDATE devices
+            SET plan = ?, expires_at = ?, active_license_key = COALESCE(?, active_license_key), last_seen_at = ?
+            WHERE device_id = ?
+            """,
+            (device_plan, new_expires, license_code, now, device_id),
+        )
+
+    def activate_license_sync(self, code_raw: str, device_id: str, user_agent: str = "") -> dict:
+        code = (code_raw or "").strip().upper()
+        if not code:
+            raise ValueError("Vui lòng nhập mã License Key.")
+
+        with self._lock:
+            conn = self._get_conn()
+            dev_row = self._ensure_device_row_locked(conn, device_id, user_agent=user_agent)
+            if dev_row["is_blocked"]:
+                raise PermissionError("Thiết bị này đang bị khóa.")
+
+            key_row = conn.execute("SELECT * FROM license_keys WHERE code = ?", (code,)).fetchone()
+            if key_row is None:
+                raise ValueError("Mã License Key không tồn tại.")
+
+            status = str(key_row["status"] or "ACTIVE")
+            if status == "REVOKED":
+                raise ValueError("Mã License Key này đã bị thu hồi.")
+            if status == "EXPIRED":
+                raise ValueError("Mã License Key này đã hết hạn.")
+
+            now = time.time()
+            key_expires_at = float(key_row["expires_at"]) if key_row["expires_at"] is not None else None
+            if key_expires_at is not None and key_expires_at <= now:
+                conn.execute("UPDATE license_keys SET status = 'EXPIRED' WHERE code = ?", (code,))
+                conn.commit()
+                raise ValueError("Mã License Key này đã hết hạn sử dụng.")
+
+            assigned = key_row["assigned_device_id"]
+            if assigned and assigned != device_id:
+                raise ValueError("Mã License Key này được cấp riêng cho một thiết bị khác.")
+
+            try:
+                activated: List[str] = json.loads(key_row["activated_device_ids"] or "[]")
+            except Exception:
+                activated = []
+
+            max_devices = int(key_row["max_devices"] or 1)
+            already_activated = device_id in activated
+            if not already_activated and len(activated) >= max_devices:
+                raise ValueError(
+                    f"Mã License Key đã đạt giới hạn tối đa ({max_devices} thiết bị)."
+                )
+
+            plan_type = str(key_row["plan_type"])
+            spec = PLAN_DEFINITIONS.get(plan_type)
+            if not spec:
+                raise ValueError("Loại gói của key không hợp lệ.")
+
+            duration_days = key_row["duration_days"]
+            if key_expires_at is None and duration_days is not None:
+                key_expires_at = now + int(duration_days) * 86400
+
+            if not already_activated:
+                activated.append(device_id)
+
+            conn.execute(
+                """
+                UPDATE license_keys
+                SET activated_device_ids = ?, expires_at = ?
+                WHERE code = ?
+                """,
+                (json.dumps(activated), key_expires_at, code),
+            )
+
+            # Apply exact remaining duration of the key to this device
+            if duration_days is None:
+                target_exp = None
+            else:
+                target_exp = key_expires_at
+
+            conn.execute(
+                """
+                UPDATE devices
+                SET plan = ?, expires_at = ?, active_license_key = ?, last_seen_at = ?
+                WHERE device_id = ?
+                """,
+                (spec["device_plan"], target_exp, code, now, device_id),
+            )
+            conn.commit()
+            updated_dev = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+            entitlement = self._row_to_entitlement(updated_dev)
+
+        self.invalidate_device_cache(device_id)
+        return {
+            "ok": True,
+            "code": code,
+            "planType": plan_type,
+            "entitlement": entitlement,
+        }
+
+    # -----------------------------------------------------------------------
+    # Billing / Orders / Webhook
+    # -----------------------------------------------------------------------
+
+    def create_order_sync(self, device_id: str, plan_choice: str, user_agent: str = "") -> dict:
+        choice = (plan_choice or "").strip().upper()
+        pricing = get_pricing_config()
+        if choice in ("MONTHLY", "PRO_MONTHLY", "MONTHLY_30D"):
+            plan_type = "MONTHLY_30D"
+            amount = int(pricing["monthly"]["amount"])
+            currency = str(pricing["monthly"]["currency"])
+        elif choice in ("YEARLY", "PRO_YEARLY", "YEARLY_365D"):
+            plan_type = "YEARLY_365D"
+            amount = int(pricing["yearly"]["amount"])
+            currency = str(pricing["yearly"]["currency"])
+        else:
+            raise ValueError("Gói thanh toán chỉ hỗ trợ MONTHLY hoặc YEARLY.")
+
+        now = time.time()
+        with self._lock:
+            conn = self._get_conn()
+            self._ensure_device_row_locked(conn, device_id, user_agent=user_agent)
+
+            order_code = generate_order_code()
+            for _ in range(10):
+                if not conn.execute("SELECT 1 FROM orders WHERE order_code = ?", (order_code,)).fetchone():
+                    break
+                order_code = generate_order_code()
+
+            conn.execute(
+                """
+                INSERT INTO orders (
+                    order_code, device_id, plan_type, amount, currency, status, issued_key, created_at, paid_at
+                ) VALUES (?, ?, ?, ?, ?, 'PENDING', NULL, ?, NULL)
+                """,
+                (order_code, device_id, plan_type, amount, currency, now),
+            )
+            conn.commit()
+
+        return {
+            "orderCode": order_code,
+            "deviceId": device_id,
+            "planType": plan_type,
+            "amount": amount,
+            "currency": currency,
+            "status": "PENDING",
+            "expiresAt": now + ORDER_TTL_SECONDS,
+            "payment": get_payment_bank_info(order_code, amount),
+        }
+
+    def get_order_sync(self, order_code: str) -> Optional[dict]:
+        code = (order_code or "").strip().upper()
+        if not code:
+            return None
+        now = time.time()
+        with self._lock:
+            conn = self._get_conn()
+            row = conn.execute("SELECT * FROM orders WHERE order_code = ?", (code,)).fetchone()
+            if row is None:
+                return None
+            status = str(row["status"])
+            if status == "PENDING" and (now - float(row["created_at"]) > ORDER_TTL_SECONDS):
+                conn.execute("UPDATE orders SET status = 'EXPIRED' WHERE order_code = ?", (code,))
+                conn.commit()
+                status = "EXPIRED"
+
+            entitlement = None
+            if status == "PAID":
+                dev_row = conn.execute(
+                    "SELECT * FROM devices WHERE device_id = ?", (row["device_id"],)
+                ).fetchone()
+                if dev_row is not None:
+                    entitlement = self._row_to_entitlement(dev_row)
+
+            return {
+                "orderCode": row["order_code"],
+                "deviceId": row["device_id"],
+                "planType": row["plan_type"],
+                "amount": int(row["amount"]),
+                "currency": row["currency"],
+                "status": status,
+                "issuedKey": row["issued_key"],
+                "createdAt": float(row["created_at"]),
+                "paidAt": float(row["paid_at"]) if row["paid_at"] is not None else None,
+                "payment": get_payment_bank_info(row["order_code"], int(row["amount"])),
+                "entitlement": entitlement,
+            }
+
+    def mark_order_paid_sync(
+        self,
+        order_code: str,
+        paid_amount: Optional[int] = None,
+        note: str = "Thanh toán tự động",
+    ) -> dict:
+        code = (order_code or "").strip().upper()
+        if not code:
+            raise ValueError("Thiếu order_code.")
+
+        with self._lock:
+            conn = self._get_conn()
+            row = conn.execute("SELECT * FROM orders WHERE order_code = ?", (code,)).fetchone()
+            if row is None:
+                raise KeyError(f"Không tìm thấy đơn hàng {code}")
+
+            if row["status"] == "PAID" and row["issued_key"]:
+                dev_row = conn.execute(
+                    "SELECT * FROM devices WHERE device_id = ?", (row["device_id"],)
+                ).fetchone()
+                return {
+                    "ok": True,
+                    "alreadyPaid": True,
+                    "orderCode": code,
+                    "issuedKey": row["issued_key"],
+                    "deviceId": row["device_id"],
+                    "entitlement": self._row_to_entitlement(dev_row) if dev_row else None,
+                }
+
+            expected_amount = int(row["amount"])
+            if paid_amount is not None and int(paid_amount) < expected_amount:
+                raise ValueError(
+                    f"Số tiền thanh toán không đủ ({paid_amount} < {expected_amount})."
+                )
+
+            device_id = str(row["device_id"])
+            plan_type = str(row["plan_type"])
+            key_info = self._issue_unique_key_locked(
+                conn,
+                plan_type=plan_type,
+                max_devices=2,
+                assigned_device_id=None,
+                note=f"{note} ({code})",
+                created_by="AUTO_PAYMENT",
+                auto_activate_device_id=device_id,
+            )
+
+            now = time.time()
+            conn.execute(
+                "UPDATE orders SET status = 'PAID', issued_key = ?, paid_at = ? WHERE order_code = ?",
+                (key_info["code"], now, code),
+            )
+            conn.commit()
+            dev_row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+            entitlement = self._row_to_entitlement(dev_row) if dev_row else None
+
+        self.invalidate_device_cache(device_id)
+        return {
+            "ok": True,
+            "alreadyPaid": False,
+            "orderCode": code,
+            "issuedKey": key_info["code"],
+            "deviceId": device_id,
+            "entitlement": entitlement,
+        }
+
+    # -----------------------------------------------------------------------
+    # Admin Operations
+    # -----------------------------------------------------------------------
+
+    def _serialize_device(self, row: sqlite3.Row) -> dict:
+        ent = self._row_to_entitlement(row)
+        return {
+            "deviceId": row["device_id"],
+            "platform": row["platform"],
+            "userAgent": row["user_agent"],
+            "plan": ent["plan"],
+            "isPro": ent["isPro"],
+            "isTrial": ent["isTrial"],
+            "trialDaysLeft": ent["trialDaysLeft"],
+            "expiresAt": ent["expiresAt"],
+            "isLifetime": ent["isLifetime"],
+            "isBlocked": bool(row["is_blocked"]),
+            "createdAt": float(row["created_at"]),
+            "lastSeenAt": float(row["last_seen_at"]),
+            "totalPlays": int(row["total_plays"] or 0),
+            "activeLicenseKey": row["active_license_key"],
+        }
+
+    def _serialize_key(self, row: sqlite3.Row) -> dict:
+        try:
+            activated = json.loads(row["activated_device_ids"] or "[]")
+        except Exception:
+            activated = []
+        now = time.time()
+        status = str(row["status"] or "ACTIVE")
+        exp = float(row["expires_at"]) if row["expires_at"] is not None else None
+        if status == "ACTIVE" and exp is not None and exp <= now:
+            status = "EXPIRED"
+        return {
+            "code": row["code"],
+            "planType": row["plan_type"],
+            "durationDays": row["duration_days"],
+            "maxDevices": int(row["max_devices"] or 1),
+            "assignedDeviceId": row["assigned_device_id"],
+            "activatedDeviceIds": activated,
+            "activatedCount": len(activated),
+            "note": row["note"] or "",
+            "createdBy": row["created_by"] or "ADMIN",
+            "status": status,
+            "createdAt": float(row["created_at"]),
+            "expiresAt": exp,
+        }
+
+    def admin_stats_sync(self) -> dict:
+        now = time.time()
+        day_ago = now - 86400
+        with self._lock:
+            conn = self._get_conn()
+            total_devices = conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
+            active_24h = conn.execute(
+                "SELECT COUNT(*) FROM devices WHERE last_seen_at >= ?", (day_ago,)
+            ).fetchone()[0]
+            paid_devices = conn.execute(
+                """
+                SELECT COUNT(*) FROM devices
+                WHERE plan IN ('PRO_MONTHLY', 'PRO_YEARLY', 'VIP_FREE')
+                  AND (expires_at IS NULL OR expires_at > ?)
+                  AND is_blocked = 0
+                """,
+                (now,),
+            ).fetchone()[0]
+            blocked_devices = conn.execute(
+                "SELECT COUNT(*) FROM devices WHERE is_blocked = 1"
+            ).fetchone()[0]
+            total_keys = conn.execute("SELECT COUNT(*) FROM license_keys").fetchone()[0]
+            active_keys = conn.execute(
+                "SELECT COUNT(*) FROM license_keys WHERE status = 'ACTIVE' AND (expires_at IS NULL OR expires_at > ?)",
+                (now,),
+            ).fetchone()[0]
+            paid_orders = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM orders WHERE status = 'PAID'"
+            ).fetchone()
+            return {
+                "totalDevices": int(total_devices),
+                "activeDevices24h": int(active_24h),
+                "proDevices": int(paid_devices),
+                "blockedDevices": int(blocked_devices),
+                "totalKeys": int(total_keys),
+                "activeKeys": int(active_keys),
+                "paidOrders": int(paid_orders[0] or 0),
+                "totalRevenue": int(paid_orders[1] or 0),
+            }
+
+    def admin_list_devices_sync(self, query: str = "", limit: int = 100) -> List[dict]:
+        q = (query or "").strip().lower()
+        lim = max(1, min(500, int(limit)))
+        with self._lock:
+            conn = self._get_conn()
+            if q:
+                like = f"%{q}%"
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT d.*
+                    FROM devices d
+                    LEFT JOIN license_keys k
+                      ON k.code = d.active_license_key OR k.assigned_device_id = d.device_id
+                    WHERE LOWER(d.device_id) LIKE ?
+                       OR LOWER(COALESCE(d.active_license_key, '')) LIKE ?
+                       OR LOWER(COALESCE(d.platform, '')) LIKE ?
+                       OR LOWER(COALESCE(k.note, '')) LIKE ?
+                    ORDER BY d.last_seen_at DESC
+                    LIMIT ?
+                    """,
+                    (like, like, like, like, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM devices ORDER BY last_seen_at DESC LIMIT ?", (lim,)
+                ).fetchall()
+            return [self._serialize_device(r) for r in rows]
+
+    def admin_update_device_sync(
+        self,
+        device_id: str,
+        plan: Optional[str] = None,
+        extend_days: Optional[int] = None,
+        is_blocked: Optional[bool] = None,
+        set_lifetime: bool = False,
+    ) -> dict:
+        now = time.time()
+        with self._lock:
+            conn = self._get_conn()
+            row = self._ensure_device_row_locked(conn, device_id)
+            next_plan = row["plan"]
+            next_exp = float(row["expires_at"]) if row["expires_at"] is not None else None
+            next_blocked = int(row["is_blocked"])
+
+            if plan is not None:
+                p = plan.strip().upper()
+                if p not in VALID_DEVICE_PLANS:
+                    raise ValueError(f"Gói thiết bị không hợp lệ: {p}")
+                next_plan = p
+                if p == "FREE":
+                    next_exp = None
+
+            if set_lifetime:
+                if next_plan == "FREE":
+                    next_plan = "VIP_FREE"
+                next_exp = None
+            elif extend_days is not None and int(extend_days) != 0:
+                days = int(extend_days)
+                if next_plan == "FREE" and days > 0:
+                    next_plan = "VIP_FREE"
+                base = next_exp if (next_exp is not None and next_exp > now) else now
+                next_exp = base + days * 86400
+                if next_exp <= now:
+                    next_plan = "FREE"
+                    next_exp = None
+
+            if is_blocked is not None:
+                next_blocked = 1 if is_blocked else 0
+
+            conn.execute(
+                "UPDATE devices SET plan = ?, expires_at = ?, is_blocked = ? WHERE device_id = ?",
+                (next_plan, next_exp, next_blocked, device_id),
+            )
+            conn.commit()
+            updated = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+            result = self._serialize_device(updated)
+
+        self.invalidate_device_cache(device_id)
+        return result
+
+    def admin_create_keys_sync(
+        self,
+        plan_type: str,
+        quantity: int = 1,
+        max_devices: int = 1,
+        note: str = "",
+        assigned_device_id: Optional[str] = None,
+        auto_activate: bool = False,
+    ) -> List[dict]:
+        qty = max(1, min(50, int(quantity)))
+        target_dev = sanitize_device_id(assigned_device_id) if assigned_device_id else None
+        if target_dev:
+            qty = 1
+
+        created: List[dict] = []
+        with self._lock:
+            conn = self._get_conn()
+            for _ in range(qty):
+                key_obj = self._issue_unique_key_locked(
+                    conn,
+                    plan_type=plan_type,
+                    max_devices=max_devices,
+                    assigned_device_id=target_dev,
+                    note=note,
+                    created_by="ADMIN",
+                    auto_activate_device_id=target_dev if (target_dev and auto_activate) else None,
+                )
+                created.append(key_obj)
+
+        if target_dev:
+            self.invalidate_device_cache(target_dev)
+        return created
+
+    def admin_list_keys_sync(self, query: str = "", status: str = "", limit: int = 150) -> List[dict]:
+        q = (query or "").strip().lower()
+        st = (status or "").strip().upper()
+        lim = max(1, min(500, int(limit)))
+        with self._lock:
+            conn = self._get_conn()
+            clauses: List[str] = []
+            params: List[Any] = []
+            if q:
+                like = f"%{q}%"
+                clauses.append(
+                    "(LOWER(code) LIKE ? OR LOWER(note) LIKE ? OR LOWER(COALESCE(assigned_device_id, '')) LIKE ? OR LOWER(activated_device_ids) LIKE ?)"
+                )
+                params.extend([like, like, like, like])
+            if st in ("ACTIVE", "REVOKED", "EXPIRED"):
+                clauses.append("status = ?")
+                params.append(st)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(lim)
+            rows = conn.execute(
+                f"SELECT * FROM license_keys {where} ORDER BY created_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            return [self._serialize_key(r) for r in rows]
+
+    def admin_revoke_key_sync(self, code_raw: str) -> dict:
+        code = (code_raw or "").strip().upper()
+        if not code:
+            raise ValueError("Thiếu mã License Key.")
+        affected_devices: List[str] = []
+        with self._lock:
+            conn = self._get_conn()
+            row = conn.execute("SELECT * FROM license_keys WHERE code = ?", (code,)).fetchone()
+            if row is None:
+                raise KeyError("Không tìm thấy mã License Key.")
+            try:
+                affected_devices = json.loads(row["activated_device_ids"] or "[]")
+            except Exception:
+                affected_devices = []
+
+            conn.execute("UPDATE license_keys SET status = 'REVOKED' WHERE code = ?", (code,))
+            # Downgrade devices currently relying on this revoked key
+            conn.execute(
+                """
+                UPDATE devices
+                SET plan = 'FREE', expires_at = NULL, active_license_key = NULL
+                WHERE active_license_key = ?
+                """,
+                (code,),
+            )
+            conn.commit()
+            updated = conn.execute("SELECT * FROM license_keys WHERE code = ?", (code,)).fetchone()
+            result = self._serialize_key(updated)
+
+        for dev_id in affected_devices:
+            self.invalidate_device_cache(dev_id)
+        return result
+
+
+licensing_store = LicensingStore()

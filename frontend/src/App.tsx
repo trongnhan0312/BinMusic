@@ -5,9 +5,12 @@ import { FullPlayerModal } from './components/FullPlayerModal';
 import { MiniPlayerBar } from './components/MiniPlayerBar';
 import { QueueDrawer } from './components/QueueDrawer';
 import { TrackActionSheet } from './components/TrackActionSheet';
+import { UpgradeModal } from './components/UpgradeModal';
+import { EntitlementProvider } from './context/EntitlementContext';
 import { LibraryProvider } from './context/LibraryContext';
 import { OfflineProvider } from './context/OfflineContext';
 import { PlayerProvider, usePlayer } from './context/PlayerContext';
+import { AdminPage } from './pages/AdminPage';
 import { DownloadsPage } from './pages/DownloadsPage';
 import { HomePage } from './pages/HomePage';
 import { LibraryPage } from './pages/LibraryPage';
@@ -413,6 +416,8 @@ const AppShell: React.FC = () => {
         onAdded={(plName) => showToast(`Đã thêm vào "${plName}"`)}
       />
 
+      <UpgradeModal onShowToast={showToast} />
+
       {toastMessage && <div className="toast-pill">{toastMessage}</div>}
 
       {errorMessage && (
@@ -434,14 +439,25 @@ const AppShell: React.FC = () => {
   );
 };
 
-export const App: React.FC = () => (
-  <OfflineProvider>
-    <LibraryProvider>
-      <PlayerProvider>
-        <AppShell />
-      </PlayerProvider>
-    </LibraryProvider>
-  </OfflineProvider>
-);
+export const App: React.FC = () => {
+  const isAdminRoute =
+    typeof window !== 'undefined' && /^\/admin\/?$/.test(window.location.pathname);
+
+  if (isAdminRoute) {
+    return <AdminPage />;
+  }
+
+  return (
+    <OfflineProvider>
+      <LibraryProvider>
+        <EntitlementProvider>
+          <PlayerProvider>
+            <AppShell />
+          </PlayerProvider>
+        </EntitlementProvider>
+      </LibraryProvider>
+    </OfflineProvider>
+  );
+};
 
 export default App;

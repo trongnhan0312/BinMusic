@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import logging
 import mimetypes
 import os
@@ -19,10 +20,17 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 _ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(_ROOT_DIR / "backend" / ".env")
 load_dotenv(_ROOT_DIR / ".env")
 
 try:
     from backend.services.cache_store import persistent_cache
+    from backend.services.licensing import (
+        get_admin_access_token,
+        licensing_store,
+        sanitize_device_id,
+        verify_webhook_auth,
+    )
     from backend.services.streamer import (
         HEAD_CACHE_BYTES,
         LONG_STREAM_CHUNK_BYTES,
@@ -65,6 +73,12 @@ try:
     )
 except ImportError:
     from services.cache_store import persistent_cache
+    from services.licensing import (
+        get_admin_access_token,
+        licensing_store,
+        sanitize_device_id,
+        verify_webhook_auth,
+    )
     from services.streamer import (
         HEAD_CACHE_BYTES,
         LONG_STREAM_CHUNK_BYTES,
@@ -164,8 +178,55 @@ class YouTubeCookiePayload(BaseModel):
     cookie: str
 
 
+class LicenseActivatePayload(BaseModel):
+    code: str
+    device_id: Optional[str] = None
+
+
+class CreateOrderPayload(BaseModel):
+    device_id: Optional[str] = None
+    plan: str = "MONTHLY"
+
+
+class AdminUpdateDevicePayload(BaseModel):
+    plan: Optional[str] = None
+    extend_days: Optional[int] = None
+    is_blocked: Optional[bool] = None
+    set_lifetime: bool = False
+
+
+class AdminCreateKeysPayload(BaseModel):
+    plan_type: str = "GIFT_FREE_30D"
+    quantity: int = 1
+    max_devices: int = 1
+    note: str = ""
+    assigned_device_id: Optional[str] = None
+    auto_activate: bool = False
+
+
+async def verify_admin(
+    request: Request,
+    x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+) -> None:
+    expected = get_admin_access_token()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="ADMIN_ACCESS_TOKEN chưa được cấu hình trên máy chủ.",
+        )
+    provided = (x_admin_token or "").strip()
+    if not provided and authorization:
+        auth = authorization.strip()
+        if auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Admin token không hợp lệ.")
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    licensing_store.init_db()
     http_client = httpx.AsyncClient(
         http2=True,
         timeout=httpx.Timeout(connect=5.0, read=15.0, write=15.0, pool=5.0),
@@ -203,6 +264,7 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 
 RATE_LIMIT_MAX_REQUESTS = max(10, int(os.getenv("RATE_LIMIT_PER_MINUTE", "40")))
+BILLING_RATE_LIMIT_MAX_REQUESTS = max(5, int(os.getenv("BILLING_RATE_LIMIT_PER_MINUTE", "15")))
 RATE_LIMIT_WINDOW_SECONDS = 60.0
 _RATE_LIMITED_PREFIXES = (
     "/search",
@@ -215,7 +277,12 @@ _RATE_LIMITED_PREFIXES = (
     "/home",
     "/recommendations",
 )
+_STRICT_RATE_LIMITED_PREFIXES = (
+    "/license/activate",
+    "/billing/order",
+)
 _rate_limit_buckets: Dict[str, Deque[float]] = {}
+_strict_rate_limit_buckets: Dict[str, Deque[float]] = {}
 _rate_limit_last_gc = time.monotonic()
 
 
@@ -233,52 +300,79 @@ def _extract_client_ip(request: Request) -> str:
     return "unknown"
 
 
+def _normalize_api_path(path: str) -> str:
+    return path[4:] if path.startswith("/api/") else path
+
+
 def _is_rate_limited_path(path: str) -> bool:
-    normalized = path[4:] if path.startswith("/api/") else path
+    normalized = _normalize_api_path(path)
     if normalized == "/api":
         return False
     return normalized.startswith(_RATE_LIMITED_PREFIXES)
 
 
+def _is_strict_rate_limited_path(path: str) -> bool:
+    normalized = _normalize_api_path(path)
+    return normalized.startswith(_STRICT_RATE_LIMITED_PREFIXES)
+
+
 @app.middleware("http")
 async def ip_rate_limit_middleware(request: Request, call_next):
     global _rate_limit_last_gc
-    if request.method in ("OPTIONS", "HEAD") or not _is_rate_limited_path(request.url.path):
+    if request.method in ("OPTIONS", "HEAD"):
+        return await call_next(request)
+
+    is_strict = _is_strict_rate_limited_path(request.url.path)
+    is_regular = (not is_strict) and _is_rate_limited_path(request.url.path)
+    if not is_strict and not is_regular:
         return await call_next(request)
 
     now = time.monotonic()
     cutoff = now - RATE_LIMIT_WINDOW_SECONDS
     client_ip = _extract_client_ip(request)
+    limit = BILLING_RATE_LIMIT_MAX_REQUESTS if is_strict else RATE_LIMIT_MAX_REQUESTS
+    buckets = _strict_rate_limit_buckets if is_strict else _rate_limit_buckets
 
-    bucket = _rate_limit_buckets.get(client_ip)
+    bucket = buckets.get(client_ip)
     if bucket is None:
         bucket = deque()
-        _rate_limit_buckets[client_ip] = bucket
+        buckets[client_ip] = bucket
 
     while bucket and bucket[0] <= cutoff:
         bucket.popleft()
 
-    if len(bucket) >= RATE_LIMIT_MAX_REQUESTS:
+    if len(bucket) >= limit:
         retry_after = max(1, int(RATE_LIMIT_WINDOW_SECONDS - (now - bucket[0])))
         return JSONResponse(
             status_code=429,
-            content={"detail": f"Quá nhiều yêu cầu ({RATE_LIMIT_MAX_REQUESTS}/phút). Vui lòng thử lại sau {retry_after}s."},
+            content={"detail": f"Quá nhiều yêu cầu ({limit}/phút). Vui lòng thử lại sau {retry_after}s."},
             headers={"Retry-After": str(retry_after)},
         )
 
     bucket.append(now)
 
     # Periodic GC so stale IPs never leak memory
-    if now - _rate_limit_last_gc > 120.0 and len(_rate_limit_buckets) > 256:
+    if now - _rate_limit_last_gc > 120.0 and (len(_rate_limit_buckets) + len(_strict_rate_limit_buckets)) > 256:
         _rate_limit_last_gc = now
-        stale_ips = [ip for ip, dq in _rate_limit_buckets.items() if not dq or dq[-1] <= cutoff]
-        for ip in stale_ips:
-            _rate_limit_buckets.pop(ip, None)
+        for mp in (_rate_limit_buckets, _strict_rate_limit_buckets):
+            stale_ips = [ip for ip, dq in mp.items() if not dq or dq[-1] <= cutoff]
+            for ip in stale_ips:
+                mp.pop(ip, None)
 
     return await call_next(request)
 
 public_router = APIRouter()
 protected_router = APIRouter(dependencies=[Depends(verify_access)])
+admin_router = APIRouter(prefix="/admin", dependencies=[Depends(verify_admin)])
+
+
+def _resolve_request_device_id(request: Request, fallback_id: Optional[str] = None) -> Optional[str]:
+    return (
+        sanitize_device_id(request.headers.get("x-device-id"))
+        or sanitize_device_id(fallback_id)
+        or sanitize_device_id(request.query_params.get("device_id"))
+        or sanitize_device_id(request.cookies.get("binmusic_device_id"))
+    )
 
 
 @public_router.api_route("/health", methods=["GET", "HEAD"])
@@ -442,6 +536,16 @@ async def get_audio_stream(
     video_id = validate_video_id(v)
     if not video_id:
         raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    dev_id = _resolve_request_device_id(request)
+    if dev_id:
+        is_blocked = await asyncio.to_thread(
+            licensing_store.record_device_activity_sync,
+            dev_id,
+            request.headers.get("user-agent") or "",
+            True,
+        )
+        if is_blocked:
+            raise HTTPException(status_code=403, detail="Thiết bị này đã bị tạm khóa truy cập.")
     q = normalize_quality(quality)
     try:
         return await resolve_audio_info_async(
@@ -1019,6 +1123,206 @@ async def api_lyrics_by_video(
     return {"lyrics": result}
 
 
+# ---------------------------------------------------------------------------
+# Device Entitlement, License Activation & Billing Webhook
+# ---------------------------------------------------------------------------
+
+_ORDER_CODE_RE = re.compile(r"\b(BIN[A-Z0-9]{8})\b", re.IGNORECASE)
+
+
+@protected_router.get("/device/entitlement")
+async def api_device_entitlement(
+    request: Request,
+    refresh: bool = Query(False),
+) -> dict:
+    dev_id = _resolve_request_device_id(request)
+    if not dev_id:
+        raise HTTPException(status_code=400, detail="Thiếu header X-Device-Id hợp lệ.")
+    return await licensing_store.get_entitlement_async(
+        dev_id,
+        user_agent=request.headers.get("user-agent") or "",
+        bypass_cache=refresh,
+    )
+
+
+@protected_router.post("/license/activate")
+async def api_activate_license(request: Request, payload: LicenseActivatePayload) -> dict:
+    dev_id = _resolve_request_device_id(request, payload.device_id)
+    if not dev_id:
+        raise HTTPException(status_code=400, detail="Thiếu device_id hợp lệ.")
+    try:
+        return await asyncio.to_thread(
+            licensing_store.activate_license_sync,
+            payload.code,
+            dev_id,
+            request.headers.get("user-agent") or "",
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@protected_router.post("/billing/order")
+async def api_create_billing_order(request: Request, payload: CreateOrderPayload) -> dict:
+    dev_id = _resolve_request_device_id(request, payload.device_id)
+    if not dev_id:
+        raise HTTPException(status_code=400, detail="Thiếu device_id hợp lệ.")
+    try:
+        return await asyncio.to_thread(
+            licensing_store.create_order_sync,
+            dev_id,
+            payload.plan,
+            request.headers.get("user-agent") or "",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@protected_router.get("/billing/order/{order_code}")
+async def api_get_billing_order(order_code: str) -> dict:
+    order = await asyncio.to_thread(licensing_store.get_order_sync, order_code)
+    if order is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đơn thanh toán.")
+    return order
+
+
+@public_router.post("/billing/webhook")
+async def api_billing_webhook(
+    request: Request,
+    x_webhook_secret: Optional[str] = Header(None, alias="X-Webhook-Secret"),
+    x_webhook_signature: Optional[str] = Header(None, alias="X-Webhook-Signature"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+) -> dict:
+    raw_body = await request.body()
+    if not verify_webhook_auth(raw_body, x_webhook_secret, authorization, x_webhook_signature):
+        raise HTTPException(status_code=401, detail="Webhook secret/signature không hợp lệ.")
+
+    try:
+        data = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Payload JSON không hợp lệ.") from exc
+
+    # Support both direct { order_code, amount } and Vietnamese bank webhook payloads (SePay / Casso)
+    order_code = str(data.get("order_code") or data.get("orderCode") or "").strip().upper()
+    if not order_code:
+        content_blob = " ".join(
+            str(data.get(k) or "")
+            for k in ("content", "description", "transferContent", "memo", "note")
+        )
+        m = _ORDER_CODE_RE.search(content_blob)
+        if m:
+            order_code = m.group(1).upper()
+
+    if not order_code:
+        raise HTTPException(status_code=400, detail="Không tìm thấy mã đơn hàng BIN... trong webhook.")
+
+    raw_amount = data.get("amount") or data.get("transferAmount")
+    paid_amount = int(raw_amount) if raw_amount is not None and str(raw_amount).isdigit() else None
+
+    try:
+        return await asyncio.to_thread(
+            licensing_store.mark_order_paid_sync,
+            order_code,
+            paid_amount,
+            "Thanh toán webhook tự động",
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# Admin API (/api/admin/* — protected by ADMIN_ACCESS_TOKEN)
+# ---------------------------------------------------------------------------
+
+@admin_router.get("/stats")
+async def api_admin_stats() -> dict:
+    return await asyncio.to_thread(licensing_store.admin_stats_sync)
+
+
+@admin_router.get("/devices")
+async def api_admin_list_devices(
+    q: str = Query(""),
+    limit: int = Query(100, ge=1, le=500),
+) -> dict:
+    devices = await asyncio.to_thread(licensing_store.admin_list_devices_sync, q, limit)
+    return {"devices": devices}
+
+
+@admin_router.patch("/devices/{device_id}")
+async def api_admin_update_device(device_id: str, payload: AdminUpdateDevicePayload) -> dict:
+    clean_id = sanitize_device_id(device_id)
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="device_id không hợp lệ.")
+    try:
+        updated = await asyncio.to_thread(
+            licensing_store.admin_update_device_sync,
+            clean_id,
+            payload.plan,
+            payload.extend_days,
+            payload.is_blocked,
+            payload.set_lifetime,
+        )
+        return {"device": updated}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@admin_router.get("/keys")
+async def api_admin_list_keys(
+    q: str = Query(""),
+    status: str = Query(""),
+    limit: int = Query(150, ge=1, le=500),
+) -> dict:
+    keys = await asyncio.to_thread(licensing_store.admin_list_keys_sync, q, status, limit)
+    return {"keys": keys}
+
+
+@admin_router.post("/keys")
+async def api_admin_create_keys(payload: AdminCreateKeysPayload) -> dict:
+    try:
+        keys = await asyncio.to_thread(
+            licensing_store.admin_create_keys_sync,
+            payload.plan_type,
+            payload.quantity,
+            payload.max_devices,
+            payload.note,
+            payload.assigned_device_id,
+            payload.auto_activate,
+        )
+        return {"keys": keys}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@admin_router.post("/keys/{code}/revoke")
+async def api_admin_revoke_key(code: str) -> dict:
+    try:
+        updated = await asyncio.to_thread(licensing_store.admin_revoke_key_sync, code)
+        return {"key": updated}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@admin_router.post("/orders/{order_code}/mark-paid")
+async def api_admin_mark_order_paid(order_code: str) -> dict:
+    try:
+        return await asyncio.to_thread(
+            licensing_store.mark_order_paid_sync,
+            order_code,
+            None,
+            "Admin xác nhận thanh toán",
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @protected_router.post("/cache/clear")
 def api_clear_cache() -> dict:
     clear_all_caches()
@@ -1031,6 +1335,8 @@ app.include_router(public_router)
 app.include_router(public_router, prefix="/api")
 app.include_router(protected_router)
 app.include_router(protected_router, prefix="/api")
+app.include_router(admin_router)
+app.include_router(admin_router, prefix="/api")
 
 
 # Serve built Vite PWA (`frontend/dist`) with strict no-cache on entry files & immutable cache on hashed assets

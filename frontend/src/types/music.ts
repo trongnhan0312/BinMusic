@@ -89,3 +89,106 @@ export interface TrackLyrics {
   note?: string;
   reason?: string;
 }
+
+export type DevicePlan = 'FREE' | 'PRO_MONTHLY' | 'PRO_YEARLY' | 'VIP_FREE';
+
+export type LicensePlanType =
+  | 'MONTHLY_30D'
+  | 'YEARLY_365D'
+  | 'GIFT_FREE_30D'
+  | 'GIFT_FREE_365D'
+  | 'GIFT_LIFETIME';
+
+export interface DeviceEntitlement {
+  deviceId: string;
+  platform: string;
+  plan: DevicePlan;
+  isPro: boolean;
+  isTrial: boolean;
+  trialEndsAt: number | null;
+  trialDaysLeft: number;
+  hasProAccess: boolean;
+  expiresAt: number | null;
+  isLifetime: boolean;
+  isBlocked: boolean;
+  activeLicenseKey: string | null;
+  totalPlays: number;
+  createdAt: number;
+  lastSeenAt: number;
+  limits: {
+    maxCrossfadeSeconds: number;
+    maxQueueLength: number | null;
+    canUseAutoMix: boolean;
+    canUseHighQuality: boolean;
+    freeMaxBitrateKbps: number;
+  };
+  pricing: {
+    monthly: { planType: string; amount: number; currency: string; days: number };
+    yearly: { planType: string; amount: number; currency: string; days: number };
+  };
+}
+
+export interface BillingOrder {
+  orderCode: string;
+  deviceId: string;
+  planType: string;
+  amount: number;
+  currency: string;
+  status: 'PENDING' | 'PAID' | 'EXPIRED';
+  issuedKey?: string | null;
+  expiresAt?: number;
+  createdAt?: number;
+  paidAt?: number | null;
+  payment: {
+    bankCode: string;
+    accountNo: string;
+    accountName: string;
+    transferContent: string;
+    qrUrl: string | null;
+    configured: boolean;
+  };
+  entitlement?: DeviceEntitlement | null;
+}
+
+export interface AdminStats {
+  totalDevices: number;
+  activeDevices24h: number;
+  proDevices: number;
+  blockedDevices: number;
+  totalKeys: number;
+  activeKeys: number;
+  paidOrders: number;
+  totalRevenue: number;
+}
+
+export interface AdminDeviceRecord {
+  deviceId: string;
+  platform: string;
+  userAgent: string;
+  plan: DevicePlan;
+  isPro: boolean;
+  isTrial: boolean;
+  trialDaysLeft: number;
+  expiresAt: number | null;
+  isLifetime: boolean;
+  isBlocked: boolean;
+  createdAt: number;
+  lastSeenAt: number;
+  totalPlays: number;
+  activeLicenseKey: string | null;
+}
+
+export interface AdminLicenseKey {
+  code: string;
+  planType: LicensePlanType;
+  durationDays: number | null;
+  maxDevices: number;
+  assignedDeviceId: string | null;
+  activatedDeviceIds: string[];
+  activatedCount: number;
+  note: string;
+  createdBy: 'ADMIN' | 'AUTO_PAYMENT';
+  status: 'ACTIVE' | 'REVOKED' | 'EXPIRED';
+  createdAt: number;
+  expiresAt: number | null;
+}
