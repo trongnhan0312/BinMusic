@@ -448,3 +448,111 @@ export function rampAudioVolume(
   };
   window.requestAnimationFrame(step);
 }
+
+// ---------------------------------------------------------------------------
+// SponsorBlock Effective Musical Bounds (synced with AutoMix & Crossfade)
+// ---------------------------------------------------------------------------
+
+export interface SponsorBlockSegmentItem {
+  start: number;
+  end: number;
+  category: string;
+}
+
+export interface SponsorMidSegment {
+  id: string;
+  start: number;
+  end: number;
+  category: string;
+}
+
+export interface TrackSponsorTimeline {
+  effectiveStart: number;
+  effectiveEnd: number;
+  hasOutroCut: boolean;
+  midSegments: SponsorMidSegment[];
+}
+
+/**
+ * Computes effectiveStart, effectiveEnd, and mid-track non-music segments from SponsorBlock data.
+ * - Intro segment starting <= 2.0s defines effectiveStart = segment.end
+ * - Outro segment ending >= duration - 3.0s (or categorized 'outro' when duration unknown) defines effectiveEnd = segment.start
+ * - Remaining segments strictly between effectiveStart and effectiveEnd become midSegments (for 120ms micro-fade skip)
+ */
+export function computeSponsorTimeline(
+  segments: SponsorBlockSegmentItem[] | null | undefined,
+  duration: number
+): TrackSponsorTimeline {
+  const safeDur = Number.isFinite(duration) && duration > 0 ? duration : 0;
+  if (!Array.isArray(segments) || segments.length === 0) {
+    return {
+      effectiveStart: 0,
+      effectiveEnd: safeDur,
+      hasOutroCut: false,
+      midSegments: [],
+    };
+  }
+
+  const valid = segments
+    .filter(
+      (s) =>
+        s &&
+        Number.isFinite(s.start) &&
+        Number.isFinite(s.end) &&
+        s.end > s.start + 0.5 &&
+        s.start >= 0
+    )
+    .sort((a, b) => a.start - b.start);
+
+  let effectiveStart = 0;
+  const introUsed = new Set<number>();
+
+  for (let i = 0; i < valid.length; i++) {
+    const seg = valid[i];
+    if (seg.start <= 2.0) {
+      if (safeDur <= 0 || seg.end < safeDur - 10) {
+        effectiveStart = Math.max(effectiveStart, seg.end);
+        introUsed.add(i);
+      }
+    }
+  }
+
+  let effectiveEnd = safeDur;
+  let hasOutroCut = false;
+  const outroUsed = new Set<number>();
+
+  for (let i = valid.length - 1; i >= 0; i--) {
+    if (introUsed.has(i)) continue;
+    const seg = valid[i];
+    const isNearEnd =
+      safeDur > 0 ? seg.end >= safeDur - 3.0 : seg.category === 'outro';
+    if (isNearEnd && seg.start > Math.max(15, effectiveStart + 8)) {
+      effectiveEnd = effectiveEnd > 0 ? Math.min(effectiveEnd, seg.start) : seg.start;
+      hasOutroCut = true;
+      outroUsed.add(i);
+    }
+  }
+
+  const midSegments: SponsorMidSegment[] = [];
+  for (let i = 0; i < valid.length; i++) {
+    if (introUsed.has(i) || outroUsed.has(i)) continue;
+    const seg = valid[i];
+    if (seg.end <= effectiveStart + 0.5) continue;
+    if (effectiveEnd > 0 && seg.start >= effectiveEnd - 0.5) continue;
+    const clampedEnd = effectiveEnd > 0 ? Math.min(seg.end, effectiveEnd - 0.2) : seg.end;
+    if (clampedEnd <= seg.start + 0.5) continue;
+    midSegments.push({
+      id: `${Math.round(seg.start * 10)}-${Math.round(clampedEnd * 10)}-${seg.category}`,
+      start: seg.start,
+      end: clampedEnd,
+      category: seg.category,
+    });
+  }
+
+  return {
+    effectiveStart,
+    effectiveEnd,
+    hasOutroCut,
+    midSegments,
+  };
+}

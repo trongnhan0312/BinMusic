@@ -30,10 +30,13 @@ import {
   PERSIST_INTERVAL_MS,
   SKIP_DEBOUNCE_MS,
   STALL_RECOVERY_DELAY_MS,
+  SponsorBlockSegmentItem,
+  TrackSponsorTimeline,
   TransitionMode,
   addStoredRecentPlayedId,
   clampCrossfadeSeconds,
   clearPersistedPlaybackState,
+  computeSponsorTimeline,
   detectNetworkQuality,
   formatAudioErrorMessage,
   getNetworkConnection,
@@ -210,6 +213,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const sponsorBlockEnabledRef = useRef<boolean>(sponsorBlockEnabled);
   const sponsorOutroAtRef = useRef<number | null>(null);
   const sponsorIntroSkippedRef = useRef<boolean>(false);
+  const activeSponsorRawRef = useRef<SponsorBlockSegmentItem[]>([]);
+  const activeSponsorTimelineRef = useRef<TrackSponsorTimeline | null>(null);
+  const skippedSegmentIdsRef = useRef<Set<string>>(new Set());
+  const isMidSkippingRef = useRef<boolean>(false);
+  const midSkipRafRef = useRef<number | null>(null);
+  const isCrossfadingRef = useRef<boolean>(false);
+  const nextDeckSponsorRawRef = useRef<SponsorBlockSegmentItem[]>([]);
+  const nextDeckSponsorTimelineRef = useRef<TrackSponsorTimeline | null>(null);
+  const nextDeckPreSeekedRef = useRef<boolean>(false);
+  const nextDeckSponsorAbortRef = useRef<AbortController | null>(null);
   const isPlayingAdRef = useRef<boolean>(false);
   const currentAdRef = useRef<AudioAd | null>(null);
   const songsSinceLastAdRef = useRef<number>(songsSinceLastAd);
@@ -338,6 +351,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setStoredSponsorBlockEnabled(enabled);
       if (!enabled) {
         sponsorOutroAtRef.current = null;
+        activeSponsorRawRef.current = [];
+        activeSponsorTimelineRef.current = null;
+        nextDeckSponsorRawRef.current = [];
+        nextDeckSponsorTimelineRef.current = null;
+        skippedSegmentIdsRef.current.clear();
       }
     },
     [openUpgradeModal]
@@ -382,8 +400,26 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, []);
 
+  const cancelMidSkipRaf = useCallback(() => {
+    if (midSkipRafRef.current !== null) {
+      window.cancelAnimationFrame(midSkipRafRef.current);
+      midSkipRafRef.current = null;
+    }
+    isMidSkippingRef.current = false;
+  }, []);
+
   const applyDeckGain = useCallback((which: 'active' | 'next', level: number) => {
     const clamped = Math.max(0.0, Math.min(1, level));
+    const gainNode = which === 'active' ? gainNodeRef.current : nextGainNodeRef.current;
+    const ctx = audioCtxRef.current;
+    if (gainNode && ctx && ctx.state === 'running') {
+      try {
+        gainNode.gain.cancelScheduledValues(ctx.currentTime);
+        gainNode.gain.setValueAtTime(clamped, ctx.currentTime);
+      } catch {
+        // fallback below
+      }
+    }
     const el = which === 'active' ? audioRef.current : nextDeckRef.current;
     if (el && !iosVolumeLockedRef.current) {
       try {
@@ -403,6 +439,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const stopAndResetNextDeck = useCallback(() => {
     cancelFadeRaf();
+    isCrossfadingRef.current = false;
     nextDeckStartedRef.current = false;
     nextDeckVideoIdRef.current = null;
     nextDeckFadeDurationRef.current = 0;
@@ -410,11 +447,90 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     nextDeckTempoNudgeRef.current = 1;
     outroEnergyAvgRef.current = 0;
     outroEnergySamplesRef.current = 0;
+    nextDeckSponsorAbortRef.current?.abort();
+    nextDeckSponsorAbortRef.current = null;
+    nextDeckSponsorRawRef.current = [];
+    nextDeckSponsorTimelineRef.current = null;
+    nextDeckPreSeekedRef.current = false;
     if (nextDeckRef.current) {
       releaseInactiveAudioDeck(nextDeckRef.current);
       applyDeckGain('next', 0);
     }
   }, [applyDeckGain, cancelFadeRaf]);
+
+  /**
+   * 120ms micro-fade down -> seek past mid-track non-music segment -> 120ms micro-fade up
+   * Avoids harsh audio pop/stutter when skipping mid-track SponsorBlock segments.
+   */
+  const runMidSegmentMicroFade = useCallback(
+    (audio: HTMLAudioElement, targetTime: number) => {
+      cancelMidSkipRaf();
+      isMidSkippingRef.current = true;
+      const FADE_MS = 120;
+
+      // On iOS without running Web Audio GainNode, volume is hardware-locked — seek directly
+      const hasControllableGain =
+        !iosVolumeLockedRef.current ||
+        Boolean(gainNodeRef.current && audioCtxRef.current?.state === 'running');
+
+      if (!hasControllableGain) {
+        try {
+          audio.currentTime = targetTime;
+          savedTimeRef.current = targetTime;
+          setCurrentTime(targetTime);
+        } catch {
+          // ignore seek error
+        }
+        isMidSkippingRef.current = false;
+        return;
+      }
+
+      const fadeOutStart = performance.now();
+      const stepDown = (now: number) => {
+        if (!isMidSkippingRef.current || audioRef.current !== audio || isCrossfadingRef.current) {
+          isMidSkippingRef.current = false;
+          midSkipRafRef.current = null;
+          return;
+        }
+        const p = Math.min(1, (now - fadeOutStart) / FADE_MS);
+        applyDeckGain('active', Math.cos(p * Math.PI * 0.5));
+        if (p < 1) {
+          midSkipRafRef.current = window.requestAnimationFrame(stepDown);
+          return;
+        }
+
+        // At volume 0: perform the seek cleanly
+        try {
+          audio.currentTime = targetTime;
+          savedTimeRef.current = targetTime;
+          setCurrentTime(targetTime);
+        } catch {
+          // ignore seek error
+        }
+
+        const fadeInStart = performance.now();
+        const stepUp = (nowIn: number) => {
+          if (!isMidSkippingRef.current || audioRef.current !== audio || isCrossfadingRef.current) {
+            isMidSkippingRef.current = false;
+            midSkipRafRef.current = null;
+            return;
+          }
+          const pIn = Math.min(1, (nowIn - fadeInStart) / FADE_MS);
+          applyDeckGain('active', Math.sin(pIn * Math.PI * 0.5));
+          if (pIn < 1) {
+            midSkipRafRef.current = window.requestAnimationFrame(stepUp);
+          } else {
+            applyDeckGain('active', 1);
+            isMidSkippingRef.current = false;
+            midSkipRafRef.current = null;
+          }
+        };
+        midSkipRafRef.current = window.requestAnimationFrame(stepUp);
+      };
+      midSkipRafRef.current = window.requestAnimationFrame(stepDown);
+    },
+    [applyDeckGain, cancelMidSkipRaf]
+  );
 
   const setTransitionMode = useCallback(
     (mode: TransitionMode) => {
@@ -1031,8 +1147,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       finishHandledRef.current = false;
       shouldPlayRef.current = true;
+      cancelMidSkipRaf();
       sponsorOutroAtRef.current = null;
       sponsorIntroSkippedRef.current = resumeSeconds > 0;
+      activeSponsorRawRef.current = [];
+      activeSponsorTimelineRef.current = null;
+      skippedSegmentIdsRef.current.clear();
 
       if (!forceCacheBust && resumeSeconds <= 0) {
         errorGuardRef.current.reset();
@@ -1282,33 +1402,52 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               if (
                 playRequestIdRef.current !== reqId ||
                 sponsorController.signal.aborted ||
-                !sponsorBlockEnabledRef.current
+                !sponsorBlockEnabledRef.current ||
+                !canUseAutoMixRef.current
               ) {
                 return;
               }
-              if (sb.outroStartAt && sb.outroStartAt > 20) {
+              activeSponsorRawRef.current = sb.segments || [];
+              const curAudio = audioRef.current;
+              const rawAudioDur =
+                curAudio && Number.isFinite(curAudio.duration) && curAudio.duration > 0
+                  ? curAudio.duration
+                  : 0;
+              const knownDur =
+                authoritativeDurationRef.current > 1
+                  ? authoritativeDurationRef.current
+                  : rawAudioDur > 0
+                    ? rawAudioDur
+                    : track.duration || 0;
+              const timeline = computeSponsorTimeline(sb.segments, knownDur);
+              activeSponsorTimelineRef.current = timeline;
+
+              if (timeline.hasOutroCut && timeline.effectiveEnd > 15) {
+                sponsorOutroAtRef.current = timeline.effectiveEnd;
+              } else if (sb.outroStartAt && sb.outroStartAt > 20) {
                 sponsorOutroAtRef.current = sb.outroStartAt;
               }
+
+              const startSeekTo = timeline.effectiveStart > 0 ? timeline.effectiveStart : 0;
               if (
                 !sponsorIntroSkippedRef.current &&
-                sb.introSkipTo &&
-                sb.introSkipTo >= 4 &&
-                resumeSeconds <= 0
+                startSeekTo > 0 &&
+                resumeSeconds <= 0 &&
+                !isCrossfadingRef.current
               ) {
                 sponsorIntroSkippedRef.current = true;
-                const curAudio = audioRef.current;
                 if (curAudio && curAudio.readyState >= 1) {
-                  if (curAudio.currentTime < sb.introSkipTo - 1) {
+                  if (curAudio.currentTime < startSeekTo - 0.5) {
                     try {
-                      curAudio.currentTime = sb.introSkipTo;
-                      savedTimeRef.current = sb.introSkipTo;
-                      setCurrentTime(sb.introSkipTo);
+                      curAudio.currentTime = startSeekTo;
+                      savedTimeRef.current = startSeekTo;
+                      setCurrentTime(startSeekTo);
                     } catch {
-                      pendingSeekRef.current = sb.introSkipTo;
+                      pendingSeekRef.current = startSeekTo;
                     }
                   }
                 } else {
-                  pendingSeekRef.current = sb.introSkipTo;
+                  pendingSeekRef.current = startSeekTo;
                 }
               }
             })
@@ -2189,19 +2328,45 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           persistPlaybackSnapshot(true);
         }
 
-        // Guard against overshooting authoritative duration + Apple Music AutoMix / 1-12s Crossfade + SponsorBlock Outro
+        // Guard against overshooting authoritative duration + AutoMix/Crossfade synced to SponsorBlock effectiveStart/effectiveEnd
         const authDur = authoritativeDurationRef.current;
         const rawDur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
         const baseDur = authDur > 1 && (rawDur <= 0 || rawDur > authDur + 5) ? authDur : rawDur;
+        const isSponsorProActive = sponsorBlockEnabledRef.current && canUseAutoMixRef.current;
+        const activeTimeline = isSponsorProActive ? activeSponsorTimelineRef.current : null;
+
+        // 1. Mid-track SponsorBlock micro-fade skip (strictly disabled while crossfading!)
+        if (
+          isSponsorProActive &&
+          !isCrossfadingRef.current &&
+          !nextDeckStartedRef.current &&
+          !isMidSkippingRef.current &&
+          activeTimeline &&
+          activeTimeline.midSegments.length > 0
+        ) {
+          for (const seg of activeTimeline.midSegments) {
+            if (
+              t >= seg.start &&
+              t < seg.end - 0.5 &&
+              !skippedSegmentIdsRef.current.has(seg.id)
+            ) {
+              skippedSegmentIdsRef.current.add(seg.id);
+              runMidSegmentMicroFade(audio, seg.end);
+              return;
+            }
+          }
+        }
+
         const sbOutro =
-          sponsorBlockEnabledRef.current &&
-          canUseAutoMixRef.current &&
-          sponsorOutroAtRef.current !== null &&
-          sponsorOutroAtRef.current > 20 &&
-          (baseDur <= 0 || sponsorOutroAtRef.current < baseDur - 1.5)
-            ? sponsorOutroAtRef.current
-            : null;
-        const effectiveDur = sbOutro !== null ? sbOutro : baseDur;
+          isSponsorProActive && activeTimeline?.hasOutroCut && activeTimeline.effectiveEnd > 15
+            ? activeTimeline.effectiveEnd
+            : isSponsorProActive &&
+                sponsorOutroAtRef.current !== null &&
+                sponsorOutroAtRef.current > 20 &&
+                (baseDur <= 0 || sponsorOutroAtRef.current < baseDur - 1.5)
+              ? sponsorOutroAtRef.current
+              : null;
+        const effectiveEnd = sbOutro !== null ? sbOutro : baseDur;
         const mode = transitionModeRef.current;
         const cfSec = clampCrossfadeSeconds(crossfadeSecondsRef.current);
         const curIdx = indexRef.current;
@@ -2235,38 +2400,87 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           !nextTransitionIsAd &&
           repeatRef.current !== 'one' &&
           upcomingTrack &&
-          effectiveDur > 16
+          effectiveEnd > 16
         ) {
-          const remaining = effectiveDur - t;
+          const remaining = effectiveEnd - t;
 
-          // Step A: Preload nextDeck (or prefetch stream on iOS) when ~25s remaining
-          if (remaining <= 25 && remaining > 1.5 && nextDeckVideoIdRef.current !== upcomingTrack.videoID) {
+          // Step A: Pre-buffer & pre-seek Deck B (~12s before effectiveEnd) with stream + SponsorBlock effectiveStart
+          if (remaining <= 12.5 && remaining > 1.2 && nextDeckVideoIdRef.current !== upcomingTrack.videoID) {
             nextDeckVideoIdRef.current = upcomingTrack.videoID;
+            nextDeckPreSeekedRef.current = false;
+            nextDeckSponsorRawRef.current = [];
+            nextDeckSponsorTimelineRef.current = null;
+            nextDeckSponsorAbortRef.current?.abort();
+            const nextSbController = new AbortController();
+            nextDeckSponsorAbortRef.current = nextSbController;
+
             prefetchUpcomingQueueTracks(curQueue, curIdx!, audioQualityRef.current);
             if (!iosVolumeLockedRef.current && nextDeckRef.current) {
               const deck = nextDeckRef.current;
               const upcomingId = upcomingTrack.videoID;
+              const upcomingDur = upcomingTrack.duration || 0;
               const upcomingQuality = audioQualityRef.current;
               const upcomingKey = `${upcomingId}_${upcomingQuality}`;
-              const loadNextDeckSrc = (src: string, mode: 'direct' | 'proxy') => {
+
+              const applyNextPreSeekIfReady = () => {
+                if (nextDeckVideoIdRef.current !== upcomingId || nextDeckRef.current !== deck) return;
+                if (nextDeckStartedRef.current) return;
+                const rawSegs = nextDeckSponsorRawRef.current;
+                const deckDur =
+                  Number.isFinite(deck.duration) && deck.duration > 0 ? deck.duration : upcomingDur;
+                const computed = computeSponsorTimeline(rawSegs, deckDur);
+                nextDeckSponsorTimelineRef.current = computed;
+                const targetStart = isSponsorProActive ? computed.effectiveStart : 0;
+                if (deck.readyState >= 1) {
+                  try {
+                    if (Math.abs(deck.currentTime - targetStart) > 0.25) {
+                      deck.currentTime = targetStart;
+                    }
+                    nextDeckPreSeekedRef.current = true;
+                  } catch {
+                    // will retry on play
+                  }
+                }
+              };
+
+              const loadNextDeckSrc = (src: string, streamMode: 'direct' | 'proxy') => {
                 if (nextDeckVideoIdRef.current !== upcomingId || nextDeckRef.current !== deck) return;
                 try {
                   deck.pause();
                   applyDeckGain('next', 0);
-                  nextDeckModeRef.current = mode;
-                  // Keep standby deck on metadata until active track is playing stably
-                  deck.preload = !isBufferingRef.current && audio.readyState >= 3 ? 'auto' : 'metadata';
-                  if (mode === 'proxy' && !corsDisabledRef.current) {
+                  nextDeckModeRef.current = streamMode;
+                  deck.preload = 'auto';
+                  if (streamMode === 'proxy' && !corsDisabledRef.current) {
                     deck.crossOrigin = 'anonymous';
                   } else {
                     deck.removeAttribute('crossorigin');
                   }
+                  const onNextReady = () => {
+                    applyNextPreSeekIfReady();
+                  };
+                  deck.addEventListener('loadedmetadata', onNextReady, { once: true });
                   deck.src = src;
                   deck.load();
                 } catch {
                   // ignore preload errors
                 }
               };
+
+              // Parallel: fetch next track's SponsorBlock timeline (Pro-only) so Deck B is pre-seeked past intro
+              if (isSponsorProActive) {
+                fetchSponsorBlockSegments(upcomingId, nextSbController.signal)
+                  .then((sb) => {
+                    if (
+                      nextDeckVideoIdRef.current !== upcomingId ||
+                      nextSbController.signal.aborted
+                    ) {
+                      return;
+                    }
+                    nextDeckSponsorRawRef.current = sb.segments || [];
+                    applyNextPreSeekIfReady();
+                  })
+                  .catch(() => {});
+              }
 
               if (directFailedKeysRef.current.has(upcomingKey) || Boolean(mediaSourceRef.current)) {
                 loadNextDeckSrc(getAudioStreamProxyUrl(upcomingId, { quality: upcomingQuality }), 'proxy');
@@ -2294,7 +2508,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               return;
             }
           } else {
-            // Desktop / Android: Full 60fps Dual-Deck AutoMix (DJ smart outro + tempo nudge) or 1-12s Crossfade
+            // Desktop / Android: Full 60fps Dual-Deck AutoMix or Crossfade anchored to effectiveEnd
             let shouldStartBlend = false;
             let blendDuration = cfSec;
 
@@ -2322,28 +2536,30 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   blendDuration = Math.max(3, Math.min(7, remaining));
                 }
               }
-              const defaultAutoMixSec = effectiveDur > 210 ? 6 : effectiveDur > 120 ? 4.5 : 3;
+              const defaultAutoMixSec = effectiveEnd > 210 ? 6 : effectiveEnd > 120 ? 4.5 : 3;
               if (!shouldStartBlend && remaining <= defaultAutoMixSec) {
                 shouldStartBlend = true;
                 blendDuration = defaultAutoMixSec;
               }
             } else if (mode === 'crossfade') {
-              const safeCf = Math.min(cfSec, Math.max(1, effectiveDur - 6));
+              const safeCf = Math.min(cfSec, Math.max(1, effectiveEnd - 6));
               if (remaining <= safeCf) {
                 shouldStartBlend = true;
                 blendDuration = safeCf;
               }
             }
 
-            // Wait until nextDeck is buffered (readyState >= 3) so starting it never stutters
+            // Wait until Deck B is buffered (readyState >= 3) so starting it has 0ms stutter
             if (
               shouldStartBlend &&
               !nextDeckStartedRef.current &&
               nextDeckRef.current &&
               nextDeckRef.current.readyState >= 3
             ) {
+              cancelMidSkipRaf();
+              isCrossfadingRef.current = true;
               nextDeckStartedRef.current = true;
-              const fadeMs = Math.max(800, Math.min(blendDuration, Math.max(0.8, remaining - 0.15)) * 1000);
+              const fadeMs = Math.max(800, Math.min(blendDuration, Math.max(0.8, remaining - 0.1)) * 1000);
               nextDeckFadeDurationRef.current = fadeMs / 1000;
               nextDeckFadeStartAtRef.current = performance.now();
               const deck = nextDeckRef.current;
@@ -2354,15 +2570,22 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               const capturedAutoMix = mode === 'automix';
 
               try {
-                deck.currentTime = 0;
-                deck.volume = 0;
+                // Respect pre-seeked effectiveStart on Deck B instead of resetting to 0!
+                const targetStart =
+                  isSponsorProActive && nextDeckSponsorTimelineRef.current
+                    ? nextDeckSponsorTimelineRef.current.effectiveStart
+                    : 0;
+                if (!nextDeckPreSeekedRef.current && Math.abs(deck.currentTime - targetStart) > 0.35) {
+                  deck.currentTime = targetStart;
+                }
+                applyDeckGain('next', 0);
                 deck.playbackRate = rateRef.current * djNudge;
                 void deck.play().catch(() => {});
               } catch {
                 // fallback if deck play blocked
               }
 
-              // Smooth 60fps equal-power volume ramp via requestAnimationFrame (zero choppy 250ms steps!)
+              // Smooth 60fps equal-power volume ramp via requestAnimationFrame + GainNode/volume
               cancelFadeRaf();
               const runFadeFrame = (now: number) => {
                 if (!nextDeckStartedRef.current || !nextDeckRef.current || !audioRef.current) return;
@@ -2391,6 +2614,31 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                     gainNodeRef.current = nextGainNodeRef.current;
                     nextGainNodeRef.current = oldGain;
 
+                    // Transfer precomputed SponsorBlock timeline from Deck B -> Active Deck
+                    const promotedTrack = capturedQueue[nextIdx];
+                    const newDur =
+                      promotedTrack.duration > 0
+                        ? promotedTrack.duration
+                        : Number.isFinite(newDeck.duration) && newDeck.duration > 0
+                          ? newDeck.duration
+                          : 0;
+                    activeSponsorRawRef.current = nextDeckSponsorRawRef.current;
+                    const promotedTimeline =
+                      activeSponsorRawRef.current.length > 0
+                        ? computeSponsorTimeline(activeSponsorRawRef.current, newDur)
+                        : nextDeckSponsorTimelineRef.current;
+                    activeSponsorTimelineRef.current = promotedTimeline;
+                    sponsorOutroAtRef.current =
+                      promotedTimeline?.hasOutroCut && promotedTimeline.effectiveEnd > 15
+                        ? promotedTimeline.effectiveEnd
+                        : null;
+                    sponsorIntroSkippedRef.current = true;
+                    skippedSegmentIdsRef.current.clear();
+
+                    nextDeckSponsorRawRef.current = [];
+                    nextDeckSponsorTimelineRef.current = null;
+                    nextDeckPreSeekedRef.current = false;
+                    isCrossfadingRef.current = false;
                     nextDeckStartedRef.current = false;
                     nextDeckVideoIdRef.current = null;
                     nextDeckFadeDurationRef.current = 0;
@@ -2406,17 +2654,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                       newDeck.playbackRate = rateRef.current;
                     }
 
-                    const promotedTrack = capturedQueue[nextIdx];
                     indexRef.current = nextIdx;
                     setCurrentIndex(nextIdx);
                     savedTimeRef.current = newDeck.currentTime || 0;
                     setCurrentTime(savedTimeRef.current);
-                    const newDur =
-                      promotedTrack.duration > 0
-                        ? promotedTrack.duration
-                        : Number.isFinite(newDeck.duration) && newDeck.duration > 0
-                          ? newDeck.duration
-                          : 0;
                     authoritativeDurationRef.current =
                       promotedTrack.duration > 0 ? promotedTrack.duration : 0;
                     setDuration(newDur);
@@ -2443,7 +2684,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 nextDeckFadeRafRef.current = window.requestAnimationFrame(runFadeFrame);
               };
               nextDeckFadeRafRef.current = window.requestAnimationFrame(runFadeFrame);
-            } else if (!nextDeckStartedRef.current) {
+            } else if (!nextDeckStartedRef.current && !isMidSkippingRef.current) {
               applyDeckGain('active', 1);
             }
           }
@@ -2451,16 +2692,21 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           if (nextDeckStartedRef.current) {
             stopAndResetNextDeck();
           }
-          applyOutputGain(1);
+          if (!isMidSkippingRef.current) {
+            applyOutputGain(1);
+          }
         }
 
-        if (
-          ((authDur > 1 && t >= authDur - 0.35) || (sbOutro !== null && t >= sbOutro - 0.3)) &&
-          !audio.paused
-        ) {
-          stopAndResetNextDeck();
-          handleTrackFinish();
-          return;
+        // Never allow SponsorBlock outro cut to abort an active crossfade!
+        if (!isCrossfadingRef.current && !nextDeckStartedRef.current) {
+          if (
+            ((authDur > 1 && t >= authDur - 0.35) || (sbOutro !== null && t >= sbOutro - 0.3)) &&
+            !audio.paused
+          ) {
+            stopAndResetNextDeck();
+            handleTrackFinish();
+            return;
+          }
         }
       }
 
@@ -2468,6 +2714,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const authDur = authoritativeDurationRef.current;
         const resolved = authDur > 1 && audio.duration > authDur + 5 ? authDur : audio.duration;
         setDuration(resolved);
+        // Recompute SponsorBlock effectiveEnd with exact resolved audio duration
+        if (
+          sponsorBlockEnabledRef.current &&
+          canUseAutoMixRef.current &&
+          activeSponsorRawRef.current.length > 0
+        ) {
+          const recomputed = computeSponsorTimeline(activeSponsorRawRef.current, resolved);
+          activeSponsorTimelineRef.current = recomputed;
+          if (recomputed.hasOutroCut && recomputed.effectiveEnd > 15) {
+            sponsorOutroAtRef.current = recomputed.effectiveEnd;
+          }
+        }
         syncMediaSessionPosition(audio.currentTime, resolved, rateRef.current);
       }
     };
@@ -2496,6 +2754,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const authDur = authoritativeDurationRef.current;
         const resolved = authDur > 1 && audio.duration > authDur + 5 ? authDur : audio.duration;
         setDuration(resolved);
+        // Recompute SponsorBlock effectiveEnd with exact resolved audio duration
+        if (
+          sponsorBlockEnabledRef.current &&
+          canUseAutoMixRef.current &&
+          activeSponsorRawRef.current.length > 0
+        ) {
+          const recomputed = computeSponsorTimeline(activeSponsorRawRef.current, resolved);
+          activeSponsorTimelineRef.current = recomputed;
+          if (recomputed.hasOutroCut && recomputed.effectiveEnd > 15) {
+            sponsorOutroAtRef.current = recomputed.effectiveEnd;
+          }
+        }
         syncMediaSessionPosition(
           audio.currentTime,
           resolved,
