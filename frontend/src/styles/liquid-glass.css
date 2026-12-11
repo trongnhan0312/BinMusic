@@ -190,19 +190,8 @@ html, body, #root { background: var(--bg); }
   background: linear-gradient(90deg, #18b886, #9fffd2);
 }
 
-.home-glass-header { flex-wrap: wrap; }
 .home-heading { display: flex; gap: 10px; align-items: center; min-width: 0; }
 .home-heading img { width: 32px; height: 32px; border-radius: 10px; }
-.home-filter-rail {
-  display: flex;
-  flex: 1 0 100%;
-  gap: 6px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding: 2px 0 3px;
-  scroll-snap-type: x proximity;
-}
-.home-filter-rail .filter-chip { flex: 0 0 auto; scroll-snap-align: start; min-height: 36px; }
 .home-spotlight {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(94px, 32%);
@@ -411,7 +400,8 @@ html, body, #root { background: var(--bg); }
 .quick-picks-grid {
   margin-inline: 0;
   padding-inline: 0;
-  grid-auto-columns: minmax(245px, min(76vw, 350px));
+  grid-template-rows: repeat(2, auto);
+  grid-auto-columns: minmax(220px, min(70vw, 330px));
 }
 .fp-tabs {
   display: flex;

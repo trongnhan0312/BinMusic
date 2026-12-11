@@ -17,18 +17,15 @@ import {
   fetchHomeFeed,
   fetchRemotePlaylistTracks,
   getCachedHomeFeed,
-  getPickedSearchItems,
   invalidateClientHomeCache,
   prefetchBatchDirectStreams,
   prefetchTrackStreams,
 } from '../services/api';
 import {
-  HomeFilterMode,
   HomeSection,
   RemotePlaylist,
   Track,
 } from '../types/music';
-import { getStoredRecentPlayedIds } from '../utils/listeningHistory';
 import { formatTime, getThumbnailFallback } from '../utils/time';
 
 interface HomePageProps {
@@ -45,13 +42,6 @@ interface HomePageProps {
 
 const FEATURED_SECTION_ID = 'binmusic-curated-collections';
 
-const homeFilters: Array<{ id: HomeFilterMode; text: string }> = [
-  { id: 'all', text: 'Tất cả' },
-  { id: 'recommended', text: 'Đề xuất cho bạn' },
-  { id: 'mix', text: 'Mix cá nhân' },
-  { id: 'recent', text: 'Nghe gần đây' },
-];
-
 export const HomePage: React.FC<HomePageProps> = React.memo(({
   authRevision,
   homeRefreshRevision,
@@ -66,7 +56,6 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
   const { currentTrack, playSingleTrackWithRadio, playPlaylist } = usePlayer();
 
   const feedMode = 'music' as const;
-  const [filterMode, setFilterMode] = useState<HomeFilterMode>('all');
   const [sections, setSections] = useState<HomeSection[]>(
     () => getCachedHomeFeed('music')?.sections ?? []
   );
@@ -89,6 +78,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
   const pageRef = useRef<HTMLDivElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const feedRevision = useRef(0);
+  const loadingMoreRef = useRef(false);
   const loadInitial = useCallback(
     async (showLoader = true, forceRefresh = false) => {
       const revision = ++feedRevision.current;
@@ -161,7 +151,8 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
   }, [feedMode, loadInitial, authRevision, homeRefreshRevision]);
 
   const loadMore = useCallback(async () => {
-    if (isLoading || isLoadingMore || !continuationToken) return;
+    if (isLoading || loadingMoreRef.current || !continuationToken) return;
+    loadingMoreRef.current = true;
     setIsLoadingMore(true);
     const revision = feedRevision.current;
     try {
@@ -195,9 +186,17 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
     } catch {
       if (revision === feedRevision.current) setContinuationToken(null);
     } finally {
+      loadingMoreRef.current = false;
       setIsLoadingMore(false);
     }
-  }, [continuationToken, feedMode, isLoading, isLoadingMore]);
+  }, [continuationToken, feedMode, isLoading]);
+
+  const handleShelfScroll = (event: React.UIEvent<HTMLDivElement>) => {
+    const shelf = event.currentTarget;
+    if (shelf.scrollLeft > 0 && shelf.scrollWidth - shelf.scrollLeft - shelf.clientWidth <= 160) {
+      void loadMore();
+    }
+  };
 
   useEffect(() => {
     const el = sentinelRef.current;
@@ -215,23 +214,6 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
   }, [loadMore]);
 
   const displayedSections = useMemo(() => {
-    if (filterMode === 'recent') {
-      const history = new Map<string, Track>(getPickedSearchItems().map((item) => [item.videoId, {
-        videoID: item.videoId, title: item.title, channelName: item.artist,
-        thumbnailURL: item.thumbnail, duration: item.duration,
-      }]));
-      for (const section of sections) {
-        for (const item of section.items) {
-          if (item.kind === 'track') history.set(item.track.videoID, item.track);
-        }
-      }
-      if (currentTrack) history.set(currentTrack.videoID, currentTrack);
-      const items = getStoredRecentPlayedIds().flatMap((id) => {
-        const track = history.get(id);
-        return track ? [{ kind: 'track' as const, id, track }] : [];
-      });
-      return items.length ? [{ id: 'recently-played', title: 'Nghe gần đây', items }] : [];
-    }
     const chartRe =
       /(?:\btop\s*(?:10|20|25|40|50|100)\b|\bglobal\s*charts?\b|\bbảng\s*xếp\s*hạng\b|\bvideo\s*nhạc\s*hàng\s*đầu\b|\btop\s*music\s*videos?\b)/i;
 
@@ -251,14 +233,12 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
     const seenVideoIds = new Set<string>();
     const seenTitles = new Set<string>();
     const deduped = sections
-      .filter((section) => section.id !== FEATURED_SECTION_ID && (filterMode !== 'recommended' ||
-        /personalized|recommend|oauth-liked/.test(section.id) || /đề xuất|gợi ý/i.test(section.title)))
+      .filter((section) => section.id !== FEATURED_SECTION_ID)
       .map((sec) => {
         const title = sec.title.trim().toLocaleLowerCase('vi');
         if (seenTitles.has(title)) return { ...sec, items: [] };
         seenTitles.add(title);
         const filteredItems = sec.items.filter((it) => {
-          if (filterMode === 'mix' && (it.kind !== 'playlist' || !it.playlist.isMix)) return false;
           if (it.kind === 'track') {
             if (seenVideoIds.has(it.track.videoID)) return false;
             seenVideoIds.add(it.track.videoID);
@@ -285,9 +265,9 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
       .filter((sec) => sec.items.length > 0);
 
     return deduped;
-  }, [filterMode, sections, collections, currentTrack]);
+  }, [sections, collections]);
 
-  const spotlight = filterMode === 'all' && !isLoading
+  const spotlight = !isLoading
     ? (displayedSections.find((section) => section.id === 'personalized-music-primary') ?? displayedSections[0])
       ?.items.find((item) => item.kind === 'track') : undefined;
   const spotlightTrack = spotlight?.kind === 'track' ? spotlight.track : null;
@@ -295,7 +275,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
     ...section,
     items: section.items.filter((item) => item.kind !== 'track' || item.track.videoID !== spotlightTrack.videoID),
   })).filter((section) => section.items.length) : displayedSections;
-  const showCollections = filterMode === 'all' && collections.length > 0;
+  const showCollections = collections.length > 0;
 
   const handleQuickPlayPlaylist = async (e: React.MouseEvent, playlist: RemotePlaylist) => {
     e.stopPropagation();
@@ -321,7 +301,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
 
   return (
     <div ref={pageRef} className="page-container">
-      <header className="page-top-header home-glass-header lg-surface-floating">
+      <header className="page-top-header lg-surface-floating">
         <div className="home-heading">
           <img src="/icons/icon-192.png" width="32" height="32" alt="BinMusic" />
           <h1>Trang chủ</h1>
@@ -333,19 +313,6 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
             aria-label={youtubeAccountName ? `Đã kết nối YouTube: ${youtubeAccountName}` : 'Đã kết nối YouTube'}
           />
         )}
-        <div className="home-filter-rail" role="group" aria-label="Lọc Trang chủ">
-          {homeFilters.map(({ id, text }) => (
-            <button
-              key={id}
-              type="button"
-              aria-pressed={filterMode === id}
-              className={`filter-chip${filterMode === id ? ' lg-pill-active' : ''}`}
-              onClick={() => setFilterMode(id)}
-            >
-              {text}
-            </button>
-          ))}
-        </div>
       </header>
 
       {spotlightTrack && (
@@ -418,16 +385,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
       ) : displayedSections.length === 0 && !showCollections ? (
         <div className="center-state">
           <ListMusic size={36} className="muted-icon" />
-          <h3>
-            {filterMode === 'recent' ? 'Chưa có bài nghe gần đây'
-              : filterMode === 'mix' ? 'Chưa có Mix cá nhân'
-              : 'Chưa có nội dung đề xuất'}
-          </h3>
-          {filterMode !== 'all' && (
-            <button type="button" className="pill-accent" onClick={() => setFilterMode('all')}>
-              Xem tất cả
-            </button>
-          )}
+          <h3>Chưa có nội dung đề xuất</h3>
         </div>
       ) : (
         <div className="home-sections">
@@ -509,7 +467,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                   </div>
 
                   {isQuickPicksGrid ? (
-                    <div className="quick-picks-grid">
+                    <div className="quick-picks-grid" onScroll={handleShelfScroll}>
                       {sectionTracks.map((tr, trackIdx) => {
                         const isCurrent = currentTrack?.videoID === tr.videoID;
                         return (
@@ -558,7 +516,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                       })}
                     </div>
                   ) : (
-                    <div className="shelf-scroll">
+                    <div className="shelf-scroll" onScroll={handleShelfScroll}>
                   {section.items.map((item) => {
                     const useWideCard =
                       section.id.startsWith('video-') ||

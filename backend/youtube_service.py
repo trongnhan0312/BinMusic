@@ -2710,12 +2710,25 @@ async def fetch_account_music_home(token: str, identity: str, refresh: bool = Fa
         except (httpx.HTTPError, ValueError):
             continue
         if page.get("personalized") and page.get("sections"):
+            sections = page["sections"]
             next_cursor = page.get("continuationToken")
-            if next_cursor and next_cursor != cursor:
+            video_ids = {
+                item["track"]["videoID"]
+                for section in sections for item in section["items"] if item["kind"] == "track"
+            }
+            if next_cursor and next_cursor != continuation and len(video_ids) < 30:
+                try:
+                    more = await fetch_home_page(mode="music", continuation=next_cursor, oauth_token=token)
+                    if more.get("personalized") and more.get("sections"):
+                        sections = _merge_sections(sections, more["sections"])
+                        next_cursor = more.get("continuationToken")
+                except (httpx.HTTPError, ValueError):
+                    pass
+            if next_cursor and next_cursor != cursor and next_cursor != continuation:
                 _music_home_cursors.set(identity, next_cursor, HOME_CACHE_TTL)
-            elif cursor:
+            else:
                 _music_home_cursors.delete(identity)
-            return page["sections"], bool(continuation)
+            return sections, bool(continuation)
     return [], False
 
 
@@ -2801,14 +2814,14 @@ def compose_account_music_home(
         tracks = tracks[offset:] + tracks[:offset]
         shelves = [{
             "id": "personalized-music-primary", "title": "Đề xuất cho bạn",
-            "items": [_make_track_item(track) for track in tracks[:20]],
+            "items": [_make_track_item(track) for track in tracks[:30]],
         }]
-        if len(tracks) > 20:
+        if len(tracks) > 30:
             shelves.append({
                 "id": "personalized-music-secondary", "title": "Gợi ý theo gu nghe",
-                "items": [_make_track_item(track) for track in tracks[20:40]],
+                "items": [_make_track_item(track) for track in tracks[30:60]],
             })
-        return [*shelves, *remaining], tracks[:40]
+        return [*shelves, *remaining], tracks[:60]
     return remaining, []
 
 
