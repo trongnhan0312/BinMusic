@@ -698,7 +698,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
       }}
     >
       <div className="full-player-bg" aria-hidden="true">
-        <AmbientGlass identity={currentTrack.videoID} artwork={activeSmallCoverUrl} active={!isClosing && isPlaying} />
+        <AmbientGlass playerPalette={artworkPalette} active={!isClosing && isPlaying} />
         <div className="full-player-bg-scrim" />
       </div>
 
@@ -813,7 +813,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
               </div>
             </div>
 
-            <div className="fp-page fp-page-lyrics">
+            <div className="fp-page fp-page-lyrics" inert={centerPage !== 1}>
               <FullPlayerLyricsSection
                 track={currentTrack}
                 isPlaying={isPlaying}
@@ -825,23 +825,21 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             </div>
           </div>
 
-          <div className="fp-tabs" role="group" aria-label="Nội dung trình phát">
+          <div className="fp-page-dots" role="group" aria-label="Nội dung trình phát">
             <button
               type="button"
+              aria-label="Ảnh bìa"
               aria-pressed={centerPage === 0}
-              className={`fp-tab${centerPage === 0 ? ' lg-pill-active' : ''}`}
+              className="fp-page-dot"
               onClick={() => goToPage(0)}
-            >
-              Ảnh bìa
-            </button>
+            />
             <button
               type="button"
+              aria-label="Lời bài hát"
               aria-pressed={centerPage === 1}
-              className={`fp-tab${centerPage === 1 ? ' lg-pill-active' : ''}`}
+              className="fp-page-dot"
               onClick={() => goToPage(1)}
-            >
-              Lời bài hát
-            </button>
+            />
           </div>
         </div>
 

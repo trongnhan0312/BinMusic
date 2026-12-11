@@ -98,6 +98,15 @@ body {
   overflow: hidden;
 }
 
+html, body, #root {
+  position: relative;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
+  overflow-x: clip;
+  overscroll-behavior-x: none;
+}
+
 /* iOS 27 Optical Liquid Glass reusable surfaces */
 .lg-surface,
 .liquid-glass {
@@ -220,19 +229,17 @@ button:disabled {
 
 .app-main {
   overscroll-behavior-y: contain;
+  overscroll-behavior-x: none;
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  padding-bottom: calc(74px + max(10px, env(safe-area-inset-bottom, 0px)));
-}
-
-.app-main.has-mini {
-  padding-bottom: calc(146px + max(10px, env(safe-area-inset-bottom, 0px)));
 }
 
 .page-container {
-  padding: calc(10px + var(--safe-top)) 16px 24px;
+  padding: calc(env(safe-area-inset-top, 0px) + 8px) 16px 24px;
 }
 
 /* Native Pull-to-Refresh indicator */
@@ -385,6 +392,16 @@ button:disabled {
   box-shadow: var(--lg-active-shadow);
 }
 
+.settings-quality-control {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.settings-quality-control .segmented-btn {
+  min-height: 44px;
+  padding-inline: 4px;
+}
+
 /* Guest Banner */
 .guest-banner {
   display: flex;
@@ -429,8 +446,6 @@ button:disabled {
   gap: 14px;
   overflow-x: auto;
   scrollbar-width: none;
-  margin: 0 -16px;
-  padding: 0 16px;
 }
 
 .shelf-scroll::-webkit-scrollbar {
@@ -438,7 +453,6 @@ button:disabled {
 }
 
 .home-card {
-  width: 156px;
   flex-shrink: 0;
   cursor: pointer;
   transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
@@ -448,14 +462,10 @@ button:disabled {
   transform: scale(0.96);
 }
 
-.home-card.is-wide {
-  width: 216px;
-}
-
 .home-card-art-wrap {
   position: relative;
-  width: 156px;
-  height: 156px;
+  width: 100%;
+  aspect-ratio: 1;
   border-radius: 14px;
   overflow: hidden;
   background: var(--lg-surface-bg);
@@ -465,8 +475,7 @@ button:disabled {
 }
 
 .home-card.is-wide .home-card-art-wrap {
-  width: 216px;
-  height: 122px;
+  aspect-ratio: 16 / 9;
 }
 
 .home-card-art-wrap.is-playlist {
@@ -697,6 +706,7 @@ button:disabled {
 
 .search-input-wrap {
   flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -709,6 +719,7 @@ button:disabled {
 
 .search-input {
   flex: 1;
+  min-width: 0;
   background: transparent;
   border: none;
   outline: none;
@@ -786,14 +797,18 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
 .track-row {
   display: flex;
   align-items: center;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   gap: 12px;
   padding: 8px 6px;
-  margin: 0 -6px;
   border-radius: 12px;
   cursor: pointer;
   transition: background 0.16s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
@@ -805,8 +820,8 @@ button:disabled {
 }
 
 .track-thumb {
-  width: 50px;
-  height: 50px;
+  width: 48px;
+  height: 48px;
   border-radius: 6px;
   object-fit: cover;
   flex-shrink: 0;
@@ -843,6 +858,15 @@ button:disabled {
   font-size: 12px;
   color: var(--text-secondary);
   margin-top: 3px;
+}
+
+.track-subtitle .truncate {
+  min-width: 0;
+}
+
+.track-playing-icon,
+.track-row > button {
+  flex-shrink: 0;
 }
 
 .track-playing-icon {
@@ -1568,7 +1592,8 @@ button:disabled {
   min-height: 0;
   display: flex;
   overflow-x: auto;
-  overflow-y: visible;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
   scroll-snap-type: x mandatory;
   scrollbar-width: none;
 }
@@ -4006,8 +4031,7 @@ button:disabled {
 }
 
 .collection-card {
-  flex: 0 0 152px;
-  width: 152px;
+  flex-shrink: 0;
   scroll-snap-align: start;
   cursor: pointer;
   display: flex;
@@ -4440,13 +4464,8 @@ button:disabled {
   align-items: flex-end;
   justify-content: center;
   overflow: hidden;
-  padding-top: env(safe-area-inset-top, 0px);
   transition: height 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
   pointer-events: none;
-}
-
-.global-ptr-wrap.is-refreshing {
-  padding-bottom: 6px;
 }
 
 .global-ptr-pill {

@@ -451,7 +451,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <div className="settings-modern-card">
               <div className="settings-card-pad">
                 <div className="settings-inline-head">Chất lượng phát</div>
-                <div className="segmented-control" role="group" aria-label="Chất lượng phát">
+                <div className="segmented-control settings-quality-control" role="group" aria-label="Chất lượng phát">
                   {([{ value: 'auto', title: 'Tự động' }, { value: 'saver', title: 'Saver' }, { value: 'high', title: 'High' }] as const)
                     .map(({ value, title }) => (
                       <button

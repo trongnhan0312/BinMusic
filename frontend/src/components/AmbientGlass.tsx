@@ -1,5 +1,5 @@
 import { useEffect, useState, type CSSProperties } from 'react';
-import { extractArtworkColors, getFallbackArtworkPalette } from '../utils/color';
+import { extractArtworkColors, getCachedArtworkPalette, getFallbackArtworkPalette, type ArtworkColorPalette } from '../utils/color';
 
 type AmbientPalette = { primary: string; secondary: string };
 const emerald: AmbientPalette = { primary: '17 156 105', secondary: '22 88 98' };
@@ -9,11 +9,12 @@ function blend(colors: [number, number, number], base: number[]): string {
 }
 
 export function AmbientGlass({
-  artwork, identity, active = true,
+  artwork, identity, active = true, playerPalette,
 }: {
   artwork?: string;
   identity?: string;
   active?: boolean;
+  playerPalette?: ArtworkColorPalette;
 }) {
   const [mesh, setMesh] = useState({ layers: [emerald, emerald], visible: 0 });
 
@@ -30,21 +31,26 @@ export function AmbientGlass({
         return { layers, visible };
       });
     };
-    if (!artwork || !identity) {
+    if (playerPalette) {
+      show({
+        primary: playerPalette.primary.join(' '),
+        secondary: playerPalette.secondary.join(' '),
+      });
+    } else if (!artwork || !identity) {
       show(emerald);
     } else {
       const update = (palette: ReturnType<typeof getFallbackArtworkPalette>) => show({
         primary: blend(palette.primary, [17, 156, 105]),
         secondary: blend(palette.secondary, [22, 88, 98]),
       });
-      update(getFallbackArtworkPalette(identity));
+      update(getCachedArtworkPalette(identity) ?? getFallbackArtworkPalette(identity));
       void extractArtworkColors(artwork, identity).then(update, () => {});
     }
     return () => { cancelled = true; };
-  }, [artwork, identity]);
+  }, [artwork, identity, playerPalette]);
 
   return (
-    <div className={`lg-ambient${active ? '' : ' is-quiet'}`} aria-hidden="true">
+    <div className={`lg-ambient${playerPalette ? ' lg-ambient-player' : ''}${active ? '' : ' is-quiet'}`} aria-hidden="true">
       {mesh.layers.map((palette, index) => (
         <div
           key={index}

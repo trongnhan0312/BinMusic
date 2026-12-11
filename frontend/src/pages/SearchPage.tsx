@@ -700,7 +700,8 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
                 {artists.map((artist) => (
                   <button key={artist} type="button" className="filter-chip lg-card-scroll"
                     onClick={() => void performSearch(undefined, artist)}>
-                    <UserRound size={15} aria-hidden="true" /> {artist}
+                    <UserRound size={15} aria-hidden="true" />
+                    <span className="truncate">{artist}</span>
                   </button>
                 ))}
               </div>
@@ -713,7 +714,8 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
                 {matchingCollections.map((collection) => (
                   <button key={collection.id} type="button" className="filter-chip lg-card-scroll"
                     onClick={() => onOpenRemotePlaylist(collection)}>
-                    <Disc3 size={15} aria-hidden="true" /> {collection.title}
+                    <Disc3 size={15} aria-hidden="true" />
+                    <span className="truncate">{collection.title}</span>
                   </button>
                 ))}
               </div>
