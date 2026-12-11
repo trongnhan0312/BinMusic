@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, Pause, Play, SkipForward, Trash2 } from 'lucide-react';
 import { usePlayer, usePlayerProgress } from '../context/PlayerContext';
 import { getThumbnailFallback } from '../utils/time';
+import { MarqueeTitle } from './MarqueeTitle';
 
 interface MiniPlayerBarProps {
   onOpenFullPlayer: () => void;
@@ -22,34 +23,6 @@ const MiniProgressBar: React.FC<{ fallbackDuration: number }> = React.memo(({ fa
     </div>
   );
 });
-
-function MiniTitle({ title }: { title: string }) {
-  const viewportRef = useRef<HTMLSpanElement>(null);
-  const textRef = useRef<HTMLSpanElement>(null);
-  const [overflow, setOverflow] = useState(false);
-
-  useEffect(() => {
-    const viewport = viewportRef.current;
-    const text = textRef.current;
-    if (!viewport || !text) return;
-    const measure = () => setOverflow(text.scrollWidth > viewport.clientWidth + 1);
-    measure();
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(viewport);
-    observer.observe(text);
-    return () => observer.disconnect();
-  }, [title]);
-
-  return (
-    <span ref={viewportRef} className={`mini-player-title${overflow ? ' is-overflowing' : ''}`}>
-      <span className="mini-title-belt">
-        <span ref={textRef}>{title}</span>
-        {overflow && <span aria-hidden="true">{title}</span>}
-      </span>
-    </span>
-  );
-}
 
 export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenFullPlayer }) => {
   const {
@@ -268,7 +241,7 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
           >
             <img src={displayCover} alt="" className="mini-player-thumb" decoding="async" />
             <span className="mini-player-info">
-              <MiniTitle title={displayTitle} />
+              <MarqueeTitle title={displayTitle} className="mini-player-title" />
               <span className="mini-player-artist">{displayArtist}</span>
             </span>
           </button>

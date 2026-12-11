@@ -1620,7 +1620,7 @@ button:disabled {
 }
 
 .fp-page-art {
-  --cover-size: min(44vw, 31dvh, 206px);
+  --cover-size: min(68vw, 37dvh, 356px);
   container-type: size;
   position: relative;
   display: flex;
@@ -1631,7 +1631,7 @@ button:disabled {
 
 @supports (width: 1cqmin) {
   .fp-page-art {
-    --cover-size: clamp(118px, 46cqmin, 206px);
+    --cover-size: min(68cqi, 80cqb, 356px);
   }
 }
 
@@ -1675,7 +1675,7 @@ button:disabled {
   width: 90%;
   height: 90%;
   z-index: 1;
-  transform: translateX(6%);
+  transform: translateX(19%);
   transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1);
   pointer-events: none;
 }
@@ -1906,23 +1906,17 @@ button:disabled {
 
 /* Track Info & Seek Bar */
 .fp-track-info {
+  min-width: 0;
   text-align: center;
 }
 
 .fp-track-title {
   margin: 0 0 4px;
-  font-size: clamp(17px, 4.4vw, 20px);
+  font-size: clamp(16px, 4.2vw, 20px);
+  line-height: 1.25;
   font-weight: 700;
   color: #ffffff;
   text-shadow: 0 1px 10px rgba(0, 0, 0, 0.48);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.fp-track-title.is-compact {
-  -webkit-line-clamp: 1;
 }
 
 .fp-track-artist {
@@ -2002,8 +1996,8 @@ button:disabled {
 }
 
 .fp-transport-btn {
-  width: 48px;
-  height: 48px;
+  width: 44px;
+  height: 44px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2016,14 +2010,14 @@ button:disabled {
 
 .fp-skip15-num {
   position: absolute;
-  font-size: 8.5px;
+  font-size: 7px;
   font-weight: 800;
   margin-top: 2px;
 }
 
 .fp-play-circle {
-  width: clamp(56px, 7.8dvh, 64px);
-  height: clamp(56px, 7.8dvh, 64px);
+  width: 48px;
+  height: 48px;
   border-radius: 50%;
   background: var(--accent);
   color: var(--on-accent);

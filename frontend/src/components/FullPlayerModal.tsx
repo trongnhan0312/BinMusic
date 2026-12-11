@@ -35,6 +35,7 @@ import {
 import { formatTime, getThumbnailFallback } from '../utils/time';
 import { LyricsView } from './LyricsView';
 import { AmbientGlass } from './AmbientGlass';
+import { MarqueeTitle } from './MarqueeTitle';
 
 interface FullPlayerModalProps {
   isOpen: boolean;
@@ -465,9 +466,9 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
           const artHalfW =
             (vinylWrapperRef.current ? vinylWrapperRef.current.offsetWidth * 0.5 : (minDim * 0.31) / dpr) *
             dpr;
-          const innerR = Math.min(minDim * 0.355, Math.max(minDim * 0.315, artHalfW + 8 * dpr));
+          const innerR = Math.min(minDim * 0.42, Math.max(minDim * 0.315, artHalfW + 8 * dpr));
           const maxOuterR = minDim * 0.48;
-          const maxBarLen = Math.max(16 * dpr, Math.min(minDim * 0.145, maxOuterR - innerR));
+          const maxBarLen = Math.min(minDim * 0.145, maxOuterR - innerR);
           const barWidth = Math.max(2.2, Math.min(3.4, (minDim / dpr) * 0.0088)) * dpr;
 
           // 1. Expanding Bass Shockwave Rings (kept strictly within canvas bounds so never clipped)
@@ -862,8 +863,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
               </button>
             </div>
           )}
-          <h2 className={`fp-track-title ${centerPage === 1 ? 'is-compact' : ''}`}>
-            {activeTitle}
+          <h2 className="fp-track-title">
+            <MarqueeTitle title={activeTitle} />
           </h2>
           <p className="fp-track-artist">{activeArtist}</p>
         </div>
@@ -884,7 +885,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             disabled={isPlayingAd}
             aria-label="Bài trước"
           >
-            <SkipBack size={26} fill="currentColor" />
+            <SkipBack size={20} fill="currentColor" />
           </button>
 
           <button
@@ -894,7 +895,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             disabled={isPlayingAd || effDuration <= 0}
             aria-label="Lùi 15 giây"
           >
-            <RotateCcw size={22} />
+            <RotateCcw size={19} />
             <span className="fp-skip15-num">15</span>
           </button>
 
@@ -905,11 +906,11 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             aria-label={isPlayingAd ? (isPlaying ? 'Tạm dừng quảng cáo' : 'Tiếp tục quảng cáo') : isPlaying ? 'Tạm dừng' : 'Phát'}
           >
             {isLoading || isBuffering ? (
-              <Loader2 size={28} className="spin" />
+              <Loader2 size={22} className="spin" />
             ) : isPlaying ? (
-              <Pause size={28} fill="currentColor" />
+              <Pause size={22} fill="currentColor" />
             ) : (
-              <Play size={28} fill="currentColor" style={{ marginLeft: 3 }} />
+              <Play size={22} fill="currentColor" style={{ marginLeft: 2 }} />
             )}
           </button>
 
@@ -920,7 +921,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             disabled={isPlayingAd || effDuration <= 0}
             aria-label="Tua tới 15 giây"
           >
-            <RotateCw size={22} />
+            <RotateCw size={19} />
             <span className="fp-skip15-num">15</span>
           </button>
 
@@ -931,7 +932,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             disabled={isPlayingAd}
             aria-label="Bài tiếp theo"
           >
-            <SkipForward size={26} fill="currentColor" />
+            <SkipForward size={20} fill="currentColor" />
           </button>
         </div>
 
