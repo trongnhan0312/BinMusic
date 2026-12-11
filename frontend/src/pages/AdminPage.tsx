@@ -8,6 +8,7 @@ import {
   Loader2,
   Lock,
   LogOut,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -205,17 +206,29 @@ export const AdminPage: React.FC = () => {
       plan?: 'FREE' | 'PRO_MONTHLY' | 'PRO_YEARLY';
       extend_days?: number;
       is_blocked?: boolean;
+      device_name?: string;
     },
     successMsg: string
   ) => {
     try {
       const updated = await adminUpdateDevice(token, deviceId, payload);
       setDevices((prev) => prev.map((d) => (d.deviceId === deviceId ? updated : d)));
-      const st = await adminFetchStats(token);
+      const [st, refreshedDevices] = await Promise.all([
+        adminFetchStats(token),
+        adminFetchDevices(token, deviceQuery),
+      ]);
       setStats(st);
+      setDevices(refreshedDevices);
       showToast(successMsg);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Cập nhật thiết bị thất bại');
+    }
+  };
+
+  const handleRenameDevice = (device: AdminDeviceRecord) => {
+    const name = window.prompt('Tên thiết bị (để trống để dùng tên tự động)', device.customDeviceName ?? '');
+    if (name !== null) {
+      void handleUpdateDevice(device.deviceId, { device_name: name.trim().slice(0, 120) }, 'Đã lưu tên thiết bị');
     }
   };
 
@@ -766,6 +779,10 @@ export const AdminPage: React.FC = () => {
                           title={online ? 'Đang Online' : 'Offline'}
                         />
                         <strong className="admin-device-model-name">{modelLabel}</strong>
+                        <button type="button" className="icon-hit-btn-sm" aria-label={`Đổi tên ${modelLabel}`}
+                          onClick={() => handleRenameDevice(dev)}>
+                          <Pencil size={14} />
+                        </button>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 2 }}>
                         <code className="admin-mono admin-sub">{dev.deviceId.slice(0, 14)}...</code>
@@ -855,7 +872,7 @@ export const AdminPage: React.FC = () => {
                         >
                           Gán Key
                         </button>
-                        {dev.isPro && (
+                        {(dev.isPro || dev.userEmail || dev.user_email) && (
                           <button
                             type="button"
                             className="admin-mini-btn"

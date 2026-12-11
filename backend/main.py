@@ -37,6 +37,7 @@ try:
     from backend.services.licensing import (
         get_admin_access_token,
         licensing_store,
+        normalize_email,
         sanitize_device_id,
         verify_webhook_auth,
     )
@@ -94,6 +95,7 @@ except ImportError:
     from services.licensing import (
         get_admin_access_token,
         licensing_store,
+        normalize_email,
         sanitize_device_id,
         verify_webhook_auth,
     )
@@ -231,6 +233,7 @@ class LicenseActivatePayload(BaseModel):
 class DeviceHeartbeatPayload(BaseModel):
     device_id: Optional[str] = None
     device_model: Optional[str] = None
+    device_hardware: Optional[str] = None
     is_playing: bool = False
     current_track: Optional[str] = None
 
@@ -241,7 +244,12 @@ class CreateOrderPayload(BaseModel):
     user_email: Optional[str] = None
 
 
+class DeviceNamePayload(BaseModel):
+    name: str = Field(max_length=120)
+
+
 class AdminUpdateDevicePayload(BaseModel):
+    device_name: Optional[str] = Field(None, max_length=120)
     plan: Optional[str] = None
     extend_days: Optional[int] = None
     is_blocked: Optional[bool] = None
@@ -631,11 +639,18 @@ def google_auth_start() -> Response:
     return google_oauth.start_google_login()
 
 
+@protected_router.post("/auth/google")
+def google_auth_start_url() -> Response:
+    return google_oauth.start_google_login(return_url=True)
+
+
 @public_router.get("/auth/google/callback")
 async def google_auth_callback(
     request: Request, code: str = Query(""), state: str = Query("")
 ) -> Response:
-    return await google_oauth.finish_google_login(request, licensing_store, code, state)
+    return await google_oauth.finish_google_login(
+        request, licensing_store, code, state, sanitize_device_id(request.cookies.get("binmusic_device_id")),
+    )
 
 
 @protected_router.post("/auth/youtube/device/start")
@@ -656,10 +671,11 @@ async def youtube_device_poll(request: Request, payload: DevicePollPayload) -> d
                 await asyncio.to_thread(
                     licensing_store.save_device_google_tokens_sync,
                     dev_id,
-                    res.get("email") or res.get("accountEmail"),
+                    res.get("verifiedEmail"),
                     res.get("access_token"),
                     res.get("refresh_token"),
                     int(res.get("expires_in") or 3600),
+                    True,
                 )
             except Exception:
                 pass
@@ -704,6 +720,13 @@ async def youtube_auth_status(
     response.headers["Cache-Control"] = "private, no-store"
     google_account = await google_oauth.get_google_session(request, licensing_store)
     if google_account:
+        dev_id = _resolve_request_device_id(request)
+        if dev_id:
+            await licensing_store.get_entitlement_async(
+                dev_id, user_agent=request.headers.get("user-agent", ""),
+                device_model=_resolve_request_device_model(request), user_email=google_account["email"],
+                device_hardware=request.headers.get("x-device-hardware", "")[:40],
+            )
         return {
             "loggedIn": True, "authenticated": True, "email": google_account["email"],
             "accountEmail": google_account["email"], "accountName": google_account["name"],
@@ -716,7 +739,7 @@ async def youtube_auth_status(
         refresh_token=x_youtube_refresh,
     )
     dev_id = _resolve_request_device_id(request)
-    email = result.get("email") or result.get("accountEmail")
+    email = normalize_email(result.get("verifiedEmail"))
     if dev_id and result.get("loggedIn") and email:
         try:
             await asyncio.to_thread(
@@ -731,7 +754,7 @@ async def youtube_auth_status(
                 device_id=dev_id,
                 user_agent=request.headers.get("user-agent") or "",
                 device_model=_resolve_request_device_model(request),
-                user_email=str(email),
+                user_email=email, device_hardware=request.headers.get("x-device-hardware", "")[:40],
             )
         except Exception:
             pass
@@ -747,26 +770,19 @@ async def youtube_logout(
     x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
     x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
 ) -> dict:
+    dev_id = _resolve_request_device_id(request)
+    email = await _resolve_request_account_email(request)
+    entitlement = await asyncio.to_thread(licensing_store.logout_device_sync, dev_id, email) if dev_id else None
     await google_oauth.end_google_session(request, response, licensing_store)
     oauth_tok = _extract_bearer_or_oauth(authorization, x_youtube_oauth)
     clear_home_cache(cookie_header=x_youtube_cookie, oauth_token=oauth_tok)
-    dev_id = _resolve_request_device_id(request)
-    if dev_id:
-        try:
-            await asyncio.to_thread(licensing_store.logout_device_sync, dev_id)
-        except Exception:
-            pass
     return {
         "ok": True,
         "authenticated": False,
-        "plan": "FREE",
-        "expiresAt": None,
-        "features": {
-            "has_ads": True,
-            "allow_automix": False,
-            "allow_high_quality": False,
-            "allow_skip_non_music": False,
-        },
+        "plan": entitlement["plan"] if entitlement else "FREE",
+        "expiresAt": entitlement["expiresAt"] if entitlement else None,
+        "features": entitlement["features"] if entitlement else {},
+        "entitlement": entitlement,
     }
 
 
@@ -2345,76 +2361,60 @@ _ORDER_CODE_RE = re.compile(r"\b(BIN[A-Z0-9]{8})\b", re.IGNORECASE)
 _auth_identity_cache: TTLCache[Optional[str]] = TTLCache(max_entries=500)
 
 
-async def _resolve_verified_user_email(
-    authorization: Optional[str],
-    x_youtube_oauth: Optional[str],
-    x_youtube_refresh: Optional[str],
-    x_youtube_cookie: Optional[str],
-    fallback_email: Optional[str] = None,
-) -> Optional[str]:
-    """Verifies active Google/YouTube session and returns canonical account email/identifier (cached 5m)."""
-    oauth_tok = _extract_bearer_or_oauth(authorization, x_youtube_oauth)
-    if not oauth_tok and not x_youtube_refresh and not x_youtube_cookie:
-        return None
+async def _resolve_request_account_email(request: Request) -> Optional[str]:
+    account = await google_oauth.get_google_session(request, licensing_store)
+    if account:
+        return normalize_email(account["email"]) or None
 
-    cred_seed = f"{oauth_tok or ''}|{x_youtube_refresh or ''}|{x_youtube_cookie or ''}"
-    cache_key = hashlib.sha256(cred_seed.encode("utf-8")).hexdigest()[:24]
+    token = (
+        request.headers.get("x-youtube-tv-access-token") or request.cookies.get("tv_access_token")
+        or _extract_bearer_or_oauth(request.headers.get("authorization"), request.headers.get("x-youtube-oauth"))
+    )
+    refresh = request.headers.get("x-youtube-refresh")
+    if not token and not refresh:
+        return None
+    cache_key = hashlib.sha256(f"{token or ''}|{refresh or ''}".encode()).hexdigest()
     cached = _auth_identity_cache.get(cache_key)
     if cached is not None:
         return cached or None
-
-    status = await verify_youtube_auth_status(
-        cookie_header=x_youtube_cookie,
-        oauth_token=oauth_tok,
-        refresh_token=x_youtube_refresh,
-    )
-    if not status.get("loggedIn"):
-        _auth_identity_cache.set(cache_key, "", 30.0)
-        return None
-
-    resolved = (
-        (status.get("accountEmail") or "").strip()
-        or (fallback_email or "").strip()
-        or (status.get("accountName") or "").strip()
-    )
-    if not resolved:
-        resolved = f"google_{cache_key[:10]}"
-    resolved = resolved.lower()[:180]
-    _auth_identity_cache.set(cache_key, resolved, 300.0)
-    return resolved
+    status = await verify_youtube_auth_status(oauth_token=token, refresh_token=refresh)
+    email = normalize_email(status.get("verifiedEmail")) if status.get("loggedIn") else ""
+    _auth_identity_cache.set(cache_key, email, 180.0 if email else 30.0)
+    return email or None
 
 
 @protected_router.get("/license/status")
 @protected_router.get("/device/entitlement")
-async def api_device_entitlement(
-    request: Request,
-    response: Response,
-    refresh: bool = Query(False),
-    authorization: Optional[str] = Header(None, alias="Authorization"),
-    x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
-    x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
-    x_youtube_refresh: Optional[str] = Header(None, alias="X-YouTube-Refresh"),
-) -> dict:
+async def api_device_entitlement(request: Request, response: Response) -> dict:
     dev_id = _resolve_request_device_id(request)
     user_agent = request.headers.get("user-agent", "")
+    response.headers["Cache-Control"] = "private, no-store"
     if not dev_id:
         dev_id = uuid4().hex
         response.set_cookie("binmusic_device_id", dev_id, httponly=True, samesite="lax", max_age=31536000)
-        anonymous = True
-    else:
-        anonymous = False
 
     try:
-        user_email = None if anonymous else await _resolve_verified_user_email(
-            authorization, x_youtube_oauth, x_youtube_refresh, x_youtube_cookie
-        )
         return await licensing_store.get_entitlement_async(
             dev_id, user_agent=user_agent, device_model=_resolve_request_device_model(request),
-            user_email=user_email, bypass_cache=refresh,
+            user_email=await _resolve_request_account_email(request),
+            device_hardware=request.headers.get("x-device-hardware", "")[:40],
         )
     except Exception:
         logger.error("Device entitlement failed:\n%s", traceback.format_exc())
         return licensing_store.free_entitlement(dev_id, user_agent)
+
+
+@protected_router.patch("/device/name")
+async def api_device_rename(request: Request, payload: DeviceNamePayload) -> dict:
+    dev_id = _resolve_request_device_id(request)
+    if not dev_id or sanitize_device_id(request.cookies.get("binmusic_device_id")) != dev_id:
+        raise HTTPException(status_code=403, detail="Không xác minh được thiết bị hiện tại.")
+    try:
+        return await asyncio.to_thread(
+            licensing_store.rename_device_sync, dev_id, payload.name, await _resolve_request_account_email(request),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
 @protected_router.post("/device/heartbeat")
@@ -2429,6 +2429,8 @@ async def api_device_heartbeat(request: Request, payload: DeviceHeartbeatPayload
         payload.is_playing,
         payload.current_track,
         request.headers.get("user-agent") or "",
+        await _resolve_request_account_email(request),
+        (payload.device_hardware or request.headers.get("x-device-hardware", ""))[:40],
     )
 
 
@@ -2461,6 +2463,7 @@ async def api_activate_license(request: Request, payload: LicenseActivatePayload
             payload.code,
             dev_id,
             request.headers.get("user-agent") or "",
+            await _resolve_request_account_email(request),
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -2482,13 +2485,7 @@ async def api_create_billing_order(
     if not dev_id:
         raise HTTPException(status_code=400, detail="Thiếu device_id hợp lệ.")
 
-    user_email = await _resolve_verified_user_email(
-        authorization,
-        x_youtube_oauth,
-        x_youtube_refresh,
-        x_youtube_cookie,
-        fallback_email=payload.user_email,
-    )
+    user_email = await _resolve_request_account_email(request)
     if not user_email:
         raise HTTPException(status_code=401, detail="Vui lòng đăng nhập trước khi mua gói.")
 
@@ -2601,6 +2598,7 @@ async def api_admin_update_device(device_id: str, payload: AdminUpdateDevicePayl
             payload.plan,
             payload.extend_days,
             payload.is_blocked,
+            payload.device_name,
         )
         return {"device": updated}
     except ValueError as exc:

@@ -13,7 +13,7 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 from fastapi import HTTPException, Request
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 try:
     from backend.services.cache_store import SingleFlight, TTLCache
@@ -65,7 +65,7 @@ def _session_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def start_google_login() -> Response:
+def start_google_login(return_url: bool = False) -> Response:
     config = get_google_config()
     state = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(48)
@@ -81,14 +81,17 @@ def start_google_login() -> Response:
         "code_challenge": challenge,
         "code_challenge_method": "S256",
     })
-    response = RedirectResponse("https://accounts.google.com/o/oauth2/v2/auth?" + query, status_code=303)
+    url = "https://accounts.google.com/o/oauth2/v2/auth?" + query
+    response = JSONResponse({"url": url}) if return_url else RedirectResponse(url, status_code=303)
     response.set_cookie(STATE_COOKIE, f"{state}.{verifier}", max_age=600, path=CALLBACK_PATH,
                         secure=True, httponly=True, samesite="lax")
     response.headers["Cache-Control"] = "no-store"
     return response
 
 
-async def finish_google_login(request: Request, store, code: str, state: str) -> Response:
+async def finish_google_login(
+    request: Request, store, code: str, state: str, device_id: str | None = None,
+) -> Response:
     expected, _, verifier = request.cookies.get(STATE_COOKIE, "").partition(".")
     if not code or not expected or not verifier or not hmac.compare_digest(state.encode(), expected.encode()):
         raise HTTPException(400, "Google sign-in state expired or invalid")
@@ -118,7 +121,7 @@ async def finish_google_login(request: Request, store, code: str, state: str) ->
     session = secrets.token_urlsafe(32)
     if not await asyncio.to_thread(
         store.create_google_session, _session_hash(session), email, config.client_id, tokens,
-        user.get("name"), user.get("picture"), SESSION_TTL,
+        user.get("name"), user.get("picture"), SESSION_TTL, device_id, request.headers.get("user-agent", ""),
     ):
         raise HTTPException(403, "Google did not grant offline access. Sign in again and approve consent.")
     response = RedirectResponse(config.public_url + "/?google_signed_in=1", status_code=303)

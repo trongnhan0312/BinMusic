@@ -446,6 +446,7 @@ async def fetch_google_user_profile(oauth_token: str) -> dict:
             "expired": False,
             "name": name,
             "email": email,
+            "verifiedEmail": ui_data.get("email") if ui_data.get("verified_email") is True else None,
             "avatar": avatar,
         }
 
@@ -463,6 +464,7 @@ async def fetch_google_user_profile(oauth_token: str) -> dict:
                 "expired": False,
                 "name": name or ti_data.get("email"),
                 "email": email or ti_data.get("email"),
+                "verifiedEmail": ti_data.get("email") if ti_data.get("verified_email") in (True, "true") else None,
                 "avatar": avatar,
             }
         if ti.status_code in (400, 401):
@@ -526,6 +528,7 @@ async def verify_youtube_auth_status(
                     "avatar": prof["avatar"],
                     "accountName": prof["name"],
                     "accountEmail": prof["email"],
+                    "verifiedEmail": prof.get("verifiedEmail"),
                     "accountAvatar": prof["avatar"],
                     "expired": False,
                     "hasCredentials": True,
@@ -656,6 +659,7 @@ async def poll_youtube_device_login(device_code: str) -> dict:
         return {
             "status": "authorized",
             **data,
+            "verifiedEmail": prof.get("verifiedEmail"),
             "user": {
                 "name": prof.get("name"),
                 "email": prof.get("email"),

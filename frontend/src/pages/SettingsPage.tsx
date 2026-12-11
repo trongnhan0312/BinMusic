@@ -12,6 +12,7 @@ import {
   KeyRound,
   Loader2,
   LogOut,
+  Pencil,
   RefreshCw,
   Server,
   SkipForward,
@@ -32,14 +33,17 @@ import {
   clearBackendCache,
   getApiBaseUrl,
   logoutYouTubeServer,
+  renameDevice,
   pollYouTubeDeviceLogin,
   saveYouTubeOAuth,
   setApiBaseUrl,
+  startGoogleWebLogin,
   startYouTubeDeviceLogin,
   testBackendHealth,
 } from '../services/api';
 import { YouTubeAuthStatus } from '../types/music';
 import { applyAppUpdateNow, fetchPublishedVersion, isNewerVersion } from '../utils/autoUpdate';
+import { getCachedDeviceModelSync } from '../utils/deviceInfo';
 import { APP_VERSION } from '../version';
 
 interface SettingsPageProps {
@@ -72,7 +76,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setCrossfadeSeconds,
     setSponsorBlockEnabled,
   } = usePlayer();
-  const { deviceId, entitlement, isPro, openUpgradeModal, resetToFree } = useEntitlement();
+  const { deviceId, entitlement, isPro, openUpgradeModal, resetToFree, applyEntitlement } = useEntitlement();
 
   const [showLoginModal, setShowLoginModal] = useState(false);
   const [showAccountSheet, setShowAccountSheet] = useState(false);
@@ -280,6 +284,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   };
 
+  const handleGoogleWebLogin = async () => {
+    try {
+      await startGoogleWebLogin();
+    } catch (error) {
+      onShowToast(error instanceof Error ? error.message : 'Không thể mở đăng nhập Google.');
+    }
+  };
+
   const handleCopyAndOpenGoogle = async () => {
     if (!deviceInfo) return;
     try {
@@ -292,9 +304,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   };
 
   const handleLogout = async () => {
+    let updated;
+    try {
+      updated = await logoutYouTubeServer();
+    } catch (error) {
+      onShowToast(error instanceof Error ? error.message : 'Không thể đăng xuất. Vui lòng thử lại.');
+      return;
+    }
     setShowAccountSheet(false);
-    await logoutYouTubeServer();
-    resetToFree();
+    if (updated) applyEntitlement(updated);
+    else resetToFree();
     onAuthChanged({
       loggedIn: false,
       connected: false,
@@ -303,7 +322,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       accountAvatar: null,
       expired: false,
     });
-    onShowToast('Đã đăng xuất — chuyển về gói Miễn Phí');
+    onShowToast('Đã đăng xuất');
+  };
+
+  const handleRenameDevice = async () => {
+    const name = window.prompt('Tên thiết bị (để trống để dùng tên tự động)', entitlement.customDeviceName ?? '');
+    if (name === null) return;
+    try {
+      applyEntitlement(await renameDevice(name.trim().slice(0, 120)));
+      onShowToast('Đã lưu tên thiết bị');
+    } catch (error) {
+      onShowToast(error instanceof Error ? error.message : 'Không thể đổi tên thiết bị.');
+    }
   };
 
   const handleTestBackend = async () => {
@@ -751,7 +781,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </div>
           </section>
 
-          {/* Compact Tap-to-Copy Device ID Footer */}
+          <section className="settings-group">
+            <h3 className="settings-section-heading">Thông tin thiết bị</h3>
+            <div className="settings-modern-card">
+              <div className="settings-modern-row">
+                <Smartphone size={17} className="accent-text shrink-0" />
+                <div className="settings-modern-row-body min-w-0">
+                  <div className="settings-modern-row-title truncate">{entitlement.deviceName || getCachedDeviceModelSync()}</div>
+                </div>
+                <button type="button" className="icon-hit-btn" aria-label="Đổi tên thiết bị" onClick={() => void handleRenameDevice()}>
+                  <Pencil size={16} />
+                </button>
+              </div>
+            </div>
+          </section>
           <div className="settings-device-footer">
             <button
               type="button"
@@ -918,11 +961,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           >
             <div className="dialog-card" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()}>
               <h3>Đăng nhập với Google</h3>
+              <button type="button" className="pill-accent w-full" onClick={() => void handleGoogleWebLogin()}>
+                Đăng nhập bằng email Google
+              </button>
 
               <div>
                 <p className="row-sub-text" style={{ lineHeight: 1.5, marginBottom: 12 }}>
-                  Bấm nút bên dưới để mở trang đăng nhập chính thức của Google và nhập mã này để kết
-                  nối tài khoản YouTube của bạn:
+                  Bạn cũng có thể nhập mã bên dưới để kết nối tài khoản YouTube.
                 </p>
 
                 {deviceLoading ? (

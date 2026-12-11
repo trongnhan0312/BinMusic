@@ -17,7 +17,7 @@ import {
   YouTubeAuthStatus,
 } from '../types/music';
 import { getDeviceIdSync } from '../utils/deviceId';
-import { getCachedDeviceModelSync, getDetailedDeviceName } from '../utils/deviceInfo';
+import { getCachedDeviceModelSync, getDetailedDeviceName, getDeviceHardware } from '../utils/deviceInfo';
 
 const API_BASE_KEY = 'binmusic_api_base_url';
 const LEGACY_YOUTUBE_COOKIE_KEY = 'binmusic_youtube_cookie';
@@ -128,6 +128,7 @@ function buildHeaders(): HeadersInit {
   const headers: Record<string, string> = {
     'X-Device-Id': getDeviceIdSync(),
     'X-Device-Model': encodeURIComponent(getCachedDeviceModelSync()),
+    'X-Device-Hardware': getDeviceHardware(),
   };
   const oauth = getStoredYouTubeOAuth();
   if (oauth?.access_token) {
@@ -820,21 +821,22 @@ export async function fetchYouTubeAuthStatus(): Promise<YouTubeAuthStatus> {
   return status;
 }
 
-export async function logoutYouTubeServer(): Promise<void> {
+export async function startGoogleWebLogin(): Promise<void> {
+  const { url } = await fetchJson<{ url: string }>('/auth/google', { method: 'POST' });
+  window.location.assign(url);
+}
+
+export async function logoutYouTubeServer(): Promise<DeviceEntitlement | null> {
+  const response = await fetchJson<{ entitlement: DeviceEntitlement | null }>('/auth/logout', { method: 'POST' });
+  logoutYouTubeAll();
+  invalidateClientHomeCache();
   try {
-    await fetchJson('/auth/logout', { method: 'POST' });
+    localStorage.removeItem('binmusic_entitlement_cache_v1');
+    sessionStorage.removeItem('binmusic_entitlement_cache_v1');
   } catch {
-    // ignore network failure on logout
-  } finally {
-    logoutYouTubeAll();
-    invalidateClientHomeCache();
-    try {
-      localStorage.removeItem('binmusic_entitlement_cache_v1');
-      sessionStorage.removeItem('binmusic_entitlement_cache_v1');
-    } catch {
-      // ignore storage errors
-    }
+    // ignore storage errors
   }
+  return response.entitlement;
 }
 
 const CLIENT_HOME_CACHE_KEY = 'binmusic_home_cache_v2';
@@ -1335,6 +1337,14 @@ export async function fetchDeviceEntitlement(forceRefresh = false): Promise<Devi
   return fetchJson<DeviceEntitlement>(`/device/entitlement${q}`);
 }
 
+export async function renameDevice(name: string): Promise<DeviceEntitlement> {
+  return fetchJson('/device/name', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+}
+
 export async function sendDeviceHeartbeat(state: {
   isPlaying: boolean;
   currentTrack: string | null;
@@ -1347,6 +1357,7 @@ export async function sendDeviceHeartbeat(state: {
       body: JSON.stringify({
         device_id: getDeviceIdSync(),
         device_model: model,
+        device_hardware: getDeviceHardware(),
         is_playing: state.isPlaying,
         current_track: state.currentTrack,
       }),
@@ -1457,6 +1468,7 @@ export async function adminUpdateDevice(
     plan?: DevicePlan;
     extend_days?: number;
     is_blocked?: boolean;
+    device_name?: string;
   }
 ): Promise<AdminDeviceRecord> {
   const data = await fetchAdminJson<{ device: AdminDeviceRecord }>(

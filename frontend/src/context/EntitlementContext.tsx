@@ -101,8 +101,10 @@ export const EntitlementProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
   const [upgradeReason, setUpgradeReason] = useState<string | null>(null);
   const lastRefreshRef = useRef<number>(0);
+  const requestRevision = useRef(0);
 
   const applyEntitlement = useCallback((next: DeviceEntitlement) => {
+    requestRevision.current += 1;
     setEntitlement(next);
     saveCachedEntitlement(next);
     lastRefreshRef.current = Date.now();
@@ -115,6 +117,7 @@ export const EntitlementProvider: React.FC<{ children: React.ReactNode }> = ({ c
     } catch {
       // ignore storage errors
     }
+    requestRevision.current += 1;
     const freeDefault = buildDefaultEntitlement(deviceId);
     setEntitlement(freeDefault);
     lastRefreshRef.current = 0;
@@ -122,8 +125,10 @@ export const EntitlementProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   const refreshEntitlement = useCallback(
     async (force = false): Promise<DeviceEntitlement | null> => {
+      const revision = ++requestRevision.current;
       try {
         const data = await fetchDeviceEntitlement(force);
+        if (revision !== requestRevision.current) return null;
         applyEntitlement(data);
         return data;
       } catch {
@@ -152,8 +157,10 @@ export const EntitlementProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
     };
     document.addEventListener('visibilitychange', onVisible);
+    const timer = window.setInterval(onVisible, 60_000);
     return () => {
       active = false;
+      window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [deviceId, refreshEntitlement]);

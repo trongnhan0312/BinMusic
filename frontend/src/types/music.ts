@@ -125,6 +125,8 @@ export type LicensePlanType = 'MONTHLY_30D' | 'YEARLY_365D';
 
 export interface DeviceEntitlement {
   deviceId: string;
+  deviceName?: string;
+  customDeviceName?: string | null;
   platform: string;
   userEmail?: string | null;
   plan: DevicePlan;
@@ -229,6 +231,7 @@ export interface AdminDeviceRecord {
   platform: string;
   deviceModel?: string;
   device_model?: string;
+  customDeviceName?: string | null;
   userEmail?: string | null;
   user_email?: string | null;
   userAgent: string;

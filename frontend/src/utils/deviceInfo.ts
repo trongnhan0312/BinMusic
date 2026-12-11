@@ -32,136 +32,103 @@ function mapAndroidModel(rawModel: string): string {
   return m;
 }
 
-function detectIosModelSync(): string | null {
-  if (typeof navigator === 'undefined' || typeof window === 'undefined') return null;
-  const ua = navigator.userAgent || '';
-  const isIPhone = /iPhone/i.test(ua);
-  const isIPad =
-    /iPad/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-  if (!isIPhone && !isIPad) return null;
+const IPHONE_MODELS: Record<string, string> = {
+  '440x956@3': 'iPhone 16 Pro Max',
+  '402x874@3': 'iPhone 16 Pro',
+  '430x932@3': 'iPhone 15 Pro Max',
+  '393x852@3': 'iPhone 16',
+  '390x844@3': 'iPhone 14',
+  '375x812@3': 'iPhone 13 mini',
+  '428x926@3': 'iPhone 14 Pro Max',
+  '375x667@2': 'iPhone SE',
+};
 
-  const suffix = isStandalonePwa() ? ' (PWA)' : ' (Safari)';
-  if (isIPad) {
-    return `iPad${suffix}`;
-  }
-
-  const w = Math.min(window.screen.width, window.screen.height);
-  const h = Math.max(window.screen.width, window.screen.height);
-  const dpr = Math.round(window.devicePixelRatio || 1);
-  const key = `${w}x${h}@${dpr}x`;
-
-  const IPHONE_MAP: Record<string, string> = {
-    '402x874@3x': 'iPhone 16 Pro',
-    '440x956@3x': 'iPhone 16 Pro Max',
-    '393x852@3x': 'iPhone 14 Pro / 15 / 16',
-    '430x932@3x': 'iPhone 14 Pro Max / 15 Pro Max / 16 Plus',
-    '390x844@3x': 'iPhone 12 / 13 / 14',
-    '428x926@3x': 'iPhone 12 / 13 / 14 Pro Max',
-    '375x812@3x': 'iPhone X / XS / 11 Pro / 12-13 mini',
-    '414x896@2x': 'iPhone XR / 11',
-    '414x896@3x': 'iPhone XS Max / 11 Pro Max',
-    '375x667@2x': 'iPhone SE / 8',
-    '414x736@3x': 'iPhone 8 Plus',
-  };
-
-  const label = IPHONE_MAP[key] || 'iPhone';
-  return `${label}${suffix}`;
+export function getDeviceHardware(): string {
+  if (typeof window === 'undefined' || !/iPhone/i.test(navigator.userAgent)) return '';
+  const { width, height } = window.screen;
+  const dimensions = [Math.min(width, height), Math.max(width, height)].join('x');
+  return `iphone:${dimensions}@${window.devicePixelRatio || 1}`;
 }
 
-function detectDesktopWebglModelSync(): string | null {
-  if (typeof navigator === 'undefined') return null;
-  const ua = navigator.userAgent || '';
-  const isMac = /Macintosh|Mac OS X/i.test(ua) && navigator.maxTouchPoints <= 1;
-  const isWin = /Windows/i.test(ua);
+function getBrowserName(ua: string): string {
+  if (isStandalonePwa()) return 'PWA';
+  if (/Edg(?:A|iOS)?\//i.test(ua)) return 'Edge';
+  if (/(?:OPR|OPiOS)\//i.test(ua)) return 'Opera';
+  if (/(?:Firefox|FxiOS)\//i.test(ua)) return 'Firefox';
+  if (/SamsungBrowser\//i.test(ua)) return 'Samsung Internet';
+  if (/(?:Chrome|Chromium|CriOS)\//i.test(ua)) return 'Chrome';
+  if (/Safari\//i.test(ua)) return 'Safari';
+  return 'Trình duyệt';
+}
 
-  let renderer = '';
+function getAppleChip(): string {
   try {
     const canvas = document.createElement('canvas');
-    const gl =
-      (canvas.getContext('webgl') as WebGLRenderingContext | null) ||
-      (canvas.getContext('experimental-webgl') as WebGLRenderingContext | null);
-    if (gl) {
-      const ext = gl.getExtension('WEBGL_debug_renderer_info');
-      if (ext) {
-        renderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '');
-      }
-    }
+    const gl = canvas.getContext('webgl');
+    if (!gl) return '';
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const renderer = gl.getParameter(ext?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER);
+    const chip = String(renderer).match(/\bApple M[1-4](?: Pro| Max| Ultra)?\b/i);
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return chip?.[0] ?? '';
   } catch {
-    // ignore WebGL probe failure
+    return '';
   }
+}
 
-  if (isMac) {
-    if (/Apple\s*M\d|Apple GPU/i.test(renderer)) {
-      return 'Mac (Apple Silicon)';
-    }
-    if (/Intel/i.test(renderer)) {
-      return 'Mac (Intel)';
-    }
-    return 'Mac';
+type DeviceHints = { model?: string; platform?: string; platformVersion?: string };
+
+let macChip: string | undefined;
+
+function detectDeviceName(hints: DeviceHints = {}): string {
+  const ua = navigator.userAgent;
+  const platform = hints.platform ?? navigator.platform;
+  const browser = getBrowserName(ua);
+  const hardware = getDeviceHardware();
+
+  let model: string;
+  if (hardware) {
+    model = IPHONE_MODELS[hardware.slice('iphone:'.length)] ?? 'iPhone';
+    const iosMajor = Number(ua.match(/(?:iPhone OS|CPU OS) (\d+)/i)?.[1] ?? 0);
+    if (iosMajor >= 26 && model.startsWith('iPhone 16 Pro')) model = model.replace('16', '17');
+  } else if (/iPad/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
+    model = 'iPad';
+  } else if (/Android/i.test(ua) || platform === 'Android') {
+    const uaModel = ua.match(/Android[^;)]*;\s*([^;)]+?)(?:\s+Build\/[^;)]*)?[;)]/i)?.[1]?.trim();
+    const raw = hints.model?.trim() || uaModel;
+    model = raw && raw !== 'K' ? mapAndroidModel(raw) : 'Android';
+  } else if (navigator.maxTouchPoints === 0 && (/^Mac/i.test(platform) || /Macintosh/i.test(ua))) {
+    macChip ??= getAppleChip();
+    model = macChip ? `Mac · macOS · ${macChip}` : 'Mac · macOS';
+  } else if (/Win/i.test(platform) || /Windows/i.test(ua)) {
+    model = 'Windows PC';
+  } else if (/CrOS/i.test(ua) || platform === 'Chrome OS') {
+    model = 'Chromebook';
+  } else if (/Linux/i.test(platform) || /Linux/i.test(ua)) {
+    model = 'Linux PC';
+  } else {
+    model = 'Thiết bị';
   }
-  if (isWin) {
-    return 'Windows PC';
-  }
-  if (/Android/i.test(ua)) {
-    return 'Android';
-  }
-  if (/Linux/i.test(ua)) {
-    return 'Linux PC';
-  }
-  return 'Web';
+  return `${model} (${browser})`;
 }
 
 export function getCachedDeviceModelSync(): string {
-  if (_cachedModel) return _cachedModel;
-  const quick = detectIosModelSync() || detectDesktopWebglModelSync() || 'Web';
-  _cachedModel = quick;
-  // Kick off high-entropy resolution in background for Chromium Android/Desktop
-  void getDetailedDeviceName();
-  return quick;
+  if (!_cachedModel) {
+    _cachedModel = detectDeviceName();
+    void getDetailedDeviceName();
+  }
+  return _cachedModel;
 }
 
-export async function getDetailedDeviceName(): Promise<string> {
-  if (_resolvePromise) return _resolvePromise;
-
-  _resolvePromise = (async () => {
-    const iosName = detectIosModelSync();
-    if (iosName) {
-      _cachedModel = iosName;
-      return iosName;
-    }
-
-    try {
-      const nav = navigator as Navigator & {
-        userAgentData?: {
-          getHighEntropyValues?: (hints: string[]) => Promise<{
-            model?: string;
-            platform?: string;
-            platformVersion?: string;
-          }>;
-        };
-      };
-      if (nav.userAgentData?.getHighEntropyValues) {
-        const vals = await nav.userAgentData.getHighEntropyValues([
-          'model',
-          'platform',
-          'platformVersion',
-        ]);
-        const rawModel = (vals?.model || '').trim();
-        if (rawModel) {
-          const mapped = mapAndroidModel(rawModel);
-          const suffix = isStandalonePwa() ? ' (PWA)' : '';
-          _cachedModel = `${mapped}${suffix}`;
-          return _cachedModel;
-        }
-      }
-    } catch {
-      // ignore UA-CH errors
-    }
-
-    const fallback = detectDesktopWebglModelSync() || 'Web';
-    _cachedModel = fallback;
-    return fallback;
+export function getDetailedDeviceName(): Promise<string> {
+  _resolvePromise ??= (async () => {
+    const nav = navigator as Navigator & {
+      userAgentData?: { getHighEntropyValues?: (keys: string[]) => Promise<DeviceHints> };
+    };
+    const hints = await nav.userAgentData?.getHighEntropyValues?.(['model', 'platform', 'platformVersion'])
+      .catch(() => undefined);
+    _cachedModel = detectDeviceName(hints);
+    return _cachedModel;
   })();
-
   return _resolvePromise;
 }
