@@ -772,7 +772,10 @@ async def youtube_logout(
 ) -> dict:
     dev_id = _resolve_request_device_id(request)
     email = await _resolve_request_account_email(request)
-    entitlement = await asyncio.to_thread(licensing_store.logout_device_sync, dev_id, email) if dev_id else None
+    has_device_cookie = sanitize_device_id(request.cookies.get("binmusic_device_id")) == dev_id
+    entitlement = await asyncio.to_thread(
+        licensing_store.logout_device_sync, dev_id, email, has_device_cookie,
+    ) if dev_id else None
     await google_oauth.end_google_session(request, response, licensing_store)
     oauth_tok = _extract_bearer_or_oauth(authorization, x_youtube_oauth)
     clear_home_cache(cookie_header=x_youtube_cookie, oauth_token=oauth_tok)

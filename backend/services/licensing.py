@@ -840,14 +840,17 @@ class LicensingStore:
                 "expires_at": float(row["google_token_expires_at"]) if row["google_token_expires_at"] is not None else None,
             }
 
-    def logout_device_sync(self, device_id: str, user_email: Optional[str] = None) -> dict:
+    def logout_device_sync(
+        self, device_id: str, user_email: Optional[str] = None, has_device_cookie: bool = False,
+    ) -> dict:
         with self._lock, self._get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
             if not row:
                 return self.free_entitlement(device_id)
             email = row["user_email"]
-            if email and email != normalize_email(user_email):
+            verified_email = normalize_email(user_email)
+            if email and email != verified_email and (verified_email or not has_device_cookie):
                 return self._independent_entitlement(row)
             conn.execute(
                 """
@@ -896,11 +899,12 @@ class LicensingStore:
         with self._lock, self._get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = self._ensure_device_row_locked(conn, device_id)
-            if row["user_email"] and row["user_email"] != normalize_email(user_email):
+            email = normalize_email(user_email)
+            if email and row["user_email"] and row["user_email"] != email:
                 raise PermissionError("Vui lòng đăng nhập tài khoản của thiết bị để đổi tên.")
             conn.execute("UPDATE devices SET device_name = ? WHERE device_id = ?", (name.strip()[:120], device_id))
             row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
-            return self._row_to_entitlement(row) if row["user_email"] else self._independent_entitlement(row)
+            return self._row_to_entitlement(row) if email and row["user_email"] == email else self._independent_entitlement(row)
 
     def record_device_activity_sync(
         self,
