@@ -2220,21 +2220,25 @@ async def api_radio(
 async def api_lyrics(
     title: str = Query(..., min_length=1),
     artist: str = Query(""),
-    duration: float = Query(0.0),
+    duration: float = Query(0.0, ge=0, le=86400),
+    effective_start: float = Query(0.0, ge=0, le=86400),
     v: Optional[str] = Query(None),
 ) -> dict:
-    result = await fetch_lyrics(title=title, artist=artist, duration=duration, video_id=v)
+    result = await fetch_lyrics(title=title, artist=artist, duration=duration, video_id=v, effective_start=effective_start)
     return {"lyrics": result}
 
 
 @protected_router.get("/lyrics/{video_id}")
 async def api_lyrics_by_video(
     video_id: str,
-    title: str = Query(..., min_length=1),
+    title: str = Query(""),
     artist: str = Query(""),
-    duration: float = Query(0.0),
+    duration: float = Query(0.0, ge=0, le=86400),
+    effective_start: float = Query(0.0, ge=0, le=86400),
 ) -> dict:
-    result = await fetch_lyrics(title=title, artist=artist, duration=duration, video_id=video_id)
+    if not validate_video_id(video_id):
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    result = await fetch_lyrics(title=title, artist=artist, duration=duration, video_id=video_id, effective_start=effective_start)
     return {"lyrics": result}
 
 

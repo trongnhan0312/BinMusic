@@ -1,4 +1,5 @@
 import asyncio
+import math
 import difflib
 import hashlib
 import json
@@ -50,7 +51,7 @@ SPONSORBLOCK_CACHE_TTL = 24 * 60 * 60  # 24 hours in RAM
 RADIO_CACHE_TTL = 30 * 60  # 30 minutes in RAM
 COLLECTIONS_CACHE_TTL = 60 * 60  # 60 minutes in RAM
 COLLECTION_DETAIL_TTL = 30 * 60  # 30 minutes in RAM
-LYRICS_CACHE_VERSION = "v4"
+LYRICS_CACHE_VERSION = "v5"
 _stream_cache: Dict[str, Tuple[dict, float]] = {}
 _home_cache: Dict[str, Tuple[dict, float]] = {}
 _HOME_CACHE_MAX_ENTRIES = 100
@@ -2987,7 +2988,7 @@ async def fetch_remote_playlist_tracks(
 
 
 # ---------------------------------------------------------------------------
-# Lyrics (Auto Mashup Filter -> Official YouTube Captions -> Cleaned LRCLib)
+# Lyrics (LRCLib version matching and YouTube caption fallback)
 # ---------------------------------------------------------------------------
 
 _LINE_TS_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]")
@@ -3001,24 +3002,21 @@ _REMIX_VARIANT_RE = re.compile(
     r"\b(remix|vinahouse|vina\s*house|speed\s*up|sped\s*up|slowed|reverb|dj|mix|nightcore|8d|bass\s*boosted|lofi|lo[\s\-]fi|club\s*mix|edm)\b",
     re.IGNORECASE,
 )
-_BRACKET_NOISE_RE = re.compile(
-    r"\s*[\(\[【][^\)】\]]*(?:official|music\s*video|audio|mv|m/v|lyrics?|lyric\s*video|hd|4k|visualizer|live|feat\.?|ft\.?|cùng\s+với|with|remix|vinahouse|vina\s*house|speed\s*up|sped\s*up|slowed|reverb|dj|mix|cover|acoustic|nightcore|tiktok|ver(?:sion)?|prod\.?|lofi|lo[\s\-]fi)[^\)】\]]*[\)\]】]",
+_LYRICS_NOISE_RE = re.compile(
+    r"\b(?:official\s*(?:music\s*video|lyric\s*video|video|audio|m/?v)?|"
+    r"music\s*video|m/?v|videos?|lyrics?|4k|hd|visualizer)\b",
     re.IGNORECASE,
 )
-_TRAILING_NOISE_RE = re.compile(
-    r"(?:\s*[-–—/|]\s*|\s+)(?:official\s*(?:music\s*)?video|official\s*audio|official\s*mv|mv\s*official|lyrics?\s*video|lyric\s*video|mv|m/v|remix|vinahouse|vina\s*house|speed\s*up|sped\s*up|slowed(?:\s*\+?\s*reverb)?|reverb|cover|live(?:\s*session)?|dj\s+[\w\s]+|mix|nightcore|lofi|lo[\s\-]fi|tiktok\s*version)\s*$",
-    re.IGNORECASE,
-)
-
-
-_INLINE_REMIX_NOISE_RE = re.compile(
-    r"\b(?:official\s*(?:music\s*)?video|official\s*audio|official\s*mv|mv\s*official|lyrics?\s*video|lyric\s*video|lyrics?|remix|vinahouse|vina\s*house|speed\s*up|sped\s*up|slowed|reverb|cover|live\s*session|live|nightcore|lofi|lo[\s\-]fi|tiktok\s*version|tiktok|m/v|mv|hd|4k|audio|visualizer|club\s*mix|mix|edm|8d|bass\s*boosted)\b",
-    re.IGNORECASE,
-)
-_CHANNEL_HINT_RE = re.compile(
-    r"\b(?:remix|dj|vinahouse|vina\s*house|music|official|channel|prod\.?|mix|cover|records|entertainment|media|studio)\b",
-    re.IGNORECASE,
-)
+_VERSION_PATTERNS = {
+    "remix": r"\b(?:remix|vina[\s-]*house|club\s*mix)\b",
+    "cover": r"\bcover\b",
+    "live": r"\blive\b",
+    "acoustic": r"\bacoustic\b",
+    "lofi": r"\blo[\s-]*fi\b",
+    "speed up": r"\b(?:speed|sped)[\s-]*up\b",
+    "slowed": r"\bslowed\b",
+    "nightcore": r"\bnightcore\b",
+}
 
 
 def _strip_diacritics(text: str) -> str:
@@ -3040,93 +3038,36 @@ def _is_remix_variant(title: str, artist: str = "") -> bool:
     return bool(_REMIX_VARIANT_RE.search(combined))
 
 
-def _clean_segment_title(segment: str) -> str:
-    cleaned = _BRACKET_NOISE_RE.sub(" ", segment)
-    cleaned = re.sub(r"\s*[\(\[【][^\)】\]]*[\)\]】]", " ", cleaned)
-    cleaned = _INLINE_REMIX_NOISE_RE.sub(" ", cleaned)
-    cleaned = re.sub(r"\b(?:ft\.?|feat\.?|prod\.?)\s+.*$", "", cleaned, flags=re.IGNORECASE)
-    for _ in range(4):
-        next_cleaned = _TRAILING_NOISE_RE.sub("", cleaned).strip(" -–—/|•·~")
-        if next_cleaned == cleaned:
-            break
-        cleaned = next_cleaned
+def _lyric_versions(title: str) -> Set[str]:
+    return {name for name, pattern in _VERSION_PATTERNS.items() if re.search(pattern, title, re.IGNORECASE)}
+
+
+def _clean_lyrics_title(title: str, artist: str) -> str:
+    title_parts = []
+    artist_key = _normalize_vn_title(artist)
+    for part in re.split(r"\s*\|\s*|\s+[-–—]\s+", title):
+        part = _strip_lyrics_noise(part)
+        if part and (not artist_key or _normalize_vn_title(part) != artist_key):
+            title_parts.append(part)
+    if not title_parts:
+        return _strip_lyrics_noise(title)
+    core = title_parts[0]
+    missing_versions = _lyric_versions(title) - _lyric_versions(core)
+    return " ".join([core, *sorted(missing_versions)])
+
+
+def _strip_lyrics_noise(text: str) -> str:
+    cleaned = _LYRICS_NOISE_RE.sub(" ", unicodedata.normalize("NFC", text))
+    cleaned = re.sub(r"[\(\[【]\s*[\)\]】]", "", cleaned)
     return " ".join(cleaned.split()).strip(" -–—/|•·~")
 
 
-def _clean_lyrics_title(title: str, artist: str = "") -> str:
-    """Extracts the core song title cleanly, handling both 'Song Remix - Channel Remix' and 'Artist - Song'."""
-    base = re.sub(r"\s*\|\s*.*$", "", title).strip()
-    parts = [p.strip() for p in re.split(r"\s+[-–—]\s+", base) if p.strip()]
-    if len(parts) >= 2:
-        left_raw, right_raw = parts[0], parts[1]
-        artist_ascii = _strip_diacritics(artist).strip()
-        left_ascii = _strip_diacritics(left_raw)
-        right_ascii = _strip_diacritics(right_raw)
-
-        right_is_channel = bool(
-            _CHANNEL_HINT_RE.search(right_ascii)
-            or (artist_ascii and len(artist_ascii) >= 3 and (artist_ascii in right_ascii or right_ascii in artist_ascii))
-        )
-        left_is_artist = bool(
-            artist_ascii and len(artist_ascii) >= 3 and (artist_ascii in left_ascii or left_ascii in artist_ascii)
-        )
-
-        if right_is_channel and not left_is_artist:
-            cleaned = _clean_segment_title(left_raw)
-            if cleaned:
-                return cleaned
-        if left_is_artist and not right_is_channel:
-            cleaned = _clean_segment_title(right_raw)
-            if cleaned:
-                return cleaned
-
-        # Default when both sides exist: prefer the side with fewer channel/DJ hints
-        left_clean = _clean_segment_title(left_raw)
-        right_clean = _clean_segment_title(right_raw)
-        if left_clean and not right_clean:
-            return left_clean
-        if right_clean and not left_clean:
-            return right_clean
-        return left_clean or right_clean
-
-    return _clean_segment_title(base)
-
-
-def _extract_title_candidates(title: str, artist: str = "") -> List[str]:
-    """Returns ordered candidate core titles (primary first, secondary only if distinct and non-channel)."""
-    primary = _clean_lyrics_title(title, artist)
-    candidates: List[str] = [primary] if primary else []
-
-    base = re.sub(r"\s*\|\s*.*$", "", title).strip()
-    parts = [p.strip() for p in re.split(r"\s+[-–—]\s+", base) if p.strip()]
-    artist_ascii = _strip_diacritics(artist).strip()
-    if len(parts) >= 2:
-        for seg in parts[:2]:
-            seg_ascii = _strip_diacritics(seg)
-            if _CHANNEL_HINT_RE.search(seg_ascii) and artist_ascii and artist_ascii in seg_ascii:
-                continue
-            c = _clean_segment_title(seg)
-            if c and c.lower() not in {x.lower() for x in candidates}:
-                # Skip segments that look purely like the channel/DJ name
-                if artist_ascii and len(artist_ascii) >= 3 and _strip_diacritics(c) == artist_ascii:
-                    continue
-                candidates.append(c)
-    return candidates
-
-
 def _normalize_vn_title(text: str) -> str:
-    """Normalizes title to lowercase NFC while PRESERVING Vietnamese diacritics for accurate matching."""
-    nfc = unicodedata.normalize("NFC", text).lower()
-    nfc = _BRACKET_NOISE_RE.sub(" ", nfc)
-    nfc = re.sub(r"\s*[\(\[【][^\)】\]]*[\)\]】]", " ", nfc)
-    nfc = _INLINE_REMIX_NOISE_RE.sub(" ", nfc)
-    nfc = re.sub(r"\b(?:ft\.?|feat\.?|prod\.?)\s+.*$", "", nfc)
-    # Keep letters (including Vietnamese accented chars), digits, and spaces
-    cleaned_chars = [
-        ch if (ch.isalnum() or ch.isspace()) else " "
-        for ch in nfc
-    ]
-    return " ".join("".join(cleaned_chars).split())
+    cleaned = _strip_lyrics_noise(text).lower()
+    for pattern in _VERSION_PATTERNS.values():
+        cleaned = re.sub(pattern, " ", cleaned)
+    cleaned = re.sub(r"\boriginal(?: version)?\b|\b(?:ft\.?|feat\.?|prod\.?)\s+.*$", " ", cleaned)
+    return " ".join("".join(ch if ch.isalnum() else " " for ch in cleaned).split())
 
 
 def _title_match_score(target_title: str, hit: Dict[str, Any]) -> float:
@@ -3163,11 +3104,8 @@ def _title_match_score(target_title: str, hit: Dict[str, Any]) -> float:
 
 
 def _clean_lyrics_artist(artist: str) -> str:
-    cleaned = artist.strip()
-    for suffix in (" - Topic", "VEVO", " Official", " Music", " Channel", " Remix"):
-        if cleaned.lower().endswith(suffix.lower()):
-            cleaned = cleaned[: -len(suffix)].strip()
-    return cleaned
+    cleaned = re.sub(r"(?:\s+-\s+Topic|VEVO|\s+Channel)$", "", artist.strip(), flags=re.IGNORECASE)
+    return _strip_lyrics_noise(cleaned)
 
 
 def _parse_ts_groups(m: re.Match) -> float:
@@ -3185,19 +3123,24 @@ def _parse_ts_groups(m: re.Match) -> float:
     return mins * 60.0 + secs + frac
 
 
-def _build_word_timings(raw_text: str, start_time: float, end_time: float) -> Tuple[str, List[dict]]:
+def _build_word_timings(
+    raw_text: str, start_time: float, end_time: float, word_shift: float = 0.0
+) -> Tuple[str, List[dict]]:
     matches = list(_WORD_TS_RE.finditer(raw_text))
     if matches:
         words: List[dict] = []
         clean_tokens: List[str] = []
         for idx, m in enumerate(matches):
-            w_start = _parse_ts_groups(m)
+            w_start = max(start_time, _parse_ts_groups(m) + word_shift)
             c_start = m.end()
             c_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_text)
             seg = raw_text[c_start:c_end].strip()
             if not seg:
                 continue
-            w_end = _parse_ts_groups(matches[idx + 1]) if idx + 1 < len(matches) else max(w_start + 0.35, end_time)
+            w_end = (
+                max(w_start, _parse_ts_groups(matches[idx + 1]) + word_shift)
+                if idx + 1 < len(matches) else max(w_start + 0.35, end_time)
+            )
             words.append({"id": len(words), "text": seg, "startTime": w_start, "endTime": w_end})
             clean_tokens.append(seg)
         if words:
@@ -3220,18 +3163,6 @@ def _build_word_timings(raw_text: str, start_time: float, end_time: float) -> Tu
 
 
 _LRC_OFFSET_RE = re.compile(r"\[offset\s*:\s*([+-]?\d+)\s*\]", re.IGNORECASE)
-_VIDEO_INTRO_RISK_RE = re.compile(
-    r"(?:\bofficial\s*m/?v\b|\bm/?v\s*official\b|\bofficial\s*(?:music\s*)?video\b|"
-    r"\bmusic\s*video\b|\bmv\b|\blive\b|\bacoustic\b|\bcover\b|\bkaraoke\b|"
-    r"\blyric(?:s)?\s*video\b|\bvisualizer\b|\bextended\b|\bperformance\b)",
-    re.IGNORECASE,
-)
-
-
-def _has_video_intro_risk(title: str, artist: str = "") -> bool:
-    if artist.strip().lower().endswith(" - topic"):
-        return False
-    return bool(_VIDEO_INTRO_RISK_RE.search(_strip_diacritics(title)))
 
 
 def _parse_lrc(lrc: str) -> List[dict]:
@@ -3243,7 +3174,7 @@ def _parse_lrc(lrc: str) -> List[dict]:
         except ValueError:
             offset_sec = 0.0
 
-    raw_entries: List[Tuple[float, str]] = []
+    raw_entries: List[Tuple[float, str, float]] = []
     for line in lrc.splitlines():
         matches = list(_LINE_TS_RE.finditer(line))
         if not matches:
@@ -3253,15 +3184,15 @@ def _parse_lrc(lrc: str) -> List[dict]:
             continue
         for m in matches:
             ts = max(0.0, _parse_ts_groups(m) - offset_sec)
-            raw_entries.append((ts, text))
+            raw_entries.append((ts, text, _parse_ts_groups(matches[0])))
 
     raw_entries.sort(key=lambda x: x[0])
     out: List[dict] = []
-    for idx, (start_time, raw_text) in enumerate(raw_entries):
+    for idx, (start_time, raw_text, raw_start) in enumerate(raw_entries):
         next_start = raw_entries[idx + 1][0] if idx + 1 < len(raw_entries) else (start_time + 5.0)
         est = max(1.8, min(6.5, len(raw_text) * 0.11))
         end_time = max(start_time + 0.6, min(next_start, start_time + est))
-        clean_text, words = _build_word_timings(raw_text, start_time, end_time)
+        clean_text, words = _build_word_timings(raw_text, start_time, end_time, start_time - raw_start)
         out.append(
             {
                 "id": idx,
@@ -3383,62 +3314,57 @@ async def fetch_lyrics(
     artist: str = "",
     duration: float = 0.0,
     video_id: Optional[str] = None,
+    effective_start: float = 0.0,
 ) -> dict:
-    clean_vid = validate_video_id(video_id) if video_id else None
-    cache_key = (
-        f"{LYRICS_CACHE_VERSION}:vid:{clean_vid}"
-        if clean_vid
-        else f"{LYRICS_CACHE_VERSION}:q:{normalize_query(title)}:{int(duration)}"
-    )
+    clean_vid = validate_video_id(video_id)
+    if clean_vid and not title.strip():
+        metadata = (await search_youtube(clean_vid))[0]
+        title = metadata.get("title") or title
+        artist = artist or metadata.get("channelName") or ""
+        duration = duration or float(metadata.get("duration") or 0)
+    elif clean_vid and duration <= 0:
+        metadata = await asyncio.to_thread(persistent_cache.get_track_metadata, clean_vid)
+        duration = float((metadata or {}).get("duration") or 0)
 
-    # Layer 1: Fast in-memory LRU cache
-    cached = _lyrics_cache.get(cache_key)
-    if cached is not None:
-        return cached
+    identity = f"vid:{clean_vid}" if clean_vid else f"q:{normalize_query(title)}:{normalize_query(artist)}"
+    cache_key = f"{LYRICS_CACHE_VERSION}:{identity}:{round(duration, 1)}"
 
-    # Layer 2: Persistent 7-day SQLite cache on Mac mini
-    persisted = await asyncio.to_thread(persistent_cache.get_lyrics, cache_key, clean_vid)
-    if persisted is not None:
-        _lyrics_cache.set(cache_key, persisted, LYRICS_CACHE_TTL)
-        return persisted
+    async def resolve() -> dict:
+        cached = _lyrics_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        # Use the exact key so legacy timestamps or provisional durations never cross over.
+        persisted = await asyncio.to_thread(persistent_cache.get_lyrics, cache_key)
+        if persisted is not None:
+            _lyrics_cache.set(cache_key, persisted, LYRICS_CACHE_TTL)
+            return persisted
 
-    async def _resolve_lyrics() -> dict:
-        def _cache_and_return(payload: dict) -> dict:
-            _lyrics_cache.set(cache_key, payload, LYRICS_CACHE_TTL)
-            db_ttl = LYRICS_PERSISTENT_TTL if payload.get("type") != "none" else LYRICS_MISS_TTL
-            persistent_cache.set_lyrics(cache_key, clean_vid, payload, ttl_seconds=db_ttl)
-            return payload
+        payload = await _fetch_lyrics_uncached(title, artist, duration, clean_vid)
+        payload.setdefault("auto_offset", 0.0)
+        payload.setdefault("lrc_duration", None)
+        ttl = LYRICS_PERSISTENT_TTL if payload.get("type") != "none" else LYRICS_MISS_TTL
+        _lyrics_cache.set(cache_key, payload, min(ttl, LYRICS_CACHE_TTL))
+        await asyncio.to_thread(persistent_cache.set_lyrics, cache_key, clean_vid, payload, ttl)
+        return payload
 
-        return await _fetch_lyrics_uncached(
-            title=title,
-            artist=artist,
-            duration=duration,
-            video_id=clean_vid,
-            cache_and_return=_cache_and_return,
-        )
-
-    return await _lyrics_sf.do(cache_key, _resolve_lyrics)
+    payload = _lyrics_cache.get(cache_key)
+    if payload is None:
+        payload = await _lyrics_sf.do(cache_key, resolve)
+    if effective_start > 0 and payload.get("type") == "synced" and payload.get("source") == "LRCLib":
+        return {**payload, "auto_offset": -effective_start}
+    return payload
 
 
-def _scale_lrc_lines(lines: List[dict], ratio: float) -> List[dict]:
-    """Proportionally scales synced LRC line/word timestamps (e.g. for Remix / sped-up variants)."""
-    if not lines or abs(ratio - 1.0) < 0.005:
-        return lines
-    scaled: List[dict] = []
-    for ln in lines:
-        t = round(float(ln["time"]) * ratio, 3) if ln.get("time") is not None else None
-        et = round(float(ln["endTime"]) * ratio, 3) if ln.get("endTime") is not None else None
-        words = []
-        for w in ln.get("words") or []:
-            words.append(
-                {
-                    **w,
-                    "startTime": round(float(w["startTime"]) * ratio, 3),
-                    "endTime": round(float(w["endTime"]) * ratio, 3),
-                }
-            )
-        scaled.append({**ln, "time": t, "endTime": et, "words": words})
-    return scaled
+def _compute_auto_lyric_offset(duration: float, lrc_duration: float, intro_end: float, first_line: float) -> float:
+    if duration <= 0 or lrc_duration <= 0:
+        return 0.0
+    difference = duration - lrc_duration
+    if not 1.5 <= difference <= 22.0:
+        return 0.0
+    if intro_end > 0:
+        return intro_end
+    # Keep early vocals from being pushed past 35 seconds by the duration estimate.
+    return round(min(difference, 35.0 - first_line) if first_line < 35 else difference, 2)
 
 
 async def _fetch_lyrics_uncached(
@@ -3446,211 +3372,111 @@ async def _fetch_lyrics_uncached(
     artist: str,
     duration: float,
     video_id: Optional[str],
-    cache_and_return: Any,
 ) -> dict:
-    _cache_and_return = cache_and_return
-
-    # Step 1: Block Mashup / Nonstop / Mix > 8 minutes automatically
     if _is_mashup_or_long_mix(title, duration):
-        return _cache_and_return(
-            {
-                "type": "none",
-                "synced": False,
-                "isSynced": False,
-                "lines": [],
-                "source": "BinMusic",
-                "reason": "Không hỗ trợ lời bài hát cho bản Mix/Nonstop",
-            }
-        )
+        return {
+            "type": "none", "synced": False, "isSynced": False, "lines": [], "source": "BinMusic",
+            "reason": "Không hỗ trợ lời bài hát cho bản Mix/Nonstop",
+        }
 
     is_remix = _is_remix_variant(title, artist)
-    effective_duration = float(duration or 0.0)
-
-    # Step 2: Primary source — LRCLIB (/api/get exact lookup first, then /api/search fallback)
-    title_candidates = _extract_title_candidates(title, artist)
     cleaned_artist = _clean_lyrics_artist(artist)
-    artist_is_remix_channel = bool(_CHANNEL_HINT_RE.search(_strip_diacritics(artist)))
+    cleaned_title = _clean_lyrics_title(title, cleaned_artist)
+    versions = _lyric_versions(title)
     client = _get_yt_http_client()
 
-    # Step 2a: Direct exact lookup via https://lrclib.net/api/get (fast path)
-    if title_candidates and cleaned_artist and not artist_is_remix_channel and not is_remix:
-        primary_title = title_candidates[0]
-        get_params: Dict[str, Any] = {
-            "track_name": primary_title,
-            "artist_name": cleaned_artist,
-        }
-        if effective_duration > 0:
-            get_params["duration"] = int(round(effective_duration))
+    queries = [{"track_name": cleaned_title, "artist_name": cleaned_artist}] if cleaned_title else []
+    if cleaned_title and cleaned_artist:
+        queries.append({"track_name": cleaned_title})
+    plain_hit = None
+    for params in queries:
         try:
-            get_resp = await client.get(
-                "https://lrclib.net/api/get",
-                params=get_params,
-                headers={"User-Agent": "BinMusic/2.3 (Web)"},
-                timeout=5.0,
+            response = await client.get(
+                "https://lrclib.net/api/search", params=params,
+                headers={"User-Agent": "BinMusic/2.3 (Web)"}, timeout=5.0,
             )
-            if get_resp.status_code == 200:
-                exact_hit = get_resp.json()
-                if isinstance(exact_hit, dict) and _title_match_score(primary_title, exact_hit) >= 0.75:
-                    if exact_hit.get("syncedLyrics"):
-                        lines = _parse_lrc(exact_hit["syncedLyrics"])
-                        if lines:
-                            return _cache_and_return(
-                                {
-                                    "type": "synced",
-                                    "synced": True,
-                                    "isSynced": True,
-                                    "lines": lines,
-                                    "source": "LRCLib",
-                                    "isRemix": False,
-                                }
-                            )
-        except Exception:
-            pass
-
-    queries: List[Tuple[str, str]] = []  # (search_query, expected_core_title)
-    for cand in title_candidates:
-        if cleaned_artist and not artist_is_remix_channel:
-            queries.append((f"{cand} {cleaned_artist}".strip(), cand))
-        queries.append((cand, cand))
-
-    dedup_queries: List[Tuple[str, str]] = []
-    seen_q: Set[str] = set()
-    for q_str, expected in queries:
-        key = q_str.lower()
-        if q_str and key not in seen_q:
-            seen_q.add(key)
-            dedup_queries.append((q_str, expected))
-
-    # Step 2b: Fallback search via https://lrclib.net/api/search
-    for q_str, expected_title in dedup_queries:
-        try:
-            resp = await client.get(
-                "https://lrclib.net/api/search",
-                params={"q": q_str},
-                headers={"User-Agent": "BinMusic/2.3 (Web)"},
-                timeout=8.0,
-            )
-            if resp.status_code != 200:
-                continue
-            hits = resp.json()
-            if not isinstance(hits, list) or not hits:
-                continue
-
-            # Strictly validate title match (preserving Vietnamese diacritics) — reject any wrong song!
-            scored_hits: List[Tuple[float, float, dict]] = []
-            for h in hits:
-                if not isinstance(h, dict):
-                    continue
-                if not h.get("syncedLyrics") and not h.get("plainLyrics"):
-                    continue
-                t_score = _title_match_score(expected_title, h)
-                if t_score < 0.75:
-                    continue
-                h_dur = float(h.get("duration") or 0)
-                dur_diff = abs(h_dur - effective_duration) if (effective_duration > 0 and h_dur > 0) else 999.0
-                scored_hits.append((t_score, dur_diff, h))
-
-            if not scored_hits:
-                continue
-
-            # Sort by closest duration among strong title matches so exact audio version wins
-            scored_hits.sort(key=lambda item: (item[1], -round(item[0], 2)))
-
-            # Prioritize syncedLyrics (allow up to 20s diff for YouTube MVs with intros/outros; user has sync offset)
-            for _, dur_diff, hit in scored_hits:
-                if not hit.get("syncedLyrics"):
-                    continue
-                h_dur = float(hit.get("duration") or 0)
-                if not is_remix and (effective_duration <= 0 or dur_diff <= 20.0):
-                    lines = _parse_lrc(hit["syncedLyrics"])
-                    if lines:
-                        return _cache_and_return(
-                            {
-                                "type": "synced",
-                                "synced": True,
-                                "isSynced": True,
-                                "lines": lines,
-                                "source": "LRCLib",
-                                "isRemix": False,
-                            }
-                        )
-                elif is_remix and effective_duration > 0 and h_dur > 30:
-                    ratio = effective_duration / h_dur
-                    if 0.72 <= ratio <= 1.38:
-                        lines = _parse_lrc(hit["syncedLyrics"])
-                        if lines:
-                            return _cache_and_return(
-                                {
-                                    "type": "synced",
-                                    "synced": True,
-                                    "isSynced": True,
-                                    "lines": _scale_lrc_lines(lines, ratio),
-                                    "source": "LRCLib (Remix Sync)",
-                                    "isRemix": True,
-                                }
-                            )
-
-            # Plain lyrics fallback from LRCLIB
-            scored_hits.sort(key=lambda item: (-round(item[0], 2), item[1]))
-            best_hit = scored_hits[0][2]
-            raw_plain = best_hit.get("plainLyrics") or best_hit.get("syncedLyrics") or ""
-            plain_lines = _strip_lrc_to_plain_lines(raw_plain)
-            if plain_lines:
-                plain_text = "\n".join(ln["text"] for ln in plain_lines)
-                return _cache_and_return(
-                    {
-                        "type": "plain",
-                        "synced": False,
-                        "isSynced": False,
-                        "lines": plain_lines,
-                        "plain": plain_text,
-                        "plainLyrics": plain_text,
-                        "source": "LRCLib",
-                        "isRemix": is_remix,
-                        "note": "Lời bài hát này chưa hỗ trợ chạy theo nhịp",
-                    }
-                )
-        except Exception:
+            response.raise_for_status()
+            hits = response.json()
+        except (httpx.HTTPError, ValueError):
+            continue
+        if not isinstance(hits, list):
             continue
 
-    # Step 3: Automatic fallback to YouTube Transcript / Captions when not found on LRCLIB
+        candidates = []
+        for hit in hits:
+            if not isinstance(hit, dict) or hit.get("instrumental") or not (hit.get("syncedLyrics") or hit.get("plainLyrics")):
+                continue
+            title_score = _title_match_score(cleaned_title, hit)
+            if title_score < 0.75:
+                continue
+            try:
+                lrc_duration = float(hit.get("duration") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(lrc_duration) or lrc_duration < 0:
+                continue
+            difference = abs(duration - lrc_duration) if duration and lrc_duration else float("inf")
+            hit_title = str(hit.get("trackName") or hit.get("name") or "")
+            matches_version = versions == _lyric_versions(f"{hit_title} {hit.get('albumName') or ''}")
+            matches_artist = _normalize_vn_title(cleaned_artist) == _normalize_vn_title(str(hit.get("artistName") or ""))
+            candidates.append((not matches_version, difference, not matches_artist, -title_score, lrc_duration, hit))
+
+        candidates.sort(key=lambda item: item[:4])
+        if candidates and plain_hit is None:
+            plain_hit = candidates[0][-1]
+        for wrong_version, difference, _, _, lrc_duration, hit in candidates:
+            if wrong_version or (duration > 0 and difference > 25) or not isinstance(hit.get("syncedLyrics"), str):
+                continue
+            synced = hit["syncedLyrics"]
+            lines = _parse_lrc(synced)
+            if not lines:
+                continue
+            intro_end = 0.0
+            if video_id and 1.5 <= duration - lrc_duration <= 22.0:
+                sponsor = await fetch_sponsorblock_segments(video_id)
+                intro_end = max((
+                    segment["end"] for segment in sponsor["segments"]
+                    if segment.get("category") == "music_offtopic"
+                    and 0 <= segment["start"] <= 0.5 and segment["end"] <= duration
+                ), default=0.0)
+            return {
+                "type": "synced", "synced": True, "isSynced": True, "lines": lines,
+                "source": "LRCLib", "isRemix": is_remix,
+                "synced_lyrics": synced,
+                "plain_lyrics": hit.get("plainLyrics") or "\n".join(line["text"] for line in lines),
+                "auto_offset": _compute_auto_lyric_offset(duration, lrc_duration, intro_end, lines[0]["time"]),
+                "lrc_duration": lrc_duration or None,
+            }
+
+    if plain_hit:
+        plain_lines = _strip_lrc_to_plain_lines(plain_hit.get("plainLyrics") or plain_hit.get("syncedLyrics") or "")
+        if plain_lines:
+            plain_text = "\n".join(line["text"] for line in plain_lines)
+            return {
+                "type": "plain", "synced": False, "isSynced": False, "lines": plain_lines,
+                "plain": plain_text, "plainLyrics": plain_text, "plain_lyrics": plain_text,
+                "source": "LRCLib", "isRemix": is_remix,
+                "note": "Lời bài hát này chưa hỗ trợ chạy theo nhịp",
+            }
+
+    # Captions already use the video's timeline and need no LRCLib offset.
     if video_id:
         yt_captions, yt_duration = await _fetch_youtube_manual_captions(video_id)
-        if effective_duration <= 0 and yt_duration > 0:
-            effective_duration = yt_duration
-        if _is_mashup_or_long_mix(title, effective_duration):
-            return _cache_and_return(
-                {
-                    "type": "none",
-                    "synced": False,
-                    "isSynced": False,
-                    "lines": [],
-                    "source": "BinMusic",
-                    "reason": "Không hỗ trợ lời bài hát cho bản Mix/Nonstop",
-                }
-            )
+        if _is_mashup_or_long_mix(title, duration or yt_duration):
+            return {
+                "type": "none", "synced": False, "isSynced": False, "lines": [], "source": "BinMusic",
+                "reason": "Không hỗ trợ lời bài hát cho bản Mix/Nonstop",
+            }
         if yt_captions:
-            return _cache_and_return(
-                {
-                    "type": "synced",
-                    "synced": True,
-                    "isSynced": True,
-                    "lines": yt_captions,
-                    "source": "YouTube Transcript",
-                    "isRemix": is_remix,
-                }
-            )
+            return {
+                "type": "synced", "synced": True, "isSynced": True, "lines": yt_captions,
+                "source": "YouTube Transcript", "isRemix": is_remix,
+            }
 
-    return _cache_and_return(
-        {
-            "type": "none",
-            "synced": False,
-            "isSynced": False,
-            "lines": [],
-            "source": "BinMusic",
-            "reason": "Chưa tìm thấy lời cho bài hát này",
-        }
-    )
+    return {
+        "type": "none", "synced": False, "isSynced": False, "lines": [], "source": "BinMusic",
+        "reason": "Chưa tìm thấy lời cho bài hát này",
+    }
 
 
 # ---------------------------------------------------------------------------

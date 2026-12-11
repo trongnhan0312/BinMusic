@@ -3161,57 +3161,6 @@ button:disabled {
   transform: translateX(-50%) scale(0.96);
 }
 
-.lyrics-offset-bar {
-  position: absolute;
-  right: 4px;
-  bottom: 6px;
-  z-index: 6;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border-radius: 999px;
-  background: rgba(12, 18, 26, 0.64);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(16px) saturate(150%);
-  -webkit-backdrop-filter: blur(16px) saturate(150%);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
-}
-
-.lyrics-offset-btn {
-  padding: 4px 9px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 700;
-  color: rgba(255, 255, 255, 0.78);
-  background: transparent;
-  transition: background-color 160ms ease, color 160ms ease;
-  cursor: pointer;
-}
-
-.lyrics-offset-btn:active {
-  background: rgba(255, 255, 255, 0.14);
-  color: #ffffff;
-}
-
-.lyrics-offset-val {
-  min-width: 44px;
-  padding: 4px 6px;
-  border-radius: 999px;
-  text-align: center;
-  font-size: 11px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  color: rgba(255, 255, 255, 0.72);
-  background: rgba(255, 255, 255, 0.06);
-  cursor: pointer;
-}
-
-.lyrics-offset-val.is-shifted {
-  color: #2ee6b6;
-  background: rgba(46, 230, 182, 0.14);
-}
-
 @keyframes lyrics-pill-in {
   from {
     opacity: 0;

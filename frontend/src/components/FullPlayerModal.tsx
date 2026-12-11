@@ -130,7 +130,7 @@ const FullPlayerLyricsSection: React.FC<{
   getAudioElement: () => HTMLAudioElement | null;
   onSeek: (seconds: number) => void;
 }> = React.memo(({ track, isPlaying, isActivePage, isAudioLoading, getAudioElement, onSeek }) => {
-  const { currentTime, duration } = usePlayerProgress();
+  const { currentTime, lyricIntroStart, mediaDuration } = usePlayerProgress();
   return (
     <LyricsView
       track={track}
@@ -138,11 +138,9 @@ const FullPlayerLyricsSection: React.FC<{
       isPlaying={isPlaying}
       isActivePage={isActivePage}
       isAudioLoading={isAudioLoading}
-      audioDuration={duration}
-      getExactCurrentTime={() => {
-        const audio = getAudioElement();
-        return audio && Number.isFinite(audio.currentTime) ? audio.currentTime : currentTime;
-      }}
+      audioDuration={mediaDuration}
+      lyricIntroStart={lyricIntroStart}
+      getAudioElement={getAudioElement}
       onSeek={onSeek}
     />
   );
@@ -788,7 +786,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
               <FullPlayerLyricsSection
                 track={currentTrack}
                 isPlaying={isPlaying}
-                isActivePage={centerPage === 1}
+                isActivePage={isOpen && centerPage === 1 && !isPlayingAd}
                 isAudioLoading={isLoading || isBuffering}
                 getAudioElement={getAudioElement}
                 onSeek={seek}

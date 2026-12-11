@@ -99,6 +99,8 @@ type PlaybackLoadTiming = {
 interface PlayerProgressValue {
   currentTime: number;
   duration: number;
+  lyricIntroStart: number;
+  mediaDuration: number;
 }
 
 interface PlayerContextValue {
@@ -160,7 +162,7 @@ interface PlayerContextValue {
 }
 
 const PlayerContext = createContext<PlayerContextValue | null>(null);
-const PlayerProgressContext = createContext<PlayerProgressValue>({ currentTime: 0, duration: 0 });
+const PlayerProgressContext = createContext<PlayerProgressValue>({ currentTime: 0, duration: 0, lyricIntroStart: 0, mediaDuration: 0 });
 
 export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
@@ -815,6 +817,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const shouldPlayRef = useRef(false);
   const savedTimeRef = useRef<number>(initialPersisted.current?.lastPosition ?? 0);
   const pendingSeekRef = useRef<number | null>(null);
+  const pendingLyricIntroRef = useRef<number | null>(null);
+  const [lyricIntroStart, setLyricIntroStart] = useState(0);
+  const [mediaDuration, setMediaDuration] = useState(0);
   const skipDebounceTimerRef = useRef<number | null>(null);
   const voiceResumeTimerRef = useRef<number | null>(null);
   const stallTimerRef = useRef<number | null>(null);
@@ -1341,6 +1346,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       cancelMidSkipRaf();
       sponsorOutroAtRef.current = null;
       sponsorIntroSkippedRef.current = resumeSeconds > 0;
+      pendingLyricIntroRef.current = null;
+      if (!forceCacheBust && resumeSeconds <= 0) {
+        setLyricIntroStart(0);
+        setMediaDuration(0);
+      }
       activeSponsorRawRef.current = [];
       activeSponsorTimelineRef.current = null;
       skippedSegmentIdsRef.current.clear();
@@ -1655,14 +1665,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   if (curAudio.currentTime < 1.5 && curAudio.currentTime < startSeekTo - 0.5) {
                     try {
                       curAudio.currentTime = startSeekTo;
+                      setLyricIntroStart(startSeekTo);
                       savedTimeRef.current = startSeekTo;
                       setCurrentTime(startSeekTo);
                     } catch {
                       pendingSeekRef.current = startSeekTo;
+                      pendingLyricIntroRef.current = startSeekTo;
                     }
                   }
                 } else if (!curAudio || curAudio.currentTime < 1.5) {
                   pendingSeekRef.current = startSeekTo;
+                  pendingLyricIntroRef.current = startSeekTo;
                 }
               }
             })
@@ -2190,6 +2203,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             ? audio.duration
             : 0;
       const upper = activeDur > 0.5 ? Math.max(activeDur - 0.5, 0) : Math.max(activeDur, 0);
+      pendingLyricIntroRef.current = null;
       const clamped = upper > 0 ? Math.max(0, Math.min(seconds, upper)) : Math.max(0, seconds);
       savedTimeRef.current = clamped;
       setCurrentTime(clamped);
@@ -2879,6 +2893,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                       ? promotedTimeline.effectiveEnd
                       : null;
                   sponsorIntroSkippedRef.current = true;
+                  const introStart = promotedTimeline?.effectiveStart ?? 0;
+                  setLyricIntroStart(newDeck.currentTime >= introStart - 0.25 ? introStart : 0);
+                  setMediaDuration(Number.isFinite(newDeck.duration) ? newDeck.duration : 0);
                   skippedSegmentIdsRef.current.clear();
 
                   nextDeckSponsorRawRef.current = [];
@@ -3095,11 +3112,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         pendingSeekRef.current = null;
         try {
           audio.currentTime = target;
+          if (pendingLyricIntroRef.current === target) setLyricIntroStart(target);
         } catch {
           // ignore
+        } finally {
+          pendingLyricIntroRef.current = null;
         }
       }
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        if (!isPlayingAdRef.current) setMediaDuration(audio.duration);
         const authDur = authoritativeDurationRef.current;
         const resolved = authDur > 1 && audio.duration > authDur + 5 ? authDur : audio.duration;
         setDuration(resolved);
@@ -3285,8 +3306,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         pendingSeekRef.current = null;
         try {
           audio.currentTime = target;
+          if (pendingLyricIntroRef.current === target) setLyricIntroStart(target);
         } catch {
           // ignore
+        } finally {
+          pendingLyricIntroRef.current = null;
         }
       }
       if (shouldPlayRef.current && audio.paused) {
@@ -3893,8 +3917,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   );
 
   const progressContextValue = useMemo<PlayerProgressValue>(
-    () => ({ currentTime, duration }),
-    [currentTime, duration]
+    () => ({ currentTime, duration, lyricIntroStart, mediaDuration }),
+    [currentTime, duration, lyricIntroStart, mediaDuration]
   );
 
   return (

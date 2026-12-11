@@ -10,55 +10,13 @@ interface LyricsViewProps {
   isActivePage: boolean;
   isAudioLoading?: boolean;
   audioDuration?: number;
-  getExactCurrentTime: () => number;
+  lyricIntroStart: number;
+  getAudioElement: () => HTMLAudioElement | null;
   onSeek: (time: number) => void;
 }
 
 const USER_SCROLL_PAUSE_MS = 4000;
-const LYRICS_OFFSET_STORAGE_KEY = 'binmusic_lyrics_offset_v1';
-const LYRICS_OFFSET_MIN = -10;
-const LYRICS_OFFSET_MAX = 10;
-const LYRICS_OFFSET_STEP = 0.5;
 const ENHANCED_WORD_RE = /<(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?>/g;
-
-function readSavedLyricsOffset(videoID: string): number {
-  try {
-    const raw = localStorage.getItem(LYRICS_OFFSET_STORAGE_KEY);
-    if (!raw) return 0;
-    const map = JSON.parse(raw) as Record<string, number>;
-    const val = Number(map[videoID]);
-    return Number.isFinite(val) ? Math.max(LYRICS_OFFSET_MIN, Math.min(LYRICS_OFFSET_MAX, val)) : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function saveLyricsOffset(videoID: string, offset: number): void {
-  try {
-    const raw = localStorage.getItem(LYRICS_OFFSET_STORAGE_KEY);
-    const map: Record<string, number> = raw ? (JSON.parse(raw) as Record<string, number>) : {};
-    if (Math.abs(offset) < 0.01) {
-      delete map[videoID];
-    } else {
-      map[videoID] = Number(offset.toFixed(1));
-    }
-    const keys = Object.keys(map);
-    if (keys.length > 100) {
-      for (const k of keys.slice(0, keys.length - 100)) {
-        delete map[k];
-      }
-    }
-    localStorage.setItem(LYRICS_OFFSET_STORAGE_KEY, JSON.stringify(map));
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
-function formatOffsetLabel(offset: number): string {
-  const rounded = Math.round(offset * 10) / 10;
-  if (Math.abs(rounded) < 0.05) return '0.0s';
-  return `${rounded > 0 ? '+' : ''}${rounded.toFixed(1)}s`;
-}
 
 function parseWordTs(minStr: string, secStr: string, fracStr?: string): number {
   const mins = Number(minStr) || 0;
@@ -101,6 +59,45 @@ function normalizeLyricLine(line: LyricLine): LyricLine {
   return { ...line, text: cleanTokens.join(' '), words };
 }
 
+const SyncedLyricLine = React.memo(({
+  line, index, state, effectiveTime, setLineRef, seekToLine,
+}: {
+  line: LyricLine;
+  index: number;
+  state: 'active' | 'past' | 'upcoming';
+  effectiveTime?: number;
+  setLineRef: (index: number, element: HTMLButtonElement | null) => void;
+  seekToLine: (time: number | null) => void;
+}) => (
+  <button
+    type="button"
+    ref={(element) => setLineRef(index, element)}
+    className={`apple-lyric-line is-${state}`}
+    onClick={() => seekToLine(line.time)}
+  >
+    {effectiveTime !== undefined && line.words.length > 0 ? (
+      <span className="apple-lyric-words">
+        {line.words.map((word, wordIndex) => {
+          const span = Math.max(0.08, word.endTime - word.startTime);
+          const progress = Math.round(Math.max(0, Math.min(1, (effectiveTime - word.startTime) / span)) * 100);
+          const singing = effectiveTime >= word.startTime && effectiveTime < word.endTime;
+          return (
+            <React.Fragment key={word.id}>
+              {wordIndex > 0 ? ' ' : ''}
+              <span
+                className={`apple-word ${singing ? 'is-singing' : ''} ${progress >= 100 ? 'is-done' : ''}`}
+                style={{ ['--word-pct' as string]: `${progress}%` }}
+              >
+                {word.text}
+              </span>
+            </React.Fragment>
+          );
+        })}
+      </span>
+    ) : line.text}
+  </button>
+));
+
 export const LyricsView: React.FC<LyricsViewProps> = React.memo(
   ({
     track,
@@ -109,27 +106,20 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
     isActivePage,
     isAudioLoading = false,
     audioDuration = 0,
-    getExactCurrentTime,
+    lyricIntroStart,
+    getAudioElement,
     onSeek,
   }) => {
     const [lyrics, setLyrics] = useState<TrackLyrics | null>(null);
     const [isLoading, setIsLoading] = useState(true);
     const [smoothTime, setSmoothTime] = useState(currentTime);
-    const [lyricsOffset, setLyricsOffset] = useState<number>(() =>
-      readSavedLyricsOffset(track.videoID)
-    );
     const [isUserScrolling, setIsUserScrolling] = useState(false);
 
     const scrollContainerRef = useRef<HTMLDivElement | null>(null);
     const lineRefs = useRef<Record<number, HTMLButtonElement | null>>({});
     const userScrollPauseUntilRef = useRef<number>(0);
     const userScrollTimerRef = useRef<number | null>(null);
-    const getExactTimeRef = useRef(getExactCurrentTime);
-    getExactTimeRef.current = getExactCurrentTime;
-
-    // Reload saved per-track sync offset whenever track changes
     useEffect(() => {
-      setLyricsOffset(readSavedLyricsOffset(track.videoID));
       setIsUserScrolling(false);
       userScrollPauseUntilRef.current = 0;
       if (userScrollTimerRef.current !== null) {
@@ -146,28 +136,12 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
       };
     }, []);
 
-    const adjustOffset = useCallback(
-      (delta: number) => {
-        setLyricsOffset((prev) => {
-          const next = Math.max(
-            LYRICS_OFFSET_MIN,
-            Math.min(LYRICS_OFFSET_MAX, Math.round((prev + delta) * 10) / 10)
-          );
-          saveLyricsOffset(track.videoID, next);
-          return next;
-        });
-      },
-      [track.videoID]
-    );
-
-    const resetOffset = useCallback(() => {
-      setLyricsOffset(0);
-      saveLyricsOffset(track.videoID, 0);
-    }, [track.videoID]);
-
     const normalizedLines = useMemo(() => {
       if (!lyrics?.lines) return [];
-      return lyrics.lines.map(normalizeLyricLine);
+      const lines = lyrics.lines.map(normalizeLyricLine);
+      return lyrics.type === 'synced' || (lyrics.synced ?? lyrics.isSynced)
+        ? lines.filter((line) => line.time !== null).sort((a, b) => a.time! - b.time!)
+        : lines;
     }, [lyrics]);
 
     const resolvedMode: 'synced' | 'plain' | 'none' = useMemo(() => {
@@ -178,26 +152,41 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
       return 'synced';
     }, [lyrics, normalizedLines.length]);
 
-    // Keep synced immediately on seek / pause / track change
     useEffect(() => {
-      setSmoothTime(getExactTimeRef.current());
-    }, [currentTime, isPlaying, isAudioLoading, track.videoID]);
+      if (isPlaying && !isAudioLoading) return;
+      const audio = getAudioElement();
+      setSmoothTime(audio && Number.isFinite(audio.currentTime) ? audio.currentTime : currentTime);
+    }, [currentTime, getAudioElement, isPlaying, isAudioLoading, track.videoID]);
 
-    // 60fps word-level progress ticker (active ONLY when Lyrics tab is visible, playing, and tab not hidden)
     useEffect(() => {
       if (!isActivePage || resolvedMode !== 'synced' || !isPlaying || isAudioLoading) return;
       let rafId: number | null = null;
-      const tick = () => {
+      let lastDeck: HTMLAudioElement | null = null;
+      let lastAudioTime = -1;
+      let lastAudioTickPerfTime = 0;
+      const tick = (now: number) => {
         if (document.hidden) {
           rafId = null;
           return;
         }
-        const exact = getExactTimeRef.current();
-        setSmoothTime((prev) => (Math.abs(prev - exact) >= 0.016 ? exact : prev));
+        const deck = getAudioElement();
+        if (deck && Number.isFinite(deck.currentTime)) {
+          const sampled = deck.currentTime;
+          const canAdvance = !deck.paused && !deck.ended && !deck.seeking && deck.readyState >= 3;
+          if (deck !== lastDeck || sampled !== lastAudioTime || !canAdvance) {
+            lastDeck = deck;
+            lastAudioTime = sampled;
+            lastAudioTickPerfTime = now;
+          }
+          const elapsed = canAdvance ? Math.min((now - lastAudioTickPerfTime) / 1000, 0.35) : 0;
+          const projected = sampled + elapsed * deck.playbackRate;
+          setSmoothTime(Number.isFinite(deck.duration) ? Math.min(projected, deck.duration) : projected);
+        }
         rafId = window.requestAnimationFrame(tick);
       };
       const startLoop = () => {
         if (rafId !== null || document.hidden) return;
+        lastDeck = null;
         rafId = window.requestAnimationFrame(tick);
       };
       const stopLoop = () => {
@@ -216,9 +205,9 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
         stopLoop();
         document.removeEventListener('visibilitychange', onVisChange);
       };
-    }, [isActivePage, resolvedMode, isPlaying, isAudioLoading]);
+    }, [getAudioElement, isActivePage, resolvedMode, isPlaying, isAudioLoading, track.videoID]);
 
-    const queryDuration = track.duration > 0 ? track.duration : Math.round(audioDuration);
+    const queryDuration = Math.round(audioDuration > 0 ? audioDuration : track.duration || 0);
 
     useEffect(() => {
       let active = true;
@@ -245,20 +234,21 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
       };
     }, [track.videoID, track.title, track.channelName, queryDuration]);
 
-    const effectiveTime = smoothTime + lyricsOffset;
+    // The deck uses absolute media time even after SponsorBlock seeks past the intro.
+    const autoOffset = lyrics?.source === 'LRCLib' && lyricIntroStart > 0
+      ? lyricIntroStart : (lyrics?.auto_offset ?? 0);
+    const effectiveTime = smoothTime - autoOffset + 0.12;
 
     const activeIndex = useMemo(() => {
       if (resolvedMode !== 'synced') return -1;
-      let matched = -1;
-      for (let i = 0; i < normalizedLines.length; i++) {
-        const lineTime = normalizedLines[i].time;
-        if (lineTime !== null && lineTime <= effectiveTime) {
-          matched = i;
-        } else {
-          break;
-        }
+      let lo = 0;
+      let hi = normalizedLines.length;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (normalizedLines[mid].time! <= effectiveTime) lo = mid + 1;
+        else hi = mid;
       }
-      return matched;
+      return lo - 1;
     }, [resolvedMode, normalizedLines, effectiveTime]);
 
     const scrollToLineIndex = useCallback((idx: number) => {
@@ -272,7 +262,7 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
       const elTopInScroll = elRect.top - containerRect.top + container.scrollTop;
       const targetTop = Math.max(
         0,
-        elTopInScroll - container.clientHeight * 0.46 + elRect.height * 0.5
+        elTopInScroll - (container.clientHeight - elRect.height) / 2
       );
       container.scrollTo({
         top: targetTop,
@@ -308,6 +298,21 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
       if (Date.now() < userScrollPauseUntilRef.current) return;
       scrollToLineIndex(activeIndex);
     }, [isActivePage, resolvedMode, activeIndex, scrollToLineIndex]);
+
+    const setLineRef = useCallback((index: number, element: HTMLButtonElement | null) => {
+      lineRefs.current[index] = element;
+    }, []);
+
+    const seekToLine = useCallback((time: number | null) => {
+      if (time === null) return;
+      userScrollPauseUntilRef.current = 0;
+      setIsUserScrolling(false);
+      if (userScrollTimerRef.current !== null) {
+        window.clearTimeout(userScrollTimerRef.current);
+        userScrollTimerRef.current = null;
+      }
+      onSeek(Math.max(0, time + autoOffset));
+    }, [autoOffset, onSeek]);
 
     if (isLoading) {
       return (
@@ -366,61 +371,17 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
           onWheel={pauseAutoScrollForUser}
         >
           <div className="lyrics-list apple-lyrics-list">
-            {normalizedLines.map((line, index) => {
-              const isActive = index === activeIndex;
-              const isPast = activeIndex >= 0 && index < activeIndex;
-              const isUpcoming = activeIndex < 0 || index > activeIndex;
-
-              return (
-                <button
-                  key={line.id}
-                  type="button"
-                  ref={(el) => {
-                    lineRefs.current[index] = el;
-                  }}
-                  className={`apple-lyric-line ${isActive ? 'is-active' : ''} ${isPast ? 'is-past' : ''} ${isUpcoming ? 'is-upcoming' : ''}`}
-                  onClick={() => {
-                    if (line.time !== null) {
-                      userScrollPauseUntilRef.current = 0;
-                      setIsUserScrolling(false);
-                      if (userScrollTimerRef.current !== null) {
-                        window.clearTimeout(userScrollTimerRef.current);
-                        userScrollTimerRef.current = null;
-                      }
-                      onSeek(Math.max(0, line.time - lyricsOffset));
-                    }
-                  }}
-                >
-                  {isActive && line.words.length > 0 ? (
-                    <span className="apple-lyric-words">
-                      {line.words.map((w, wIdx) => {
-                        const span = Math.max(0.08, w.endTime - w.startTime);
-                        const pct =
-                          effectiveTime <= w.startTime
-                            ? 0
-                            : effectiveTime >= w.endTime
-                              ? 100
-                              : Math.round(((effectiveTime - w.startTime) / span) * 100);
-                        const isWordActive = effectiveTime >= w.startTime && effectiveTime < w.endTime;
-                        return (
-                          <React.Fragment key={w.id}>
-                            {wIdx > 0 ? ' ' : ''}
-                            <span
-                              className={`apple-word ${isWordActive ? 'is-singing' : ''} ${pct >= 100 ? 'is-done' : ''}`}
-                              style={{ ['--word-pct' as string]: `${pct}%` }}
-                            >
-                              {w.text}
-                            </span>
-                          </React.Fragment>
-                        );
-                      })}
-                    </span>
-                  ) : (
-                    line.text
-                  )}
-                </button>
-              );
-            })}
+            {normalizedLines.map((line, index) => (
+              <SyncedLyricLine
+                key={line.id}
+                index={index}
+                line={line}
+                state={index === activeIndex ? 'active' : index < activeIndex ? 'past' : 'upcoming'}
+                effectiveTime={index === activeIndex ? effectiveTime : undefined}
+                setLineRef={setLineRef}
+                seekToLine={seekToLine}
+              />
+            ))}
 
             <div className="lyrics-footer">
               <div className="lyrics-source">
@@ -442,38 +403,6 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
           </button>
         )}
 
-        {/* Sync Offset Control (-0.5s | 0.0s | +0.5s) persisted per track */}
-        <div
-          className="lyrics-offset-bar"
-          role="group"
-          aria-label="Điều chỉnh đồng bộ lời bài hát"
-          onTouchStart={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            className="lyrics-offset-btn"
-            onClick={() => adjustOffset(-LYRICS_OFFSET_STEP)}
-            title="Lời chạy chậm hơn 0.5 giây"
-          >
-            -0.5s
-          </button>
-          <button
-            type="button"
-            className={`lyrics-offset-val ${Math.abs(lyricsOffset) >= 0.05 ? 'is-shifted' : ''}`}
-            onClick={resetOffset}
-            title="Chạm để đặt lại về 0.0s"
-          >
-            {formatOffsetLabel(lyricsOffset)}
-          </button>
-          <button
-            type="button"
-            className="lyrics-offset-btn"
-            onClick={() => adjustOffset(LYRICS_OFFSET_STEP)}
-            title="Lời chạy sớm hơn 0.5 giây"
-          >
-            +0.5s
-          </button>
-        </div>
       </div>
     );
   }

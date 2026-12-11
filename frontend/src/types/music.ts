@@ -109,6 +109,8 @@ export interface TrackLyrics {
   lines: LyricLine[];
   plain?: string;
   plainLyrics?: string;
+  auto_offset?: number;
+  lrc_duration?: number | null;
   synced?: boolean;
   isSynced: boolean;
   source: string;

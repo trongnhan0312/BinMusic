@@ -1101,7 +1101,7 @@ export async function fetchRadioTracks(
   return data.tracks ?? [];
 }
 
-const CLIENT_LYRICS_CACHE_KEY = 'binmusic_lyrics_cache_v1';
+const CLIENT_LYRICS_CACHE_KEY = 'binmusic_lyrics_cache_v2';
 const CLIENT_LYRICS_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const CLIENT_LYRICS_MAX = 60;
 const _clientLyricsCache = new Map<string, { lyrics: TrackLyrics | null; expiresAt: number }>();
@@ -1149,7 +1149,8 @@ export async function fetchTrackLyrics(
   signal?: AbortSignal
 ): Promise<TrackLyrics | null> {
   hydrateClientLyricsCache();
-  const cached = _clientLyricsCache.get(track.videoID);
+  const cacheKey = `${track.videoID}:${track.duration || 0}`;
+  const cached = _clientLyricsCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.lyrics;
   }
@@ -1157,13 +1158,14 @@ export async function fetchTrackLyrics(
     title: track.title,
     artist: track.channelName,
     duration: String(track.duration || 0),
+    sync: 'auto',
   });
   const data = await fetchJson<{ lyrics: TrackLyrics | null }>(
     `/lyrics/${encodeURIComponent(track.videoID)}?${params.toString()}`,
     { signal }
   );
   const lyrics = data.lyrics ?? null;
-  _clientLyricsCache.set(track.videoID, {
+  _clientLyricsCache.set(cacheKey, {
     lyrics,
     expiresAt: Date.now() + CLIENT_LYRICS_TTL_MS,
   });
