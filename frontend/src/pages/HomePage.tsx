@@ -23,6 +23,7 @@ import {
   prefetchTrackStreams,
 } from '../services/api';
 import {
+  HomeItem,
   HomeSection,
   RemotePlaylist,
   Track,
@@ -43,7 +44,30 @@ interface HomePageProps {
 
 const FEATURED_SECTION_ID = 'binmusic-curated-collections';
 const PRIMARY_SECTION_ID = 'personalized-music-primary';
-const MAX_RECOMMENDATION_SEEDS = 3;
+const MAX_RECOMMENDATION_SEEDS = 4;
+const RECOMMENDATION_BATCH_SIZE = 18;
+const MIN_RECOMMENDATION_CARDS = 6;
+
+type RecommendationStatus = 'idle' | 'loading' | 'error' | 'done';
+type ExpandedRecommendation = Extract<HomeItem, { kind: 'track' }> & { fromExpansion: true };
+
+function isRecommendationSection(section: HomeSection): boolean {
+  const title = section.title.trim().toLocaleLowerCase('vi');
+  return section.id === PRIMARY_SECTION_ID || section.id === 'personalized-music-secondary' ||
+    title === 'đề xuất cho bạn' || title === 'gợi ý theo gu nghe';
+}
+
+function recommendationSeedId(item: HomeItem): string {
+  if (item.kind === 'track') return `track:${item.track.videoID}`;
+  const playlist = item.playlist;
+  return `playlist:${(playlist.playlistId || playlist.browseId || playlist.id).replace(/^VL/, '')}`;
+}
+
+function collectVideoIds(sections: HomeSection[]): Set<string> {
+  return new Set(sections.flatMap(section =>
+    section.items.flatMap(item => item.kind === 'track' ? [item.track.videoID] : [])
+  ));
+}
 
 export const HomePage: React.FC<HomePageProps> = React.memo(({
   authRevision,
@@ -70,7 +94,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
   );
   const [isLoading, setIsLoading] = useState(() => !getCachedHomeFeed('music'));
   const [isLoadingMore, setIsLoadingMore] = useState(false);
-  const [recommendationLoad, setRecommendationLoad] = useState<'idle' | 'loading' | 'error' | 'done'>('idle');
+  const [recommendationLoad, setRecommendationLoad] = useState<Record<string, RecommendationStatus>>({});
   const [quickPlayingId, setQuickPlayingId] = useState<string | null>(null);
   const collections = useMemo(() =>
     sections.find((section) => section.id === FEATURED_SECTION_ID)?.items.flatMap(
@@ -83,8 +107,9 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const feedRevision = useRef(0);
   const loadingMoreRef = useRef(false);
-  const recommendationRequest = useRef<AbortController | null>(null);
-  const triedRecommendationSeeds = useRef(new Set<string>());
+  const recommendationRequests = useRef(new Map<string, AbortController>());
+  const triedRecommendationSeeds = useRef(new Map<string, Set<string>>());
+  const addedRecommendationIds = useRef(new Set<string>());
   const loadInitial = useCallback(
     async (showLoader = true, forceRefresh = false) => {
       const revision = ++feedRevision.current;
@@ -134,10 +159,12 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
 
   useEffect(() => {
     triedRecommendationSeeds.current.clear();
-    setRecommendationLoad('idle');
+    addedRecommendationIds.current.clear();
+    setRecommendationLoad({});
+    const requests = recommendationRequests.current;
     return () => {
-      recommendationRequest.current?.abort();
-      recommendationRequest.current = null;
+      for (const controller of requests.values()) controller.abort();
+      requests.clear();
     };
   }, [authRevision, homeRefreshRevision]);
 
@@ -197,7 +224,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
         }
         return merged;
       });
-      setContinuationToken(next.continuationToken ?? null);
+      setContinuationToken(next.continuationToken === continuationToken ? null : next.continuationToken ?? null);
     } catch {
       if (revision === feedRevision.current) setContinuationToken(null);
     } finally {
@@ -206,57 +233,71 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
     }
   }, [continuationToken, feedMode, isLoading]);
 
-  const loadMoreRecommendations = async (sectionTracks: Track[]) => {
-    if (isLoading || recommendationRequest.current || recommendationLoad === 'done') return;
+  const loadMoreRecommendations = useCallback(async (section: HomeSection) => {
+    const sectionId = section.id;
+    const requests = recommendationRequests.current;
+    if (isLoading || requests.has(sectionId) || recommendationLoad[sectionId] === 'done') return;
     const controller = new AbortController();
-    recommendationRequest.current = controller;
-    setRecommendationLoad('loading');
-    const seen = new Set(sections.flatMap(section =>
-      section.items.flatMap(item => item.kind === 'track' ? [item.track.videoID] : [])
-    ));
-    const seeds = sectionTracks.slice(0, MAX_RECOMMENDATION_SEEDS);
-    const tried = triedRecommendationSeeds.current;
+    requests.set(sectionId, controller);
+    const setStatus = (status: RecommendationStatus) => setRecommendationLoad(current => ({
+      ...current,
+      [sectionId]: status,
+    }));
+    setStatus('loading');
+
+    const seeds = section.items.filter(item => !('fromExpansion' in item)).slice(0, MAX_RECOMMENDATION_SEEDS);
+    const tried = triedRecommendationSeeds.current.get(sectionId) ?? new Set<string>();
+    triedRecommendationSeeds.current.set(sectionId, tried);
+    const added = addedRecommendationIds.current;
+    const seen = collectVideoIds(sections);
+    let failed = false;
+
     try {
       for (const seed of seeds) {
-        if (tried.has(seed.videoID)) continue;
-        const related = await fetchRadioTracks(seed, [...seen], 18, controller.signal);
+        const seedId = recommendationSeedId(seed);
+        if (tried.has(seedId)) continue;
+        let related: Track[];
+        try {
+          related = seed.kind === 'track'
+            ? await fetchRadioTracks(seed.track, [...added, ...seen], RECOMMENDATION_BATCH_SIZE, controller.signal)
+            : await fetchRemotePlaylistTracks(seed.playlist, controller.signal);
+        } catch {
+          if (controller.signal.aborted) return;
+          failed = true;
+          continue;
+        }
         if (controller.signal.aborted) return;
-        tried.add(seed.videoID);
-        const fresh = related.filter(track => {
-          if (seen.has(track.videoID)) return false;
-          seen.add(track.videoID);
-          return true;
-        });
+        tried.add(seedId);
+        const fresh: ExpandedRecommendation[] = [];
+        for (const track of related) {
+          if (!track.videoID || seen.has(track.videoID) || added.has(track.videoID)) continue;
+          added.add(track.videoID);
+          fresh.push({ kind: 'track', id: track.videoID, track, fromExpansion: true });
+          if (fresh.length === RECOMMENDATION_BATCH_SIZE) break;
+        }
         if (!fresh.length) continue;
-        setSections(current => {
-          const existing = new Set(current.flatMap(section =>
-            section.items.flatMap(item => item.kind === 'track' ? [item.track.videoID] : [])
-          ));
-          return current.map(section => section.id === PRIMARY_SECTION_ID ? {
-            ...section,
-            items: [
-              ...section.items,
-              ...fresh.filter(track => !existing.has(track.videoID)).map(track => ({
-                kind: 'track' as const, id: track.videoID, track,
-              })),
-            ],
-          } : section);
-        });
-        break;
-      }
-      setRecommendationLoad(seeds.every(seed => tried.has(seed.videoID)) ? 'done' : 'idle');
-    } catch {
-      if (!controller.signal.aborted) setRecommendationLoad('error');
-    } finally {
-      if (recommendationRequest.current === controller) recommendationRequest.current = null;
-    }
-  };
 
-  const handleShelfScroll = (event: React.UIEvent<HTMLDivElement>, sectionTracks?: Track[]) => {
+        setSections(current => {
+          const existing = collectVideoIds(current);
+          return current.map(s => s.id === sectionId ? {
+            ...s,
+            items: [...s.items, ...fresh.filter(item => !existing.has(item.id))],
+          } : s);
+        });
+        setStatus(seeds.every(item => tried.has(recommendationSeedId(item))) ? 'done' : 'idle');
+        return;
+      }
+      setStatus(failed ? 'error' : 'done');
+    } finally {
+      if (requests.get(sectionId) === controller) requests.delete(sectionId);
+    }
+  }, [isLoading, recommendationLoad, sections]);
+
+  const handleShelfScroll = (event: React.UIEvent<HTMLDivElement>, section?: HomeSection) => {
     const shelf = event.currentTarget;
     if (shelf.scrollLeft > 0 && shelf.scrollWidth - shelf.scrollLeft - shelf.clientWidth <= 160) {
-      if (!sectionTracks || continuationToken) void loadMore();
-      else if (recommendationLoad === 'idle') void loadMoreRecommendations(sectionTracks);
+      if (!section || continuationToken) void loadMore();
+      else if ((recommendationLoad[section.id] ?? 'idle') === 'idle') void loadMoreRecommendations(section);
     }
   };
 
@@ -294,6 +335,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
 
     const seenVideoIds = new Set<string>();
     const seenTitles = new Set<string>();
+    const seenPlaylistIds = new Set<string>();
     const deduped = sections
       .filter((section) => section.id !== FEATURED_SECTION_ID)
       .map((sec) => {
@@ -307,19 +349,13 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
             return true;
           }
           const pl = it.playlist;
-          const ids = [pl.id, pl.playlistId, pl.browseId].filter(Boolean) as string[];
-          for (const raw of ids) {
-            const s = raw.trim();
-            if (colIds.has(s) || (s.startsWith('VL') && colIds.has(s.slice(2)))) {
-              return false;
-            }
-            if (s.replace(/^VL/, '').startsWith('PL4fGSI1pDJn')) {
-              return false;
-            }
-          }
+          const ids = [pl.id, pl.playlistId, pl.browseId]
+            .flatMap(id => id ? [id.trim().replace(/^VL/, '')] : []);
+          if (ids.some(id => colIds.has(id) || seenPlaylistIds.has(id) || id.startsWith('PL4fGSI1pDJn'))) return false;
           const normTitle = (pl.title || '').trim().toLowerCase();
           if (normTitle && colTitles.has(normTitle)) return false;
           if (chartRe.test(`${pl.title || ''} ${pl.subtitle || ''}`)) return false;
+          ids.forEach(id => seenPlaylistIds.add(id));
           return true;
         });
         return { ...sec, items: filteredItems };
@@ -331,13 +367,33 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
 
   const spotlight = !isLoading
     ? (displayedSections.find((section) => section.id === PRIMARY_SECTION_ID) ?? displayedSections[0])
-      ?.items.find((item) => item.kind === 'track') : undefined;
+      ?.items.find((item) => item.kind === 'track' && !('fromExpansion' in item)) : undefined;
   const spotlightTrack = spotlight?.kind === 'track' ? spotlight.track : null;
   const shelfSections = spotlightTrack ? displayedSections.map((section) => ({
     ...section,
     items: section.items.filter((item) => item.kind !== 'track' || item.track.videoID !== spotlightTrack.videoID),
   })).filter((section) => section.items.length) : displayedSections;
   const showCollections = collections.length > 0;
+
+  useEffect(() => {
+    if (isLoading || continuationToken || !pageRef.current) return;
+    const buttons = pageRef.current.querySelectorAll<HTMLButtonElement>('[data-fill-recommendation]');
+    if (!buttons.length) return;
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting || entry.intersectionRatio < 0.5) continue;
+        const button = entry.target as HTMLButtonElement;
+        const rail = button.parentElement;
+        if (!rail || rail.scrollLeft > 0 || button.getBoundingClientRect().right > rail.getBoundingClientRect().right + 1) continue;
+        const section = displayedSections.find(s => s.id === button.dataset.fillRecommendation);
+        if (section) void loadMoreRecommendations(section);
+        observer.unobserve(button);
+      }
+    }, { threshold: 0.5 });
+    buttons.forEach(button => observer.observe(button));
+    return () => observer.disconnect();
+  }, [continuationToken, displayedSections, isLoading, loadMoreRecommendations]);
+
 
   const handleQuickPlayPlaylist = async (e: React.MouseEvent, playlist: RemotePlaylist) => {
     e.stopPropagation();
@@ -454,7 +510,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
           {(() => {
             const quickPickSectionId =
               shelfSections.find((sec) => {
-                if (sec.id === PRIMARY_SECTION_ID || sec.id.startsWith('video-')) return false;
+                if (isRecommendationSection(sec) || sec.id.startsWith('video-')) return false;
                 const trackCount = sec.items.filter((i) => i.kind === 'track').length;
                 return trackCount >= 4 && trackCount >= Math.ceil(sec.items.length * 0.7);
               })?.id ?? null;
@@ -511,10 +567,10 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                 .filter((i): i is { kind: 'track'; id: string; track: Track } => i.kind === 'track')
                 .map((i) => i.track);
               const isQuickPicksGrid = section.id === quickPickSectionId && sectionTracks.length >= 4;
-              const isPrimary = section.id === PRIMARY_SECTION_ID;
-              const recommendationSeeds = spotlightTrack && isPrimary
-                ? [spotlightTrack, ...sectionTracks]
-                : sectionTracks;
+              const recommendation = isRecommendationSection(section)
+                ? displayedSections.find(source => source.id === section.id)
+                : undefined;
+              const recommendationStatus = recommendationLoad[section.id] ?? 'idle';
 
               return (
                 <React.Fragment key={section.id}>
@@ -582,7 +638,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                       })}
                     </div>
                   ) : (
-                    <div className="shelf-scroll" onScroll={(event) => handleShelfScroll(event, isPrimary ? recommendationSeeds : undefined)}>
+                    <div className="shelf-scroll" onScroll={(event) => handleShelfScroll(event, recommendation)}>
                   {section.items.map((item) => {
                     const useWideCard =
                       section.id.startsWith('video-') ||
@@ -682,15 +738,17 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                       </div>
                     );
                   })}
-                  {isPrimary && recommendationSeeds.length > 0 && recommendationLoad !== 'done' && (
+                  {recommendation && recommendationStatus !== 'done' && (
                     <button
                       type="button"
                       className="home-more-recommendations lg-card-scroll"
-                      disabled={recommendationLoad === 'loading'}
-                      onClick={() => void loadMoreRecommendations(recommendationSeeds)}
+                      data-fill-recommendation={recommendationStatus === 'idle' && section.items.length < MIN_RECOMMENDATION_CARDS
+                        ? section.id : undefined}
+                      disabled={recommendationStatus === 'loading'}
+                      onClick={() => void loadMoreRecommendations(recommendation)}
                     >
-                      {recommendationLoad === 'loading' && <Loader2 size={16} className="spin" />}
-                      {recommendationLoad === 'loading' ? 'Đang tải…' : recommendationLoad === 'error' ? 'Thử lại' : 'Xem thêm'}
+                      {recommendationStatus === 'loading' && <Loader2 size={16} className="spin" />}
+                      {recommendationStatus === 'loading' ? 'Đang tải…' : recommendationStatus === 'error' ? 'Thử lại' : 'Xem thêm'}
                     </button>
                   )}
                 </div>

@@ -945,13 +945,13 @@ export async function fetchHomeFeed(
   return page;
 }
 
-export async function fetchRemotePlaylistTracks(playlist: RemotePlaylist): Promise<Track[]> {
+export async function fetchRemotePlaylistTracks(playlist: RemotePlaylist, signal?: AbortSignal): Promise<Track[]> {
   const params = new URLSearchParams();
   if (playlist.browseId) params.set('browseId', playlist.browseId);
   if (playlist.playlistId) params.set('playlistId', playlist.playlistId);
   if (playlist.seedVideoId) params.set('seedVideoId', playlist.seedVideoId);
   if (playlist.isMix) params.set('isMix', 'true');
-  const data = await fetchJson<{ tracks: Track[] }>(`/playlist?${params.toString()}`);
+  const data = await fetchJson<{ tracks: Track[] }>(`/playlist?${params.toString()}`, { signal });
   return data.tracks ?? [];
 }
 
