@@ -147,6 +147,12 @@ except ImportError:
         verify_youtube_auth_status,
     )
 
+try:
+    from backend.services import google_oauth, youtube_diagnostics
+except ImportError:
+    from services import google_oauth, youtube_diagnostics
+
+
 logger = logging.getLogger("binmusic.api")
 if not logger.handlers:
     _handler = logging.StreamHandler(sys.stderr)
@@ -305,6 +311,7 @@ async def lifespan(application: FastAPI):
         http2=True,
         timeout=httpx.Timeout(5.0, connect=2.0),
         follow_redirects=True,
+        event_hooks={"response": [youtube_diagnostics.log_youtube_rejection]},
         limits=httpx.Limits(
             max_keepalive_connections=40,
             max_connections=80,
@@ -648,6 +655,18 @@ def auth_verify(payload: PasscodePayload) -> dict:
     return {"ok": True}
 
 
+@protected_router.get("/auth/google")
+def google_auth_start() -> Response:
+    return google_oauth.start_google_login()
+
+
+@public_router.get("/auth/google/callback")
+async def google_auth_callback(
+    request: Request, code: str = Query(""), state: str = Query("")
+) -> Response:
+    return await google_oauth.finish_google_login(request, licensing_store, code, state)
+
+
 @protected_router.post("/auth/youtube/device/start")
 async def youtube_device_start() -> dict:
     try:
@@ -705,11 +724,20 @@ def _extract_bearer_or_oauth(
 @protected_router.get("/auth/me")
 async def youtube_auth_status(
     request: Request,
+    response: Response,
     authorization: Optional[str] = Header(None, alias="Authorization"),
     x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
     x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
     x_youtube_refresh: Optional[str] = Header(None, alias="X-YouTube-Refresh"),
 ) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
+    google_account = await google_oauth.get_google_session(request, licensing_store)
+    if google_account:
+        return {
+            "loggedIn": True, "authenticated": True, "email": google_account["email"],
+            "accountEmail": google_account["email"], "accountName": google_account["name"],
+            "accountAvatar": google_account["avatar"], "sessionSource": "google_web",
+        }
     oauth_tok = _extract_bearer_or_oauth(authorization, x_youtube_oauth)
     result = await verify_youtube_auth_status(
         cookie_header=x_youtube_cookie,
@@ -743,10 +771,12 @@ async def youtube_auth_status(
 @protected_router.post("/auth/youtube/logout")
 async def youtube_logout(
     request: Request,
+    response: Response,
     authorization: Optional[str] = Header(None, alias="Authorization"),
     x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
     x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
 ) -> dict:
+    await google_oauth.end_google_session(request, response, licensing_store)
     oauth_tok = _extract_bearer_or_oauth(authorization, x_youtube_oauth)
     clear_home_cache(cookie_header=x_youtube_cookie, oauth_token=oauth_tok)
     dev_id = _resolve_request_device_id(request)
@@ -2029,6 +2059,7 @@ def _allow_force_refresh(request: Request, scope: str) -> bool:
 @protected_router.get("/recommendations")
 async def api_home(
     request: Request,
+    response: Response,
     mode: str = Query("music"),
     continuation: Optional[str] = Query(None),
     refresh: bool = Query(False),
@@ -2036,27 +2067,47 @@ async def api_home(
     x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
     x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
     x_youtube_refresh: Optional[str] = Header(None, alias="X-YouTube-Refresh"),
+    x_tv_access_token: Optional[str] = Header(None, alias="X-YouTube-TV-Access-Token"),
 ) -> dict:
-    oauth_tok = _extract_bearer_or_oauth(authorization, x_youtube_oauth)
-    effective_refresh = bool(refresh and _allow_force_refresh(request, f"home:{mode}"))
+    failures: list[dict] = []
+    diagnostics_context = youtube_diagnostics.youtube_rejections.set(failures)
     try:
-        if continuation:
-            return await fetch_home_page(
-                mode=mode,
-                continuation=continuation,
-                cookie_header=x_youtube_cookie,
-                oauth_token=oauth_tok,
+        tv_token = x_tv_access_token or request.cookies.get("tv_access_token")
+        oauth_tok = tv_token or _extract_bearer_or_oauth(authorization, x_youtube_oauth)
+        # The browser's legacy X-YouTube-OAuth header is populated by the TV device-code flow.
+        is_tv = bool(tv_token or x_youtube_oauth or x_youtube_refresh)
+        google_account = await google_oauth.get_google_session(request, licensing_store)
+        if google_account or request.cookies.get(google_oauth.SESSION_COOKIE) or oauth_tok or x_youtube_cookie:
+            response.headers["Cache-Control"] = "private, no-store"
+        effective_refresh = bool(refresh and _allow_force_refresh(request, f"home:{mode}"))
+        if google_account and not tv_token:
+            result = await google_oauth.fetch_google_home(request, licensing_store, google_account)
+        elif continuation and not is_tv:
+            result = await fetch_home_page(
+                mode=mode, continuation=continuation, cookie_header=x_youtube_cookie, oauth_token=oauth_tok,
             )
-        return await fetch_initial_home(
-            mode=mode,
-            cookie_header=x_youtube_cookie,
-            oauth_token=oauth_tok,
-            refresh_token=x_youtube_refresh,
-            force_refresh=effective_refresh,
-            device_id=_resolve_request_device_id(request),
-        )
+        else:
+            result = await fetch_initial_home(
+                mode=mode, cookie_header=x_youtube_cookie, oauth_token=oauth_tok,
+                refresh_token=x_youtube_refresh, force_refresh=effective_refresh,
+                device_id=_resolve_request_device_id(request), tv_oauth=is_tv,
+            )
+        if result.get("personalized") or result.get("newAccessToken") or result.get("upstream_errors"):
+            response.headers["Cache-Control"] = "private, no-store"
+        if failures:
+            response.headers["Cache-Control"] = "private, no-store"
+            return {
+                **result, "fallback_reason": youtube_diagnostics.summarize_youtube_rejections(failures),
+                "upstream_errors": failures,
+            }
+        return result
+    except HTTPException:
+        raise
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Home feed failed: {exc}") from exc
+        logger.warning("Home feed failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Home feed failed") from exc
+    finally:
+        youtube_diagnostics.youtube_rejections.reset(diagnostics_context)
 
 
 @protected_router.get("/playlist")

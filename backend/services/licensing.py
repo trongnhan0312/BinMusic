@@ -189,6 +189,21 @@ class LicensingStore:
             conn.execute("PRAGMA temp_store=MEMORY;")
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS google_oauth_accounts (
+                    email TEXT PRIMARY KEY,
+                    client_id TEXT NOT NULL,
+                    access_token TEXT NOT NULL,
+                    refresh_token TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    name TEXT,
+                    avatar TEXT
+                );
+                CREATE TABLE IF NOT EXISTS google_oauth_sessions (
+                    session_hash TEXT PRIMARY KEY,
+                    email TEXT NOT NULL,
+                    expires_at REAL NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS devices (
                     device_id TEXT PRIMARY KEY,
                     platform TEXT NOT NULL DEFAULT 'Web',
@@ -745,6 +760,66 @@ class LicensingStore:
             },
             "pricing": get_pricing_config(),
         }
+
+    def create_google_session(
+        self, session_hash: str, email: str, client_id: str, tokens: dict,
+        name: Optional[str], avatar: Optional[str], ttl: int,
+    ) -> bool:
+        now = time.time()
+        with self._lock, self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT refresh_token FROM google_oauth_accounts WHERE email = ? AND client_id = ?",
+                (email, client_id),
+            ).fetchone()
+            refresh = tokens.get("refresh_token") or (existing["refresh_token"] if existing else None)
+            if not refresh:
+                return False
+            conn.execute(
+                """
+                INSERT INTO google_oauth_accounts (email, client_id, access_token, refresh_token, expires_at, name, avatar)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(email) DO UPDATE SET client_id = excluded.client_id,
+                    access_token = excluded.access_token, refresh_token = excluded.refresh_token,
+                    expires_at = excluded.expires_at, name = excluded.name, avatar = excluded.avatar
+                """,
+                (email, client_id, tokens["access_token"], refresh, now + int(tokens.get("expires_in") or 3600), name, avatar),
+            )
+            conn.execute("DELETE FROM google_oauth_sessions WHERE expires_at <= ?", (now,))
+            conn.execute(
+                "INSERT INTO google_oauth_sessions (session_hash, email, expires_at) VALUES (?, ?, ?)",
+                (session_hash, email, now + ttl),
+            )
+        return True
+
+    def get_google_session(self, session_hash: str, client_id: str) -> Optional[dict]:
+        with self._lock:
+            row = self._get_conn().execute(
+                """
+                SELECT account.* FROM google_oauth_sessions AS session
+                JOIN google_oauth_accounts AS account USING (email)
+                WHERE session.session_hash = ? AND session.expires_at > ? AND account.client_id = ?
+                """,
+                (session_hash, time.time(), client_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def refresh_google_session_tokens(self, account: dict, tokens: dict) -> None:
+        with self._lock, self._get_conn() as conn:
+            conn.execute(
+                """
+                UPDATE google_oauth_accounts
+                SET access_token = ?, refresh_token = ?, expires_at = ?
+                WHERE email = ? AND client_id = ? AND refresh_token = ? AND access_token = ?
+                """,
+                (tokens["access_token"], tokens.get("refresh_token") or account["refresh_token"],
+                 time.time() + int(tokens.get("expires_in") or 3600),
+                 account["email"], account["client_id"], account["refresh_token"], account["access_token"]),
+            )
+
+    def delete_google_session(self, session_hash: str) -> None:
+        with self._lock, self._get_conn() as conn:
+            conn.execute("DELETE FROM google_oauth_sessions WHERE session_hash = ?", (session_hash,))
 
     def save_device_google_tokens_sync(
         self,

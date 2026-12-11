@@ -130,15 +130,16 @@ const AppShell: React.FC = () => {
       .finally(() => setCheckingAccess(false));
   }, []);
 
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('google_signed_in') !== '1') return;
+    invalidateClientHomeCache();
+    url.searchParams.delete('google_signed_in');
+    window.history.replaceState(window.history.state, '', url);
+    setAuthRevision((revision) => revision + 1);
+  }, []);
+
   const syncYouTubeAuthStatus = () => {
-    if (!isYouTubeLoggedIn()) {
-      setIsYoutubeLoggedIn(false);
-      setYoutubeAccountName(null);
-      setYoutubeAccountEmail(null);
-      setYoutubeAccountAvatar(null);
-      setIsYoutubeSessionExpired(false);
-      return;
-    }
     fetchYouTubeAuthStatus()
       .then((st) => {
         if (st.loggedIn) {
@@ -147,9 +148,12 @@ const AppShell: React.FC = () => {
           setYoutubeAccountEmail((prev) => st.accountEmail ?? prev);
           setYoutubeAccountAvatar((prev) => st.accountAvatar ?? prev);
           setIsYoutubeSessionExpired(false);
-        } else if (st.expired) {
+        } else {
           setIsYoutubeLoggedIn(false);
-          setIsYoutubeSessionExpired(true);
+          setYoutubeAccountName(null);
+          setYoutubeAccountEmail(null);
+          setYoutubeAccountAvatar(null);
+          setIsYoutubeSessionExpired(Boolean(st.expired));
         }
       })
       .catch(() => {

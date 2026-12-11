@@ -42,6 +42,11 @@ _USER_AGENT = (
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
 )
 
+try:
+    from backend.services.youtube_diagnostics import summarize_youtube_rejections, youtube_rejections
+except ImportError:
+    from services.youtube_diagnostics import summarize_youtube_rejections, youtube_rejections
+
 STREAM_CACHE_TTL = 4 * 60 * 60  # 4 hours
 HOME_CACHE_TTL = 10 * 60  # 10 minutes (strictly isolated per guest vs auth_<hash>)
 SEARCH_CACHE_TTL = 15 * 60  # 15 minutes (up to 500 normalized queries)
@@ -2028,7 +2033,7 @@ async def build_youtube_user_music_feed(
         if likes_code == 401 or subs_code == 401:
             return None, "youtube_api_401_expired", refreshed_oauth
         if likes_code == 403 or subs_code == 403:
-            return None, "youtube_api_403_forbidden", refreshed_oauth
+            return None, "youtube_data_api_rejected", refreshed_oauth
         return None, f"youtube_api_error_{likes_code}_{subs_code}", refreshed_oauth
 
     liked_tracks: List[dict] = []
@@ -2235,14 +2240,14 @@ async def build_youtube_user_music_feed(
         "recommendation_source": "youtube_account_music",
         "tracks": final_tracks,
     }
-    _yt_user_music_feed_cache.set(cache_id, payload, USER_MUSIC_FEED_TTL)
+    if not youtube_rejections.get():
+        _yt_user_music_feed_cache.set(cache_id, payload, USER_MUSIC_FEED_TTL)
     return payload, None, refreshed_oauth
 
 
 async def fetch_oauth_user_sections(oauth_token: str) -> List[dict]:
     """Fetches the signed-in Google/YouTube user's liked music, personal playlists, and subscribed channels."""
     headers = {"Authorization": f"Bearer {oauth_token}"}
-    sections: List[dict] = []
     client = _get_yt_http_client()
 
     async def _req(url: str, params: dict) -> Optional[dict]:
@@ -2267,6 +2272,11 @@ async def fetch_oauth_user_sections(oauth_token: str) -> List[dict]:
         ),
     )
 
+    return await build_oauth_user_sections(likes_data, pl_data, subs_data)
+
+
+async def build_oauth_user_sections(likes_data, pl_data, subs_data) -> List[dict]:
+    sections: List[dict] = []
     # 1. Liked music / videos (prioritize YouTube Music categoryId == "10")
     seed_artists: List[str] = []
     if likes_data:
@@ -2335,14 +2345,28 @@ async def fetch_oauth_user_sections(oauth_token: str) -> List[dict]:
                 {"id": "oauth-playlists", "title": "Playlist YouTube của bạn", "items": pl_items}
             )
 
-    # 3. Subscribed music channels -> fetch fresh tracks tailored to the user's subscriptions
+    # Keep subscribed channels accessible even when track discovery is unavailable.
     sub_channels: List[str] = []
-    if subs_data:
-        for item in subs_data.get("items") or []:
-            snip = item.get("snippet") or {}
-            ch_title = str(snip.get("title") or "").strip()
-            if ch_title and ch_title not in sub_channels:
-                sub_channels.append(ch_title)
+    subscription_items = []
+    seen_channels: Set[str] = set()
+    for item in (subs_data or {}).get("items") or []:
+        snip = item.get("snippet") or {}
+        title = str(snip.get("title") or "").strip()
+        channel_id = str((snip.get("resourceId") or {}).get("channelId") or "")
+        if title and title not in sub_channels:
+            sub_channels.append(title)
+        if not title or not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", channel_id) or channel_id in seen_channels:
+            continue
+        seen_channels.add(channel_id)
+        uploads = "UU" + channel_id[2:]
+        thumbnail = extract_thumbnail_url(snip.get("thumbnails")) or ""
+        subscription_items.append(_make_playlist_item(
+            f"VL{uploads}", uploads, None, title, "Video từ kênh bạn theo dõi", thumbnail, False,
+        ))
+    if subscription_items:
+        sections.append({
+            "id": "oauth-subscriptions", "title": "Kênh YouTube bạn theo dõi", "items": subscription_items,
+        })
 
     taste_queries = (sub_channels[:2] or seed_artists[:2])
     if taste_queries:
@@ -2663,6 +2687,33 @@ async def fetch_youtube_music_chip_home(
     return sections
 
 
+async def fetch_tv_home(access_token: str) -> List[dict]:
+    async def browse(browse_id: str, music: bool) -> List[dict]:
+        origin = "https://music.youtube.com" if music else "https://www.youtube.com"
+        client = "WEB_REMIX" if music else "TVHTML5"
+        version = "1.20250602.01.00" if music else "7.20250602.08.00"
+        label = "Nhạc bạn đã thích" if music else "Đề xuất cho bạn"
+        try:
+            data = await post_innertube(
+                f"{origin}/youtubei/v1/browse?prettyPrint=false", origin, client, version,
+                {"browseId": browse_id}, oauth_token=access_token,
+            )
+        except (httpx.HTTPError, ValueError):
+            return []
+        sections: List[dict] = []
+        if music:
+            _collect_music_shelves(data, sections)
+            if not sections:
+                tracks: List[dict] = []
+                _collect_playlist_tracks_browse(data, tracks, set())
+                if tracks:
+                    sections.append({"id": "tv-liked", "title": label, "items": [_make_track_item(t) for t in tracks]})
+        return sections or _parse_video_sections(data, label)
+
+    home, liked = await asyncio.gather(browse("FEwhat_to_watch", False), browse("FEmusic_liked_videos", True))
+    return _merge_sections(home, liked)
+
+
 async def fetch_initial_home(
     mode: str = "music",
     cookie_header: Optional[str] = None,
@@ -2670,6 +2721,7 @@ async def fetch_initial_home(
     refresh_token: Optional[str] = None,
     force_refresh: bool = False,
     device_id: Optional[str] = None,
+    tv_oauth: bool = False,
 ) -> dict:
     norm_cookie = normalize_cookie_header(cookie_header)
     active_oauth, active_refresh, refreshed_oauth, resolved_email = await get_valid_google_access_token(
@@ -2682,6 +2734,9 @@ async def fetch_initial_home(
         if resolved_email
         else _home_cache_key(mode, norm_cookie, active_oauth)
     )
+    use_tv = bool(active_oauth and (tv_oauth or (device_id and not oauth_token)))
+    if use_tv:
+        cache_key = f"tv:{cache_key}"
     now = time.time()
     if not force_refresh:
         cached = _home_cache.get(cache_key)
@@ -2699,6 +2754,7 @@ async def fetch_initial_home(
             force_refresh=force_refresh,
             device_id=device_id,
             user_email=resolved_email,
+            tv_oauth=use_tv,
         )
 
     if force_refresh:
@@ -2716,6 +2772,7 @@ async def _fetch_initial_home_uncached(
     force_refresh: bool = False,
     device_id: Optional[str] = None,
     user_email: Optional[str] = None,
+    tv_oauth: bool = False,
 ) -> dict:
     merged: List[dict] = []
     token: Optional[str] = None
@@ -2727,7 +2784,20 @@ async def _fetch_initial_home_uncached(
     personalized_tracks: List[dict] = []
 
     has_personalized_yt_feed = False
-    if active_oauth:
+    if active_oauth and tv_oauth:
+        merged = await fetch_tv_home(active_oauth)
+        personalized = has_personalized_yt_feed = bool(merged)
+        feed_source = "youtube_tv_innertube" if merged else "vn_trending_fallback"
+        recommendation_source = "youtube_tv_innertube" if merged else recommendation_source
+        fallback_reason = None if merged else "empty_tv_home"
+        tracks_by_id = {}
+        for section in merged:
+            for item in section["items"]:
+                if item.get("kind") == "track":
+                    track = item["track"]
+                    tracks_by_id.setdefault(track["videoID"], track)
+        personalized_tracks = list(tracks_by_id.values())
+    elif active_oauth:
         # 1. Build personalized YouTube Home -> Music feed strictly from user's YouTube account
         #    (Likes + Subscriptions + www.youtube.com RD Mix — no genre filtering, no generic VN charts)
         try:
@@ -2761,9 +2831,15 @@ async def _fetch_initial_home_uncached(
         try:
             user_sections = await fetch_oauth_user_sections(active_oauth)
             if user_sections:
-                pl_only = [s for s in user_sections if s.get("id") == "oauth-playlists"]
-                if pl_only:
-                    merged = _merge_sections(merged, pl_only)
+                supplemental = (
+                    [s for s in user_sections if s.get("id") != "oauth-liked"]
+                    if has_personalized_yt_feed else user_sections
+                )
+                merged = _merge_sections(merged, supplemental)
+                if merged and not has_personalized_yt_feed:
+                    personalized = has_personalized_yt_feed = True
+                    recommendation_source = "youtube_account_music"
+                    feed_source = "youtube_account_personalized"
         except Exception:
             pass
     else:
@@ -2885,7 +2961,11 @@ async def _fetch_initial_home_uncached(
     if refreshed_oauth and refreshed_oauth.get("access_token"):
         result["newAccessToken"] = refreshed_oauth["access_token"]
         result["expiresIn"] = refreshed_oauth.get("expires_in", 3600)
-    if merged:
+    failures = youtube_rejections.get()
+    if failures:
+        result["fallback_reason"] = summarize_youtube_rejections(failures)
+        result["upstream_errors"] = list(failures)
+    if merged and not youtube_rejections.get():
         if len(_home_cache) >= _HOME_CACHE_MAX_ENTRIES:
             oldest_key = next(iter(_home_cache), None)
             if oldest_key is not None:
