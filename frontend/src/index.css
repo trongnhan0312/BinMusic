@@ -107,6 +107,12 @@ html, body, #root {
   overscroll-behavior-x: none;
 }
 
+html {
+  touch-action: pan-x pan-y;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
 /* iOS 27 Optical Liquid Glass reusable surfaces */
 .lg-surface,
 .liquid-glass {
@@ -724,7 +730,7 @@ button:disabled {
   border: none;
   outline: none;
   color: var(--text-primary);
-  font-size: 14px;
+  font-size: 16px;
 }
 
 .search-input::placeholder {

@@ -555,12 +555,13 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
 
   return (
     <div className="page-container">
-      <header className="page-top-header lg-surface-floating">
-        <h1>Tìm kiếm</h1>
-      </header>
-
       <div className="search-box-container">
-        <form className="search-bar-form lg-surface-floating" onSubmit={(e) => performSearch(e)}>
+        <form
+          className="search-bar-form lg-surface-floating"
+          role="search"
+          aria-label="Tìm kiếm"
+          onSubmit={performSearch}
+        >
           <div className="search-input-wrap">
             <Search size={17} className="muted-icon shrink-0" />
             <input

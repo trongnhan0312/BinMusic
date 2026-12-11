@@ -5,6 +5,9 @@ import App from './App';
 import './index.css';
 import './styles/liquid-glass.css';
 
+// Safari can allow pinch zoom despite the viewport scale limits.
+document.addEventListener('gesturestart', (event) => event.preventDefault(), { passive: false });
+
 registerSW({
   immediate: true,
   onRegisteredSW(_swUrl, registration) {

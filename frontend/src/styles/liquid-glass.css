@@ -284,6 +284,9 @@ html, body, #root { background: var(--bg); }
 .search-result-section .track-list-wrap { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; }
 .search-history-chips, .search-result-links { max-width: 100%; }
 .search-suggestions-panel { border-radius: 20px; }
+@media (any-pointer: coarse) {
+  :is(.text-input, .text-area, .text-input-inline) { font-size: 16px; }
+}
 :is(.settings-modern-card, .inset-group-card) {
   border: 1px solid var(--hairline);
   background: rgba(16, 30, 23, 0.78);
