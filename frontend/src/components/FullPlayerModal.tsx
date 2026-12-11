@@ -325,6 +325,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
     let lastShockwaveAt = 0;
     const shockwaves: Array<{ radius: number; alpha: number; lineWidth: number }> = [];
     const BAR_COUNT = 44;
+    const maxArtworkPulse = 0.045;
     const smoothBars = new Float32Array(BAR_COUNT);
 
     const tick = (now: number) => {
@@ -438,7 +439,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
       const [sr, sg, sb] = paletteRef.current.secondary;
 
       // Apply GPU compositor-only beat pulse (no per-frame drop-shadow filter repaints on iOS Safari)
-      const scale = 1 + pulseIntensity * 0.085;
+      const scale = 1 + pulseIntensity * maxArtworkPulse;
 
       if (vinylWrapperRef.current) {
         vinylWrapperRef.current.style.transform = `translate3d(0, 0, 0) scale(${scale.toFixed(4)})`;
@@ -462,13 +463,13 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
           const cy = canvas.height * 0.5;
           const minDim = Math.min(canvas.width, canvas.height);
 
-          // Compute unified radial geometry relative to the actual unscaled artwork width so mobile & desktop match identically
-          const artHalfW =
-            (vinylWrapperRef.current ? vinylWrapperRef.current.offsetWidth * 0.5 : (minDim * 0.31) / dpr) *
-            dpr;
-          const innerR = Math.min(minDim * 0.42, Math.max(minDim * 0.315, artHalfW + 8 * dpr));
+          // Leave space for the cover corners even at the peak of a beat.
+          const artworkRadius = wrapper
+            ? Math.hypot(wrapper.offsetWidth, wrapper.offsetHeight) * 0.5 * (1 + maxArtworkPulse) * dpr
+            : 0;
           const maxOuterR = minDim * 0.48;
-          const maxBarLen = Math.min(minDim * 0.145, maxOuterR - innerR);
+          const innerR = Math.min(minDim * 0.44, Math.max(minDim * 0.35, artworkRadius + 3 * dpr));
+          const maxBarLen = maxOuterR - innerR;
           const barWidth = Math.max(2.2, Math.min(3.4, (minDim / dpr) * 0.0088)) * dpr;
 
           // 1. Expanding Bass Shockwave Rings (kept strictly within canvas bounds so never clipped)
@@ -495,21 +496,22 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
               const val = smoothBars[b];
               if (val < 0.03) continue;
               const angle = (b / BAR_COUNT) * Math.PI * 2 - Math.PI / 2;
-              const len = Math.max(3 * dpr, val * maxBarLen);
+              const len = Math.min(maxBarLen, Math.max(3 * dpr, val * maxBarLen));
               const x1 = cx + Math.cos(angle) * innerR;
               const y1 = cy + Math.sin(angle) * innerR;
               const x2 = cx + Math.cos(angle) * (innerR + len);
               const y2 = cy + Math.sin(angle) * (innerR + len);
 
               const mix = b / BAR_COUNT;
-              const r = Math.round(pr + (sr - pr) * mix);
-              const g = Math.round(pg + (sg - pg) * mix);
-              const bl = Math.round(pb + (sb - pb) * mix);
+              // Lift the spectrum off backgrounds tinted with the same palette.
+              const r = Math.round((pr + (sr - pr) * mix) * 0.76 + 61);
+              const g = Math.round((pg + (sg - pg) * mix) * 0.76 + 61);
+              const bl = Math.round((pb + (sb - pb) * mix) * 0.76 + 61);
 
               ctx.beginPath();
               ctx.moveTo(x1, y1);
               ctx.lineTo(x2, y2);
-              ctx.strokeStyle = `rgba(${r}, ${g}, ${bl}, ${(0.28 + val * 0.65).toFixed(3)})`;
+              ctx.strokeStyle = `rgba(${r}, ${g}, ${bl}, ${(0.44 + val * 0.52).toFixed(3)})`;
               ctx.lineWidth = barWidth;
               ctx.stroke();
             }
@@ -769,47 +771,49 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
               onTouchEnd={handleHeaderTouchEnd}
               onTouchCancel={handleHeaderTouchCancel}
             >
-              <canvas
-                ref={visualizerCanvasRef}
-                className="fp-visualizer-canvas"
-                aria-hidden="true"
-              />
-              <div
-                ref={vinylWrapperRef}
-                className={`vinyl-artwork-wrapper ${isPlaying && !isBuffering && !isLoading ? 'is-playing' : ''}`}
-              >
-                <div className="vinyl-cover-box">
-                  <div className="vinyl-disc-slot" aria-hidden="true">
-                    <div
-                      className="vinyl-disc"
-                      style={{
-                        animationPlayState:
-                          isPlaying && !isBuffering && !isLoading ? 'running' : 'paused',
-                      }}
-                    >
-                      <div className="vinyl-sheen" />
-                      <div className="vinyl-label">
-                        <img
-                          src={activeSmallCoverUrl}
-                          alt=""
-                          className="vinyl-label-img"
-                          decoding="async"
-                        />
-                        <div className="vinyl-spindle" />
+              <div className="fp-artwork-stage">
+                <canvas
+                  ref={visualizerCanvasRef}
+                  className="fp-visualizer-canvas"
+                  aria-hidden="true"
+                />
+                <div
+                  ref={vinylWrapperRef}
+                  className={`vinyl-artwork-wrapper ${isPlaying && !isBuffering && !isLoading ? 'is-playing' : ''}`}
+                >
+                  <div className="vinyl-cover-box">
+                    <div className="vinyl-disc-slot" aria-hidden="true">
+                      <div
+                        className="vinyl-disc"
+                        style={{
+                          animationPlayState:
+                            isPlaying && !isBuffering && !isLoading ? 'running' : 'paused',
+                        }}
+                      >
+                        <div className="vinyl-sheen" />
+                        <div className="vinyl-label">
+                          <img
+                            src={activeSmallCoverUrl}
+                            alt=""
+                            className="vinyl-label-img"
+                            decoding="async"
+                          />
+                          <div className="vinyl-spindle" />
+                        </div>
                       </div>
                     </div>
+                    <img
+                      src={activeCoverUrl}
+                      alt={activeTitle}
+                      className="fp-artwork"
+                      decoding="async"
+                      onError={(e) => {
+                        if (!isPlayingAd && e.currentTarget.src !== thumbFallbackUrl) {
+                          e.currentTarget.src = thumbFallbackUrl;
+                        }
+                      }}
+                    />
                   </div>
-                  <img
-                    src={activeCoverUrl}
-                    alt={activeTitle}
-                    className="fp-artwork"
-                    decoding="async"
-                    onError={(e) => {
-                      if (!isPlayingAd && e.currentTarget.src !== thumbFallbackUrl) {
-                        e.currentTarget.src = thumbFallbackUrl;
-                      }
-                    }}
-                  />
                 </div>
               </div>
             </div>

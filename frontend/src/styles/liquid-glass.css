@@ -493,8 +493,4 @@ html, body, #root { background: var(--bg); }
     align-self: center;
     height: min(75dvh, 650px);
   }
-  .fp-page-art { --cover-size: min(38vw, 55dvh, 460px); }
-  @supports (width: 1cqi) {
-    .fp-page-art { --cover-size: min(69cqi, 80cqb, 460px); }
-  }
 }

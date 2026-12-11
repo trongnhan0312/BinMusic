@@ -1620,19 +1620,25 @@ button:disabled {
 }
 
 .fp-page-art {
-  --cover-size: min(68vw, 37dvh, 356px);
+  --cover-size: min(50vw, 28dvh, 300px);
   container-type: size;
   position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 6px 0;
 }
 
-@supports (width: 1cqmin) {
+@supports (width: 1cqi) {
   .fp-page-art {
-    --cover-size: min(68cqi, 80cqb, 356px);
+    --cover-size: min(50cqi, 50cqb, 300px);
   }
+}
+
+.fp-artwork-stage {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  /* Fade the cover shadow before it meets the pager's clipping edge. */
+  -webkit-mask-image: linear-gradient(transparent, #000 8%, #000 88%, transparent);
+  mask-image: linear-gradient(transparent, #000 8%, #000 88%, transparent);
 }
 
 .fp-visualizer-canvas {
@@ -1650,7 +1656,7 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding-right: calc(var(--cover-size) * 0.34);
+  padding-right: calc(var(--cover-size) * 0.27);
   transform: translate3d(0, 0, 0);
   transform-origin: center center;
   transition: transform 0.22s ease-out;
@@ -1670,18 +1676,18 @@ button:disabled {
 
 .vinyl-disc-slot {
   position: absolute;
-  top: 5%;
+  top: 8%;
   right: 0;
-  width: 90%;
-  height: 90%;
+  width: 84%;
+  height: 84%;
   z-index: 1;
-  transform: translateX(19%);
+  transform: translateX(16%);
   transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1);
   pointer-events: none;
 }
 
 .vinyl-artwork-wrapper.is-playing .vinyl-disc-slot {
-  transform: translateX(38%);
+  transform: translateX(32%);
 }
 
 .vinyl-disc {
