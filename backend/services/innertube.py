@@ -78,7 +78,7 @@ def _get_http_client() -> httpx.AsyncClient:
 
 
 def _normalize_quality(quality: Optional[str]) -> str:
-    return "saver" if str(quality or "").strip().lower() == "saver" else "high"
+    return "saver" if str(quality or "").strip().lower() in ("saver", "48k", "low") else "high"
 
 
 def _parse_clen_from_url(stream_url: str) -> Optional[int]:
@@ -128,46 +128,26 @@ def _select_best_audio_format(
     adaptive_formats: List[Dict[str, Any]],
     quality: str = "high",
 ) -> Optional[Dict[str, Any]]:
-    """
-    Prioritizes audio/mp4 (m4a, itag 140/139/141) for zero-error iOS Safari decoding,
-    falling back to audio/webm (opus, itag 251/250/249) if no M4A stream is available.
-    """
+    """Pick a playable direct audio format, with AAC-first standard quality."""
     q = _normalize_quality(quality)
-    m4a_formats: List[Dict[str, Any]] = []
-    opus_formats: List[Dict[str, Any]] = []
-
-    for fmt in adaptive_formats:
-        if not isinstance(fmt, dict):
-            continue
-        url = fmt.get("url")
-        if not url or fmt.get("signatureCipher") or fmt.get("cipher") or ".m3u8" in str(url):
-            continue
-        mime = str(fmt.get("mimeType") or "").lower()
-        itag = fmt.get("itag")
-        if itag in (140, 139, 141) or mime.startswith("audio/mp4"):
-            m4a_formats.append(fmt)
-        elif itag in (251, 250, 249) or mime.startswith("audio/webm"):
-            opus_formats.append(fmt)
-
-    if m4a_formats:
-        preferred = (139, 140, 141) if q == "saver" else (140, 139, 141)
-        for target_itag in preferred:
-            for fmt in m4a_formats:
-                if fmt.get("itag") == target_itag:
-                    return fmt
-        m4a_formats.sort(key=lambda f: int(f.get("bitrate") or 0), reverse=(q != "saver"))
-        return m4a_formats[0]
-
-    if opus_formats:
-        preferred = (249, 250, 251) if q == "saver" else (251, 250, 249)
-        for target_itag in preferred:
-            for fmt in opus_formats:
-                if fmt.get("itag") == target_itag:
-                    return fmt
-        opus_formats.sort(key=lambda f: int(f.get("bitrate") or 0), reverse=(q != "saver"))
-        return opus_formats[0]
-
-    return None
+    preferred = (139, 249, 250, 140, 141) if q == "saver" else (140, 139, 141, 251, 250, 249)
+    candidates = [
+        fmt for fmt in adaptive_formats
+        if isinstance(fmt, dict)
+        and str(fmt.get("mimeType") or "").lower().startswith("audio/")
+        and fmt.get("url")
+        and not fmt.get("signatureCipher")
+        and not fmt.get("cipher")
+        and ".m3u8" not in str(fmt["url"])
+    ]
+    for itag in preferred:
+        match = next((fmt for fmt in candidates if fmt.get("itag") == itag), None)
+        if match is not None:
+            return match
+    if not candidates:
+        return None
+    aac = [fmt for fmt in candidates if str(fmt.get("mimeType")).lower().startswith("audio/mp4")]
+    return (min if q == "saver" else max)(aac or candidates, key=lambda fmt: int(fmt.get("bitrate") or 0))
 
 
 async def _fetch_profile(
@@ -321,6 +301,7 @@ async def resolve_via_innertube(
     ]
     pending = set(tasks)
     fallback = None
+    saver = _normalize_quality(quality) == "saver"
     try:
         while pending:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
@@ -330,9 +311,17 @@ async def resolve_via_innertube(
                 except Exception:
                     result = None
                 if result is not None:
-                    if result["content_type"] == "audio/mp4":
+                    if (saver and result.get("itag") == 139) or (
+                        not saver and result["content_type"] == "audio/mp4"
+                    ):
                         return result
-                    fallback = result
+                    if fallback is None or (
+                        saver and result.get("itag") in (249, 250) and fallback.get("itag") not in (249, 250)
+                    ) or (
+                        fallback["content_type"] != "audio/mp4" and result["content_type"] == "audio/mp4"
+                        and (not saver or fallback.get("itag") not in (249, 250))
+                    ):
+                        fallback = result
     finally:
         for task in pending:
             task.cancel()

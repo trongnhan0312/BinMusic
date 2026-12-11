@@ -8,6 +8,8 @@ import os
 import re
 import sys
 import time
+import traceback
+from uuid import uuid4
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -1784,14 +1786,24 @@ async def stream_audio(
         host = parsed.hostname or ""
         if parsed.scheme != "https" or not (host == "googlevideo.com" or host.endswith(".googlevideo.com")):
             raise HTTPException(status_code=502, detail="Unexpected audio source")
+        # Some CDN URLs require the client User-Agent used to resolve the URL.
+        user_agent = httpx.Headers(info.get("http_headers") or {}).get("user-agent")
+        if user_agent:
+            headers["User-Agent"] = user_agent
+        else:
+            headers.pop("User-Agent", None)
         upstream_request = client.build_request("GET", url, headers=headers)
         try:
             upstream = await client.send(upstream_request, stream=True, follow_redirects=False)
+        except httpx.TimeoutException as exc:
+            if attempt:
+                raise HTTPException(status_code=502, detail="Audio upstream timed out") from exc
         except httpx.RequestError as exc:
             raise HTTPException(status_code=502, detail="Audio upstream unavailable") from exc
-        if upstream.status_code != 403 or attempt:
-            break
-        await upstream.aclose()
+        else:
+            if upstream.status_code not in (403, 404) or attempt:
+                break
+            await upstream.aclose()
         info = await _resolve_stream_for_proxy(client, video_id, quality, rejected_url=url)
 
     if upstream.status_code not in (200, 206, 416):
@@ -1832,14 +1844,15 @@ async def stream_audio(
             response_headers["Content-Range"] = f"bytes {start}-{end}/{total}"
             response_headers["Content-Length"] = str(remaining)
 
-    cache_control = "public, max-age=3600"
+    cache_control = "public, max-age=3600, no-transform"
     if get_configured_passcode() or "passcode" in request.query_params or status == 416:
-        cache_control = "private, no-store"
+        cache_control = "private, no-store, no-transform"
     response_headers.update({
         "Accept-Ranges": "bytes",
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Expose-Headers": "Accept-Ranges, Content-Range, Content-Length",
         "Cache-Control": cache_control,
+        "X-Accel-Buffering": "no",
     })
     if request.method == "HEAD":
         await upstream.aclose()
@@ -1849,7 +1862,7 @@ async def stream_audio(
         offset = skip
         length = remaining
         try:
-            async for chunk in upstream.aiter_raw(chunk_size=64 * 1024):
+            async for chunk in upstream.aiter_bytes(chunk_size=64 * 1024):
                 if offset >= len(chunk):
                     offset -= len(chunk)
                     continue
@@ -1862,6 +1875,10 @@ async def stream_audio(
                 yield chunk
                 if length == 0:
                     break
+        except httpx.HTTPError as exc:
+            logger.debug("Audio stream interrupted for %s: %s", video_id, type(exc).__name__)
+        except asyncio.CancelledError:
+            raise
         finally:
             await upstream.aclose()
 
@@ -2216,6 +2233,7 @@ async def _resolve_verified_user_email(
 @protected_router.get("/device/entitlement")
 async def api_device_entitlement(
     request: Request,
+    response: Response,
     refresh: bool = Query(False),
     authorization: Optional[str] = Header(None, alias="Authorization"),
     x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
@@ -2223,18 +2241,25 @@ async def api_device_entitlement(
     x_youtube_refresh: Optional[str] = Header(None, alias="X-YouTube-Refresh"),
 ) -> dict:
     dev_id = _resolve_request_device_id(request)
+    user_agent = request.headers.get("user-agent", "")
     if not dev_id:
-        raise HTTPException(status_code=400, detail="Thiếu header X-Device-Id hợp lệ.")
-    user_email = await _resolve_verified_user_email(
-        authorization, x_youtube_oauth, x_youtube_refresh, x_youtube_cookie
-    )
-    return await licensing_store.get_entitlement_async(
-        dev_id,
-        user_agent=request.headers.get("user-agent") or "",
-        device_model=_resolve_request_device_model(request),
-        user_email=user_email,
-        bypass_cache=refresh,
-    )
+        dev_id = uuid4().hex
+        response.set_cookie("binmusic_device_id", dev_id, httponly=True, samesite="lax", max_age=31536000)
+        anonymous = True
+    else:
+        anonymous = False
+
+    try:
+        user_email = None if anonymous else await _resolve_verified_user_email(
+            authorization, x_youtube_oauth, x_youtube_refresh, x_youtube_cookie
+        )
+        return await licensing_store.get_entitlement_async(
+            dev_id, user_agent=user_agent, device_model=_resolve_request_device_model(request),
+            user_email=user_email, bypass_cache=refresh,
+        )
+    except Exception:
+        logger.error("Device entitlement failed:\n%s", traceback.format_exc())
+        return licensing_store.free_entitlement(dev_id, user_agent)
 
 
 @protected_router.post("/device/heartbeat")

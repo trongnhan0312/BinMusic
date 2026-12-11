@@ -14,7 +14,7 @@ export const PRE_RESOLVED_STREAMS_KEY = 'binmusic_preresolved_streams_v1';
 export const AUTO_DOWNGRADE_STALL_MS = 3500;
 export const STALL_RECOVERY_DELAY_MS = 5000;
 export const PERSIST_INTERVAL_MS = 3000;
-export const RETRY_BACKOFF_DELAYS_MS = [1000, 2000, 4000, 8000, 8000] as const;
+export const AUDIO_RETRY_DELAY_MS = 400;
 
 // ---------------------------------------------------------------------------
 // Pre-Resolved Stream Map (RAM + localStorage) for 0ms Lock-Screen / CarPlay Skip
@@ -1797,26 +1797,16 @@ export function formatAudioErrorMessage(trackTitle: string, mediaError: MediaErr
 }
 
 export class AudioErrorGuard {
-  consecutiveErrors = 0;
+  private retried = false;
 
   reset(): void {
-    this.consecutiveErrors = 0;
+    this.retried = false;
   }
 
-  /**
-   * Exponential backoff retry guard: up to 5 attempts (1s, 2s, 4s, 8s, 8s).
-   */
-  registerRetry(): { shouldRetry: boolean; delayMs: number; attempt: number } {
-    const attempt = this.consecutiveErrors + 1;
-    if (attempt > RETRY_BACKOFF_DELAYS_MS.length) {
-      return { shouldRetry: false, delayMs: 0, attempt };
-    }
-    this.consecutiveErrors = attempt;
-    return {
-      shouldRetry: true,
-      delayMs: RETRY_BACKOFF_DELAYS_MS[attempt - 1],
-      attempt,
-    };
+  registerRetry(): boolean {
+    if (this.retried) return false;
+    this.retried = true;
+    return true;
   }
 }
 

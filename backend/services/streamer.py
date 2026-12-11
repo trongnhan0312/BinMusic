@@ -53,14 +53,14 @@ LONG_STREAM_CHUNK_BYTES = 2 * 1024 * 1024  # 2 MB chunk cap for open-ended Range
 # Prioritize lightweight Safari-compatible audio-only M4A/AAC (itag 140/139),
 # only falling back to 18 if no audio-only MP4 stream exists.
 SAFARI_IOS_FORMAT_HIGH = "140/139/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/18"
-SAFARI_IOS_FORMAT_SAVER = "139/140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/18"
+SAFARI_IOS_FORMAT_SAVER = "139/249/250/140/bestaudio[ext=m4a]/bestaudio[protocol=https]"
 SAFARI_IOS_FORMAT = SAFARI_IOS_FORMAT_HIGH
 
 VALID_QUALITIES = ("high", "saver")
 
 
 def normalize_quality(quality: Optional[str]) -> str:
-    return "saver" if str(quality or "").strip().lower() == "saver" else "high"
+    return "saver" if str(quality or "").strip().lower() in ("saver", "48k", "low") else "high"
 
 
 def make_cache_key(video_id: str, quality: str = "high") -> str:
@@ -290,6 +290,8 @@ def _pick_content_type(info: Dict[str, Any]) -> str:
         return "audio/mp4"
     if ext == "mp4":
         return "audio/mp4" if vcodec == "none" else "video/mp4"
+    if ext in ("webm", "opus") and vcodec == "none":
+        return "audio/webm" if ext == "webm" else "audio/ogg"
     return "audio/mp4"
 
 
@@ -556,28 +558,22 @@ def _extract_with_client(
     selected_info: Dict[str, Any] = info
 
     if not stream_url or ".m3u8" in stream_url:
-        formats = info.get("formats") or []
-        preferred_ids = ("139", "140", "141", "18") if q == "saver" else ("140", "139", "141", "18")
-        for target_id in preferred_ids:
-            for fmt in formats:
-                f_ext = str(fmt.get("ext") or "").lower()
-                f_proto = str(fmt.get("protocol") or "").lower()
-                f_url = fmt.get("url") or ""
-                if (
-                    f_ext in ("m4a", "mp4")
-                    and f_proto in ("https", "http")
-                    and f_url
-                    and ".m3u8" not in f_url
-                    and str(fmt.get("format_id")) == target_id
-                ):
-                    stream_url = f_url
-                    selected_info = fmt
-                    break
-            if stream_url and ".m3u8" not in stream_url:
-                break
+        formats = [
+            fmt for fmt in info.get("formats") or []
+            if fmt.get("protocol") in ("https", "http")
+            and fmt.get("url") and ".m3u8" not in fmt["url"]
+            and fmt.get("vcodec") == "none" and fmt.get("acodec") not in (None, "none")
+        ]
+        preferred = ("139", "249", "250", "140", "141") if q == "saver" else ("140", "139", "141")
+        if formats:
+            selected_info = min(formats, key=lambda fmt: (
+                preferred.index(str(fmt.get("format_id")))
+                if str(fmt.get("format_id")) in preferred else len(preferred)
+            ))
+            stream_url = selected_info["url"]
 
-    if not stream_url:
-        raise ValueError("No Safari-compatible MP4/M4A stream URL found")
+    if not stream_url or ".m3u8" in stream_url:
+        raise ValueError("No direct audio stream URL found")
 
     raw_headers = selected_info.get("http_headers") or info.get("http_headers") or {}
     http_headers = {str(k): str(v) for k, v in raw_headers.items() if k and v}

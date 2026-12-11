@@ -251,7 +251,7 @@ export function getAudioStreamProxyUrl(
 
 export function getAudioPlaybackUrl(
   videoID: string,
-  options?: { cacheBust?: number; quality?: AudioQuality }
+  options?: { cacheBust?: number; quality?: AudioQuality | "standard" }
 ): string {
   const base = getApiBaseUrl();
   const params = new URLSearchParams();

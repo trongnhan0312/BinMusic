@@ -59,8 +59,14 @@ def get_billing_webhook_secret() -> str:
 
 
 def get_pricing_config() -> dict:
-    monthly = int(os.getenv("PRO_MONTHLY_PRICE", "29000") or "29000")
-    yearly = int(os.getenv("PRO_YEARLY_PRICE", "249000") or "249000")
+    def price(name: str, default: int) -> int:
+        try:
+            return int(os.getenv(name) or default)
+        except ValueError:
+            return default
+
+    monthly = price("PRO_MONTHLY_PRICE", 29000)
+    yearly = price("PRO_YEARLY_PRICE", 249000)
     currency = os.getenv("PAYMENT_CURRENCY", "VND").strip() or "VND"
     return {
         "monthly": {"planType": "MONTHLY_30D", "amount": monthly, "currency": currency, "days": 30},
@@ -174,11 +180,11 @@ class LicensingStore:
     def _get_conn(self) -> sqlite3.Connection:
         if self._conn is None:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(self._db_path), check_same_thread=False, timeout=8.0)
+            conn = sqlite3.connect(str(self._db_path), check_same_thread=False, timeout=5.0)
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=5000;")
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
-            conn.execute("PRAGMA busy_timeout=5000;")
             conn.execute("PRAGMA cache_size=-64000;")
             conn.execute("PRAGMA temp_store=MEMORY;")
             conn.executescript(
@@ -194,11 +200,11 @@ class LicensingStore:
                     is_blocked INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     last_seen_at REAL NOT NULL,
+                    updated_at REAL NOT NULL DEFAULT 0,
                     total_plays INTEGER NOT NULL DEFAULT 0,
                     active_license_key TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_devices_last_seen ON devices(last_seen_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_devices_plan ON devices(plan);
 
                 CREATE TABLE IF NOT EXISTS license_keys (
                     code TEXT PRIMARY KEY,
@@ -233,18 +239,24 @@ class LicensingStore:
                 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
                 """
             )
-            # Auto-migrate existing DBs that predate device_model or user_email columns
+            # Serialize schema inspection and ALTER TABLE across workers.
+            conn.execute("BEGIN IMMEDIATE")
             dev_cols = {r[1] for r in conn.execute("PRAGMA table_info(devices)").fetchall()}
-            if "device_model" not in dev_cols:
-                conn.execute("ALTER TABLE devices ADD COLUMN device_model TEXT NOT NULL DEFAULT ''")
-            if "user_email" not in dev_cols:
-                conn.execute("ALTER TABLE devices ADD COLUMN user_email TEXT NOT NULL DEFAULT ''")
-            if "google_access_token" not in dev_cols:
-                conn.execute("ALTER TABLE devices ADD COLUMN google_access_token TEXT NOT NULL DEFAULT ''")
-            if "google_refresh_token" not in dev_cols:
-                conn.execute("ALTER TABLE devices ADD COLUMN google_refresh_token TEXT NOT NULL DEFAULT ''")
-            if "google_token_expires_at" not in dev_cols:
-                conn.execute("ALTER TABLE devices ADD COLUMN google_token_expires_at REAL")
+            device_columns = {
+                "device_model": "TEXT NOT NULL DEFAULT ''",
+                "user_email": "TEXT NOT NULL DEFAULT ''",
+                "plan": "TEXT NOT NULL DEFAULT 'FREE'",
+                "expires_at": "REAL",
+                "updated_at": "REAL NOT NULL DEFAULT 0",
+                "google_access_token": "TEXT NOT NULL DEFAULT ''",
+                "google_refresh_token": "TEXT NOT NULL DEFAULT ''",
+                "google_token_expires_at": "REAL",
+            }
+            for column, definition in device_columns.items():
+                if column not in dev_cols:
+                    conn.execute(f"ALTER TABLE devices ADD COLUMN {column} {definition}")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_devices_plan ON devices(plan)")
+            conn.execute("UPDATE devices SET updated_at = last_seen_at WHERE updated_at = 0")
             key_cols = {r[1] for r in conn.execute("PRAGMA table_info(license_keys)").fetchall()}
             if "user_email" not in key_cols:
                 conn.execute("ALTER TABLE license_keys ADD COLUMN user_email TEXT NOT NULL DEFAULT ''")
@@ -676,7 +688,15 @@ class LicensingStore:
     def mark_device_offline(self, device_id: str) -> None:
         self.online_devices.pop(device_id, None)
 
-    def _row_to_entitlement(self, row: sqlite3.Row) -> dict:
+    def free_entitlement(self, device_id: str, user_agent: str = "") -> dict:
+        now = time.time()
+        return self._row_to_entitlement({
+            "device_id": device_id, "platform": detect_platform(user_agent), "user_email": "",
+            "plan": "FREE", "expires_at": None, "is_blocked": False, "active_license_key": None,
+            "total_plays": 0, "created_at": now, "last_seen_at": now,
+        })
+
+    def _row_to_entitlement(self, row: sqlite3.Row | dict) -> dict:
         now = time.time()
         plan = str(row["plan"] or "FREE")
         expires_at = float(row["expires_at"]) if row["expires_at"] is not None else None
@@ -829,7 +849,7 @@ class LicensingStore:
                 conn.execute(
                     """
                     UPDATE devices
-                    SET user_email = NULL,
+                    SET user_email = '',
                         plan = 'FREE',
                         expires_at = NULL,
                         active_license_key = NULL,
@@ -875,8 +895,7 @@ class LicensingStore:
         user_email: Optional[str] = None,
     ) -> dict:
         evicted: List[str] = []
-        with self._lock:
-            conn = self._get_conn()
+        with self._lock, self._get_conn() as conn:
             row = self._ensure_device_row_locked(
                 conn,
                 device_id,
@@ -905,7 +924,7 @@ class LicensingStore:
                             is_device_only_manual_key = True
                     if not is_device_only_manual_key:
                         conn.execute(
-                            "UPDATE devices SET user_email = NULL, plan = 'FREE', expires_at = NULL, active_license_key = NULL WHERE device_id = ?",
+                            "UPDATE devices SET user_email = '', plan = 'FREE', expires_at = NULL, active_license_key = NULL WHERE device_id = ?",
                             (device_id,),
                         )
                         conn.commit()

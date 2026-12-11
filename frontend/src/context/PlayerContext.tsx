@@ -13,7 +13,6 @@ import {
   fetchRadioTracks,
   fetchSponsorBlockSegments,
   getAudioPlaybackUrl,
-  invalidateDirectAudioCache,
   prefetchBatchDirectStreams,
   recordPickedTrack,
   resolveDirectAudioStream,
@@ -30,7 +29,7 @@ import {
 import { getOfflineBlobUrl, hasOfflineTrackSync } from '../services/offlineStore';
 import { useEntitlement } from './EntitlementContext';
 import {
-  AUTO_DOWNGRADE_STALL_MS,
+  AUDIO_RETRY_DELAY_MS,
   AudioErrorGuard,
   PERSIST_INTERVAL_MS,
   STALL_RECOVERY_DELAY_MS,
@@ -497,7 +496,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
-  const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
   const corsDisabledRef = useRef(false);
   const activeStreamModeRef = useRef<'offline' | 'direct' | 'proxy'>('direct');
   const nextDeckModeRef = useRef<'offline' | 'direct' | 'proxy'>('direct');
@@ -795,7 +793,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const audioQualityRef = useRef<AudioQuality>(audioQuality);
   const autoDowngradedRef = useRef(false);
   const smoothTracksSinceDowngradeRef = useRef(0);
-  const autoDowngradeTimerRef = useRef<number | null>(null);
   const recentPlayedIdsRef = useRef<string[]>(getStoredRecentPlayedIds());
   const stopAfterRef = useRef(false);
   const radioModeRef = useRef(false);
@@ -817,6 +814,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const authoritativeDurationRef = useRef<number>(duration);
   const finishHandledRef = useRef(false);
   const errorGuardRef = useRef(new AudioErrorGuard());
+  const reportAudioFailureRef = useRef<() => void>(() => {});
+  const failedAttemptRef = useRef(-1);
+  const streamQualityRef = useRef<AudioQuality | 'standard'>('high');
   const historyRef = useRef<number[]>([]);
   const radioAbortRef = useRef<AbortController | null>(null);
   const activeStreamAbortRef = useRef<AbortController | null>(null);
@@ -852,10 +852,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   const clearStallAndRetryTimers = useCallback(() => {
-    if (autoDowngradeTimerRef.current !== null) {
-      window.clearTimeout(autoDowngradeTimerRef.current);
-      autoDowngradeTimerRef.current = null;
-    }
+
     if (stallTimerRef.current !== null) {
       window.clearTimeout(stallTimerRef.current);
       stallTimerRef.current = null;
@@ -1132,7 +1129,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       debounceMs = 0,
       skipAdCheck = false,
       userSkipped = false,
-      fromMediaSession = false
+      fromMediaSession = false,
+      retryQuality?: AudioQuality | 'standard'
     ) => {
       const activeQueue = targetQueue ?? queueRef.current;
       if (idx < 0 || idx >= activeQueue.length) return;
@@ -1323,8 +1321,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       activeSponsorTimelineRef.current = null;
       skippedSegmentIdsRef.current.clear();
 
+      if (!retryQuality) errorGuardRef.current.reset();
       if (!forceCacheBust && resumeSeconds <= 0) {
-        errorGuardRef.current.reset();
         savedTimeRef.current = 0;
         setCurrentTime(0);
         setDuration(track.duration > 0 ? track.duration : 0);
@@ -1363,8 +1361,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       persistPlaybackSnapshot(true);
 
       const audio = audioRef.current;
+      streamQualityRef.current = retryQuality ?? audioQualityRef.current;
       const streamUrl = getAudioPlaybackUrl(track.videoID, {
-        quality: audioQualityRef.current,
+        quality: streamQualityRef.current,
         cacheBust: forceCacheBust ? Date.now() : undefined,
       });
       isSwitchingTrackRef.current = true;
@@ -1474,11 +1473,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               syncMediaSessionPlaybackState(false);
               return;
             }
-            isBufferingRef.current = false;
-            setIsBuffering(false);
-            setIsLoading(false);
-            setIsPlaying(false);
-            syncMediaSessionPlaybackState(false);
+            reportAudioFailureRef.current();
           });
       };
 
@@ -1515,7 +1510,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 setQueue(updatedQueue);
               }
               // Re-dispatch immediately with resolved YouTube videoID (stream_url is already warmed in cache!)
-              playTrackAt(idx, updatedQueue, forceCacheBust, resumeSeconds, 0, true, false, fromMediaSession);
+              playTrackAt(idx, updatedQueue, forceCacheBust, resumeSeconds, 0, true, false, fromMediaSession, retryQuality);
             })
             .catch(() => {
               if (playRequestIdRef.current !== reqId) return;
@@ -2004,6 +1999,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         audio.readyState > 0;
 
       if (!hasValidSrc) {
+        if (audio.error) {
+          reportAudioFailureRef.current();
+          return;
+        }
         const resumeAt = savedTimeRef.current || audio.currentTime || 0;
         // Pass fromMediaSession so CarPlay / Bluetooth reconnect uses Zero-Await Sync Play!
         playTrackAt(
@@ -2036,6 +2035,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const startPlayback = () => {
         if (!shouldPlayRef.current || audioRef.current !== audio) return;
+        const requestId = playRequestIdRef.current;
         audio
           .play()
           .then(() => {
@@ -2058,22 +2058,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 if (!curAudio || !shouldPlayRef.current || curAudio.paused) return;
                 const nowPos = Number.isFinite(curAudio.currentTime) ? curAudio.currentTime : 0;
                 if (Math.abs(nowPos - timeBeforePlay) < 0.05 && indexRef.current !== null) {
-                  playTrackAt(
-                    indexRef.current,
-                    queueRef.current,
-                    true,
-                    timeBeforePlay,
-                    0,
-                    false,
-                    false,
-                    fromMediaSession
-                  );
+                  if (playRequestIdRef.current === requestId) reportAudioFailureRef.current();
                 }
               }, 2500);
             }
           })
           .catch((err) => {
-            if (err?.name === 'AbortError') return;
+            if (playRequestIdRef.current !== requestId || err?.name === 'AbortError') return;
             // Never wipe <audio> or reload stream on iOS autoplay gesture rejection
             if (err?.name === 'NotAllowedError') {
               shouldPlayRef.current = false;
@@ -2085,9 +2076,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               syncMediaSessionPlaybackState(false);
               return;
             }
-            // Stream expired or audio session interrupted (e.g. car ignition cycled) -> reload at saved position
-            const resumeAt = savedTimeRef.current || audio.currentTime || 0;
-            playTrackAt(idx, queueRef.current, true, resumeAt, 0, false, false, fromMediaSession);
+            reportAudioFailureRef.current();
           });
       };
 
@@ -2492,57 +2481,47 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const scheduleNetworkRetry = () => {
-      void webAudioEngine.resumeContext();
       const idx = indexRef.current;
-      if (idx === null || !shouldPlayRef.current || activeBlobUrlRef.current) return;
+      const requestId = playRequestIdRef.current;
+      if (audioRef.current !== audio || idx === null || !shouldPlayRef.current ||
+          isPlayingAdRef.current || failedAttemptRef.current === requestId) return;
       const track = queueRef.current[idx];
       if (!track) return;
 
+      failedAttemptRef.current = requestId;
       clearStallAndRetryTimers();
+      audioPrefetchAbortRef.current?.abort();
       const resumeAt = savedTimeRef.current || (Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
-
-      // Immediate zero-delay fallback from Direct client-IP stream to Mac mini Proxy if browser cannot play direct URL
-      if (activeStreamModeRef.current === 'direct') {
-        invalidateDirectAudioCache(track.videoID, audioQualityRef.current);
-        playTrackAt(idx, undefined, false, resumeAt, 0);
+      if (!errorGuardRef.current.registerRetry()) {
+        const message = formatAudioErrorMessage(track.title ?? 'Bài hát', audio.error);
+        const list = queueRef.current;
+        const nextIndex = list.findIndex((item, index) => index > idx && item.videoID !== track.videoID);
+        if (nextIndex !== -1) {
+          playTrackAt(nextIndex, list);
+        } else {
+          pause();
+          audio.removeAttribute('src');
+          audio.load();
+        }
+        setErrorMessage(message);
         return;
       }
 
-      const { shouldRetry, delayMs, attempt } = errorGuardRef.current.registerRetry();
-
-      if (!shouldRetry) {
-        shouldPlayRef.current = false;
-        isBufferingRef.current = false;
-        setIsBuffering(false);
-        setIsLoading(false);
-        setIsPlaying(false);
-        audio.pause();
-        syncMediaSessionPlaybackState(false);
-        persistPlaybackSnapshot(false);
-        setErrorMessage(formatAudioErrorMessage(track.title ?? 'Bài hát', audio.error));
-        return;
-      }
-
+      isSwitchingTrackRef.current = true;
+      webAudioEngine.setSwitchingTrack(true);
+      audio.pause();
       isBufferingRef.current = true;
       setIsBuffering(true);
       setIsLoading(true);
-      syncMediaSessionPosition(
-        resumeAt,
-        authoritativeDurationRef.current || (Number.isFinite(audio.duration) ? audio.duration : 0),
-        0
-      );
-
+      syncMediaSessionPosition(resumeAt, authoritativeDurationRef.current, 0);
+      const quality = streamQualityRef.current === 'saver' ? 'standard' : streamQualityRef.current;
       retryTimerRef.current = window.setTimeout(() => {
         retryTimerRef.current = null;
-        if (!shouldPlayRef.current || indexRef.current !== idx) return;
-        // If CORS caused a media load error on attempt 1, drop crossOrigin automatically so audio never goes silent
-        if (attempt === 1 && audio.error && audio.crossOrigin === 'anonymous' && !mediaSourceRef.current) {
-          corsDisabledRef.current = true;
-          audio.removeAttribute('crossorigin');
-        }
-        playTrackAt(idx, undefined, attempt >= 2, resumeAt, 0);
-      }, delayMs);
+        if (!shouldPlayRef.current || playRequestIdRef.current !== requestId || indexRef.current !== idx) return;
+        playTrackAt(idx, undefined, true, resumeAt, 0, true, false, false, quality);
+      }, AUDIO_RETRY_DELAY_MS);
     };
+    reportAudioFailureRef.current = scheduleNetworkRetry;
 
     const hasSufficientBufferedAhead = (): boolean => {
       try {
@@ -2579,38 +2558,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             : 0;
       syncMediaSessionPosition(savedTimeRef.current, effDur, 0);
 
-      // Auto mode: if stalling > 3.5s on 128k, downgrade to 48k immediately at savedTime
-      if (
-        qualityModeRef.current === 'auto' &&
-        audioQualityRef.current === 'high' &&
-        shouldPlayRef.current &&
-        !activeBlobUrlRef.current &&
-        autoDowngradeTimerRef.current === null
-      ) {
-        autoDowngradeTimerRef.current = window.setTimeout(() => {
-          autoDowngradeTimerRef.current = null;
-          void webAudioEngine.resumeContext();
-      const idx = indexRef.current;
-          if (
-            idx !== null &&
-            isBufferingRef.current &&
-            shouldPlayRef.current &&
-            qualityModeRef.current === 'auto' &&
-            audioQualityRef.current === 'high' &&
-            !activeBlobUrlRef.current
-          ) {
-            clearStallAndRetryTimers();
-            autoDowngradedRef.current = true;
-            smoothTracksSinceDowngradeRef.current = 0;
-            applyEffectiveQuality('saver');
-            const resumeAt =
-              savedTimeRef.current || (Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
-            prefetchUpcomingQueueTracks(queueRef.current, idx, 'saver');
-            playTrackAt(idx, undefined, false, resumeAt, 0);
-          }
-        }, AUTO_DOWNGRADE_STALL_MS);
-      }
-
       if (shouldPlayRef.current && stallTimerRef.current === null && retryTimerRef.current === null) {
         stallTimerRef.current = window.setTimeout(() => {
           stallTimerRef.current = null;
@@ -2622,7 +2569,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const onTimeUpdate = () => {
-      if (audioRef.current !== audio || skipDebounceTimerRef.current !== null) return;
+      if (audioRef.current !== audio || skipDebounceTimerRef.current !== null ||
+          failedAttemptRef.current === playRequestIdRef.current) return;
       // If audio is actively advancing with future data, clear any stale buffering flag immediately
       if (isBufferingRef.current && !audio.paused && audio.readyState >= 3) {
         clearStallAndRetryTimers();
@@ -2898,6 +2846,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                     newDeck.playbackRate = rateRef.current;
                   }
 
+                  playRequestIdRef.current += 1;
+                  errorGuardRef.current.reset();
+                  streamQualityRef.current = audioQualityRef.current;
                   indexRef.current = nextIdx;
                   setCurrentIndex(nextIdx);
                   savedTimeRef.current = newDeck.currentTime || 0;
@@ -3134,12 +3085,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const onPlaying = () => {
+      if (failedAttemptRef.current === playRequestIdRef.current) return;
       if (audioRef.current !== audio) return;
       isSwitchingTrackRef.current = false;
       webAudioEngine.setSwitchingTrack(false);
       clearStallAndRetryTimers();
       clearAdWatchdog();
-      errorGuardRef.current.reset();
       isBufferingRef.current = false;
       setIsBuffering(false);
       setIsPlaying(true);
@@ -3247,6 +3198,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const onWaiting = () => enterBufferingState(false);
     const onStalled = () => enterBufferingState(true);
     const onCanPlay = () => {
+      if (failedAttemptRef.current === playRequestIdRef.current) return;
       clearStallAndRetryTimers();
       isBufferingRef.current = false;
       setIsBuffering(false);
@@ -3336,13 +3288,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           applyEffectiveQuality('saver');
           if (idx !== null) {
             prefetchUpcomingQueueTracks(queueRef.current, idx, 'saver');
-            if (shouldPlayRef.current && isBufferingRef.current && !activeBlobUrlRef.current) {
-              clearStallAndRetryTimers();
-              const resumeAt =
-                savedTimeRef.current || (Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
-              playTrackAt(idx, undefined, false, resumeAt, 0);
-              return;
-            }
+
           }
         } else if (recommended === 'high' && audioQualityRef.current === 'saver') {
           // Network is strong again: allow next track to smoothly upgrade back to 128k
@@ -3355,12 +3301,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       if (idx === null || !shouldPlayRef.current || activeBlobUrlRef.current) return;
-      if (isBufferingRef.current || audio.paused || audio.error || audio.readyState < 3) {
-        clearStallAndRetryTimers();
-        errorGuardRef.current.reset();
-        const resumeAt = savedTimeRef.current || (Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
-        playTrackAt(idx, undefined, false, resumeAt, 0);
-      }
+      if (isBufferingRef.current || audio.error) scheduleNetworkRetry();
     };
 
     // CarPlay / iOS suspend & wake lifecycle
