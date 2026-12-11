@@ -1335,6 +1335,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const track = activeQueue[idx];
       if (track?.videoID) {
         recentPlayedIdsRef.current = addStoredRecentPlayedId(track.videoID);
+        if (!forceCacheBust && resumeSeconds <= 0) recordPickedTrack(track);
       }
       const reqId = ++playRequestIdRef.current;
       clearSkipDebounceTimer();

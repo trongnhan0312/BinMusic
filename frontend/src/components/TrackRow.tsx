@@ -28,7 +28,7 @@ export const TrackRow: React.FC<TrackRowProps> = React.memo(({
 
   return (
     <div
-      className="track-row"
+      className="track-row lg-card-scroll"
       onPointerDown={() => {
         prefetchTrackStreams([track.videoID], true).catch(() => {});
       }}

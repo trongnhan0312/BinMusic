@@ -82,7 +82,7 @@ export interface YouTubeAuthStatus {
 }
 
 export type HomeFeedMode = 'music' | 'video';
-export type HomeFilterMode = 'all' | 'playlistsOnly';
+export type HomeFilterMode = 'all' | 'recommended' | 'mix' | 'recent';
 export type RepeatMode = 'off' | 'all' | 'one';
 export type AudioQuality = 'high' | 'saver';
 export type AudioQualityMode = 'auto' | 'high' | 'saver';

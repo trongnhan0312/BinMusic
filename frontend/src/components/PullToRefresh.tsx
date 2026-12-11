@@ -151,6 +151,7 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
     <main
       ref={containerRef}
       className={className}
+      inert={disabled}
     >
       {/* Floating iOS Pull-to-Refresh Pill */}
       <div

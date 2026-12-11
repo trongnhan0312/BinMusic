@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpLeft,
+  Disc3,
+  UserRound,
   Clock,
   History,
   Loader2,
@@ -19,6 +21,7 @@ import {
   clearPickedSearchItems,
   clearSearchHistory,
   fetchSearchSuggestions,
+  fetchHomeCollections,
   getPickedSearchItems,
   getSearchHistory,
   prefetchBatchDirectStreams,
@@ -36,7 +39,7 @@ import {
   restoreAudioAfterVoice,
   setPreResolvedStream,
 } from '../store/playerStore';
-import { Track } from '../types/music';
+import { RemotePlaylist, Track } from '../types/music';
 
 interface BrowserSpeechRecognitionEvent {
   resultIndex: number;
@@ -80,6 +83,11 @@ function getSpeechRecognitionCtor(): BrowserSpeechRecognitionCtor | null {
 
 interface SearchPageProps {
   onOpenTrackActions: (track: Track) => void;
+  onOpenRemotePlaylist: (playlist: RemotePlaylist) => void;
+}
+
+function normalizeSearchText(text: string): string {
+  return text.toLocaleLowerCase('vi').normalize('NFD').replace(/\p{Diacritic}/gu, '').replace(/đ/g, 'd').trim();
 }
 
 function pickedItemToTrack(item: PickedSearchItem): Track {
@@ -92,12 +100,13 @@ function pickedItemToTrack(item: PickedSearchItem): Track {
   };
 }
 
-export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackActions }) => {
+export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackActions, onOpenRemotePlaylist }) => {
   const { currentTrack, isPlaying, playSingleTrackWithRadio, pause, resume, getAudioElement } =
     usePlayer();
 
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<Track[]>([]);
+  const [matchingCollections, setMatchingCollections] = useState<RemotePlaylist[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -335,6 +344,16 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
     setIsSearching(true);
     setErrorMessage(null);
     setHasSearched(true);
+    setMatchingCollections([]);
+    const normalizedQuery = normalizeSearchText(trimmed);
+    void fetchHomeCollections(24).then((collections) => {
+      if (controller.signal.aborted) return;
+      const terms = normalizedQuery.split(/\s+/).filter(Boolean);
+      setMatchingCollections(collections.filter((collection) => {
+        const label = normalizeSearchText(`${collection.title} ${collection.subtitle || ''}`);
+        return terms.length > 0 && terms.every((term) => label.includes(term));
+      }).slice(0, 6));
+    }).catch(() => {});
     try {
       const tracks = await searchYouTube(trimmed, controller.signal);
       if (controller.signal.aborted) return;
@@ -496,6 +515,9 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
 
   const handleClearQuery = () => {
     setQuery('');
+    searchAbortRef.current?.abort();
+    setIsSearching(false);
+    setMatchingCollections([]);
     setResults([]);
     setHasSearched(false);
     setErrorMessage(null);
@@ -528,21 +550,25 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
   const showingHistoryView = !hasSearched && trimmedQuery.length === 0;
   const hasAnyHistory = searchHistory.length > 0 || pickedItems.length > 0;
 
+  const artists = [...new Set(results.map((track) => track.channelName?.trim()))]
+    .filter((name): name is string => Boolean(name && !/^YouTube(?: Music)?$/i.test(name))).slice(0, 8);
+
   return (
     <div className="page-container">
-      <header className="page-top-header">
+      <header className="page-top-header lg-surface-floating">
         <h1>Tìm kiếm</h1>
       </header>
 
       <div className="search-box-container">
-        <form className="search-bar-form" onSubmit={(e) => performSearch(e)}>
+        <form className="search-bar-form lg-surface-floating" onSubmit={(e) => performSearch(e)}>
           <div className="search-input-wrap">
             <Search size={17} className="muted-icon shrink-0" />
             <input
               ref={inputRef}
               type="search"
               className="search-input"
-              placeholder="Tìm bài hát, nghệ sĩ hoặc dán link YouTube..."
+              placeholder="Bài hát, nghệ sĩ hoặc link YouTube"
+              aria-label="Tìm bài hát, nghệ sĩ hoặc album"
               value={query}
               onFocus={() => {
                 setIsInputFocused(true);
@@ -561,6 +587,9 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
                 const nextVal = e.target.value;
                 setQuery(nextVal);
                 if (!nextVal.trim()) {
+                  searchAbortRef.current?.abort();
+                  setIsSearching(false);
+                  setMatchingCollections([]);
                   setResults([]);
                   setHasSearched(false);
                   setErrorMessage(null);
@@ -616,7 +645,7 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
 
         {/* Live Search Autocomplete Dropdown */}
         {showingSuggestionsPanel && (
-          <div className="search-suggestions-panel" role="listbox" aria-label="Gợi ý tìm kiếm">
+          <div className="search-suggestions-panel lg-surface-floating" role="listbox" aria-label="Gợi ý tìm kiếm">
             {suggestions.map((item) => (
               <div key={item} className="search-suggestion-row">
                 <button
@@ -662,18 +691,51 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
             Thử lại
           </button>
         </div>
-      ) : results.length > 0 ? (
-        <div className="track-list-wrap">
-          {results.map((track) => (
-            <TrackRow
-              key={track.videoID}
-              track={track}
-              isCurrentTrack={currentTrack?.videoID === track.videoID}
-              isPlaying={isPlaying}
-              onSelect={() => handleSelectTrack(track)}
-              onMoreClick={() => onOpenTrackActions(track)}
-            />
-          ))}
+      ) : results.length > 0 || matchingCollections.length > 0 ? (
+        <div className="search-results">
+          {artists.length > 0 && (
+            <section className="search-result-section">
+              <h2>Nghệ sĩ</h2>
+              <div className="search-result-links">
+                {artists.map((artist) => (
+                  <button key={artist} type="button" className="filter-chip lg-card-scroll"
+                    onClick={() => void performSearch(undefined, artist)}>
+                    <UserRound size={15} aria-hidden="true" /> {artist}
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+          {matchingCollections.length > 0 && (
+            <section className="search-result-section">
+              <h2>Album &amp; Tuyển tập</h2>
+              <div className="search-result-links">
+                {matchingCollections.map((collection) => (
+                  <button key={collection.id} type="button" className="filter-chip lg-card-scroll"
+                    onClick={() => onOpenRemotePlaylist(collection)}>
+                    <Disc3 size={15} aria-hidden="true" /> {collection.title}
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+          {results.length > 0 && (
+            <section className="search-result-section">
+              <h2>Bài hát</h2>
+              <div className="track-list-wrap">
+                {results.map((track) => (
+                  <TrackRow
+                    key={track.videoID}
+                    track={track}
+                    isCurrentTrack={currentTrack?.videoID === track.videoID}
+                    isPlaying={isPlaying}
+                    onSelect={() => handleSelectTrack(track)}
+                    onMoreClick={() => onOpenTrackActions(track)}
+                  />
+                ))}
+              </div>
+            </section>
+          )}
         </div>
       ) : hasSearched ? (
         <div className="center-state">

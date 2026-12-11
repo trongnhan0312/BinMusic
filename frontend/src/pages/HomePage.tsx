@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
-  ListFilter,
   ListMusic,
   Loader2,
   MoreHorizontal,
@@ -18,6 +17,7 @@ import {
   fetchHomeFeed,
   fetchRemotePlaylistTracks,
   getCachedHomeFeed,
+  getPickedSearchItems,
   invalidateClientHomeCache,
   prefetchBatchDirectStreams,
   prefetchTrackStreams,
@@ -28,6 +28,7 @@ import {
   RemotePlaylist,
   Track,
 } from '../types/music';
+import { getStoredRecentPlayedIds } from '../utils/listeningHistory';
 import { formatTime, getThumbnailFallback } from '../utils/time';
 
 interface HomePageProps {
@@ -43,6 +44,13 @@ interface HomePageProps {
 }
 
 const FEATURED_SECTION_ID = 'binmusic-curated-collections';
+
+const homeFilters: Array<{ id: HomeFilterMode; text: string }> = [
+  { id: 'all', text: 'Tất cả' },
+  { id: 'recommended', text: 'Đề xuất cho bạn' },
+  { id: 'mix', text: 'Mix cá nhân' },
+  { id: 'recent', text: 'Nghe gần đây' },
+];
 
 export const HomePage: React.FC<HomePageProps> = React.memo(({
   authRevision,
@@ -207,6 +215,23 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
   }, [loadMore]);
 
   const displayedSections = useMemo(() => {
+    if (filterMode === 'recent') {
+      const history = new Map<string, Track>(getPickedSearchItems().map((item) => [item.videoId, {
+        videoID: item.videoId, title: item.title, channelName: item.artist,
+        thumbnailURL: item.thumbnail, duration: item.duration,
+      }]));
+      for (const section of sections) {
+        for (const item of section.items) {
+          if (item.kind === 'track') history.set(item.track.videoID, item.track);
+        }
+      }
+      if (currentTrack) history.set(currentTrack.videoID, currentTrack);
+      const items = getStoredRecentPlayedIds().flatMap((id) => {
+        const track = history.get(id);
+        return track ? [{ kind: 'track' as const, id, track }] : [];
+      });
+      return items.length ? [{ id: 'recently-played', title: 'Nghe gần đây', items }] : [];
+    }
     const chartRe =
       /(?:\btop\s*(?:10|20|25|40|50|100)\b|\bglobal\s*charts?\b|\bbảng\s*xếp\s*hạng\b|\bvideo\s*nhạc\s*hàng\s*đầu\b|\btop\s*music\s*videos?\b)/i;
 
@@ -226,13 +251,14 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
     const seenVideoIds = new Set<string>();
     const seenTitles = new Set<string>();
     const deduped = sections
-      .filter((section) => section.id !== FEATURED_SECTION_ID)
+      .filter((section) => section.id !== FEATURED_SECTION_ID && (filterMode !== 'recommended' ||
+        /personalized|recommend|oauth-liked/.test(section.id) || /đề xuất|gợi ý/i.test(section.title)))
       .map((sec) => {
         const title = sec.title.trim().toLocaleLowerCase('vi');
         if (seenTitles.has(title)) return { ...sec, items: [] };
         seenTitles.add(title);
         const filteredItems = sec.items.filter((it) => {
-          if (filterMode === 'playlistsOnly' && it.kind !== 'playlist') return false;
+          if (filterMode === 'mix' && (it.kind !== 'playlist' || !it.playlist.isMix)) return false;
           if (it.kind === 'track') {
             if (seenVideoIds.has(it.track.videoID)) return false;
             seenVideoIds.add(it.track.videoID);
@@ -259,7 +285,17 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
       .filter((sec) => sec.items.length > 0);
 
     return deduped;
-  }, [filterMode, sections, collections]);
+  }, [filterMode, sections, collections, currentTrack]);
+
+  const spotlight = filterMode === 'all' && !isLoading
+    ? (displayedSections.find((section) => section.id === 'personalized-music-primary') ?? displayedSections[0])
+      ?.items.find((item) => item.kind === 'track') : undefined;
+  const spotlightTrack = spotlight?.kind === 'track' ? spotlight.track : null;
+  const shelfSections = spotlightTrack ? displayedSections.map((section) => ({
+    ...section,
+    items: section.items.filter((item) => item.kind !== 'track' || item.track.videoID !== spotlightTrack.videoID),
+  })).filter((section) => section.items.length) : displayedSections;
+  const showCollections = filterMode === 'all' && collections.length > 0;
 
   const handleQuickPlayPlaylist = async (e: React.MouseEvent, playlist: RemotePlaylist) => {
     e.stopPropagation();
@@ -285,47 +321,54 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
 
   return (
     <div ref={pageRef} className="page-container">
-      <header className="page-top-header">
-        <h1>Trang chủ</h1>
-        <div className="header-actions">
-          <button
-            type="button"
-            className={`filter-chip ${filterMode === 'playlistsOnly' ? 'is-active' : ''}`}
-            onClick={() =>
-              setFilterMode((prev) => (prev === 'all' ? 'playlistsOnly' : 'all'))
-            }
-          >
-            <ListFilter size={15} />
-            <span>{filterMode === 'playlistsOnly' ? 'Playlist & Mix' : 'Tất cả'}</span>
-          </button>
-
-          {isYoutubeLoggedIn && (
-            <span
-              title={youtubeAccountName ? `Đề xuất riêng: ${youtubeAccountName}` : 'Đã kết nối YouTube'}
-              className="accent-text"
-              style={{ display: 'flex' }}
+      <header className="page-top-header home-glass-header lg-surface-floating">
+        <div className="home-heading">
+          <img src="/icons/icon-192.png" width="32" height="32" alt="BinMusic" />
+          <h1>Trang chủ</h1>
+        </div>
+        {isYoutubeLoggedIn && !isYoutubeSessionExpired && (
+          <CheckCircle2
+            size={19}
+            className="accent-text"
+            aria-label={youtubeAccountName ? `Đã kết nối YouTube: ${youtubeAccountName}` : 'Đã kết nối YouTube'}
+          />
+        )}
+        <div className="home-filter-rail" role="group" aria-label="Lọc Trang chủ">
+          {homeFilters.map(({ id, text }) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={filterMode === id}
+              className={`filter-chip${filterMode === id ? ' lg-pill-active' : ''}`}
+              onClick={() => setFilterMode(id)}
             >
-              <CheckCircle2 size={18} />
-            </span>
-          )}
+              {text}
+            </button>
+          ))}
         </div>
       </header>
 
-      {(isPersonalized || isYoutubeLoggedIn) && !isYoutubeSessionExpired && (
-        <div
-          className="guest-banner lg-surface"
-          style={{
-            borderColor: 'rgba(0, 229, 163, 0.3)',
-            background:
-              'linear-gradient(145deg, rgba(0, 229, 163, 0.14) 0%, rgba(255, 255, 255, 0.04) 100%), rgba(16, 18, 26, 0.48)',
-            padding: '8px 12px',
-          }}
-        >
-          <Sparkles size={15} className="accent-text shrink-0" />
-          <span style={{ flex: 1, color: 'rgba(255,255,255,0.92)', fontWeight: 500 }}>
-            Đề xuất cá nhân hóa từ YouTube{youtubeAccountName ? ` • ${youtubeAccountName}` : ''}
-          </span>
-        </div>
+      {spotlightTrack && (
+        <section className="home-spotlight">
+          <div className="home-spotlight-copy">
+            <span className="home-spotlight-kicker"><Sparkles size={13} aria-hidden="true" /> Gợi ý hôm nay</span>
+            <h2>{spotlightTrack.title}</h2>
+            <p>{spotlightTrack.channelName}</p>
+            <button
+              type="button"
+              className="pill-accent home-spotlight-play"
+              onClick={() => playSingleTrackWithRadio(spotlightTrack)}
+            >
+              <Play size={16} fill="currentColor" aria-hidden="true" /> Phát ngay
+            </button>
+          </div>
+          <img
+            className="home-spotlight-art"
+            src={getThumbnailFallback(spotlightTrack.videoID, spotlightTrack.thumbnailURL, 'high')}
+            alt=""
+            fetchPriority="high"
+          />
+        </section>
       )}
 
       {isYoutubeSessionExpired && (
@@ -372,15 +415,15 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
             Thử lại
           </button>
         </div>
-      ) : displayedSections.length === 0 && collections.length === 0 ? (
+      ) : displayedSections.length === 0 && !showCollections ? (
         <div className="center-state">
           <ListMusic size={36} className="muted-icon" />
           <h3>
-            {filterMode === 'playlistsOnly'
-              ? 'Chưa có Playlist & Mix ở mục này'
+            {filterMode === 'recent' ? 'Chưa có bài nghe gần đây'
+              : filterMode === 'mix' ? 'Chưa có Mix cá nhân'
               : 'Chưa có nội dung đề xuất'}
           </h3>
-          {filterMode === 'playlistsOnly' && (
+          {filterMode !== 'all' && (
             <button type="button" className="pill-accent" onClick={() => setFilterMode('all')}>
               Xem tất cả
             </button>
@@ -390,13 +433,13 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
         <div className="home-sections">
           {(() => {
             const quickPickSectionId =
-              displayedSections.find((sec) => {
+              shelfSections.find((sec) => {
                 if (sec.id.startsWith('video-')) return false;
                 const trackCount = sec.items.filter((i) => i.kind === 'track').length;
                 return trackCount >= 4 && trackCount >= Math.ceil(sec.items.length * 0.7);
               })?.id ?? null;
 
-            const collectionsShelf = collections.length > 0 && (
+            const collectionsShelf = showCollections && (
               <section key="binmusic-curated-collections" className="home-shelf">
                 <div className="shelf-header">
                   <h2>Tuyển tập &amp; Album nổi bật</h2>
@@ -405,7 +448,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                   {collections.map((col) => (
                         <div
                           key={col.id}
-                          className="collection-card"
+                          className="collection-card lg-card-scroll"
                           role="button"
                           tabIndex={0}
                           onClick={() => onOpenRemotePlaylist(col)}
@@ -442,8 +485,8 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
               </section>
             );
 
-            if (!displayedSections.length) return collectionsShelf;
-            return displayedSections.map((section, sectionIdx) => {
+            if (!shelfSections.length) return collectionsShelf;
+            return shelfSections.map((section, sectionIdx) => {
               const sectionTracks = section.items
                 .filter((i): i is { kind: 'track'; id: string; track: Track } => i.kind === 'track')
                 .map((i) => i.track);
@@ -472,7 +515,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                         return (
                           <div
                             key={`${section.id}-${tr.videoID}-${trackIdx}`}
-                            className={`quick-pick-item ${isCurrent ? 'is-current' : ''}`}
+                            className={`quick-pick-item lg-card-scroll ${isCurrent ? 'is-current' : ''}`}
                             role="button"
                             tabIndex={0}
                             onPointerDown={() => {
@@ -527,7 +570,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                       return (
                         <div
                           key={item.id}
-                          className={`home-card ${useWideCard ? 'is-wide' : ''}`}
+                          className={`home-card lg-card-scroll ${useWideCard ? 'is-wide' : ''}`}
                           onClick={() => onOpenRemotePlaylist(pl)}
                           role="button"
                           tabIndex={0}
@@ -568,7 +611,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                     return (
                       <div
                         key={item.id}
-                        className={`home-card ${useWideCard ? 'is-wide' : ''}`}
+                        className={`home-card lg-card-scroll ${useWideCard ? 'is-wide' : ''}`}
                         onPointerDown={() => {
                           prefetchTrackStreams([tr.videoID], true).catch(() => {});
                         }}

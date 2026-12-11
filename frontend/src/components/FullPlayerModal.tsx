@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Airplay,
   ArrowDownCircle,
@@ -34,7 +34,7 @@ import {
 } from '../utils/color';
 import { formatTime, getThumbnailFallback } from '../utils/time';
 import { LyricsView } from './LyricsView';
-import { MeshGradientBg, RgbTuple } from './MeshGradientBg';
+import { AmbientGlass } from './AmbientGlass';
 
 interface FullPlayerModalProps {
   isOpen: boolean;
@@ -60,12 +60,6 @@ const FullPlayerSeekSection: React.FC<{
   const displayedTime = isDragging ? dragTime : currentTime;
   const progressPct =
     effDuration > 0 ? Math.min(100, Math.max(0, (displayedTime / effDuration) * 100)) : 0;
-
-  useEffect(() => {
-    if (!isDragging) {
-      setDragTime(currentTime);
-    }
-  }, [currentTime, isDragging]);
 
   const computeSeekTime = (clientX: number) => {
     const el = seekTrackRef.current;
@@ -106,12 +100,31 @@ const FullPlayerSeekSection: React.FC<{
         onPointerDown={handleSeekPointerDown}
         onPointerMove={handleSeekPointerMove}
         onPointerUp={handleSeekPointerUp}
-        onPointerCancel={handleSeekPointerUp}
+        onPointerCancel={() => setIsDragging(false)}
+        role="slider"
+        aria-label="Tua bài hát"
+        aria-valuemin={0}
+        aria-valuemax={Math.round(effDuration)}
+        aria-valuenow={Math.round(Math.min(effDuration, displayedTime))}
+        aria-valuetext={formatTime(displayedTime)}
+        aria-disabled={disabled || effDuration <= 0}
+        tabIndex={disabled || effDuration <= 0 ? -1 : 0}
+        onKeyDown={(event) => {
+          const steps: Record<string, number> = { ArrowLeft: -5, ArrowDown: -5, ArrowRight: 5, ArrowUp: 5 };
+          const target = event.key === 'Home' ? 0 : event.key === 'End' ? effDuration
+            : steps[event.key] !== undefined ? displayedTime + steps[event.key] : null;
+          if (!disabled && target !== null) {
+            event.preventDefault();
+            onSeek(Math.min(effDuration, Math.max(0, target)));
+          }
+        }}
       >
         <div className="fp-seek-rail">
-          <div className="fp-seek-fill" style={{ width: `${progressPct}%` }} />
+          <div className="fp-seek-fill" style={{ transform: `scaleX(${progressPct / 100})` }} />
         </div>
-        <div className="fp-seek-thumb" style={{ left: `${progressPct}%` }} />
+        <div className="fp-seek-thumb-position" style={{ transform: `translate3d(${progressPct}%, 0, 0)` }}>
+          <div className="fp-seek-thumb" />
+        </div>
       </div>
 
       <div className="fp-time-row">
@@ -134,7 +147,7 @@ const FullPlayerLyricsSection: React.FC<{
   return (
     <LyricsView
       track={track}
-      currentTime={currentTime}
+      currentTime={isActivePage ? currentTime : 0}
       isPlaying={isPlaying}
       isActivePage={isActivePage}
       isAudioLoading={isAudioLoading}
@@ -198,11 +211,14 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
     const vid = currentTrack?.videoID ?? 'binmusic';
     return getCachedArtworkPalette(vid) ?? getFallbackArtworkPalette(vid);
   });
-  const sheetTouchStartY = useRef<number | null>(null);
+  const sheetTouchStart = useRef<{ x: number; y: number; offset: number } | null>(null);
+  const [isSheetDragging, setIsSheetDragging] = useState(false);
+  const [hasEntered, setHasEntered] = useState(false);
+  const [isClosing, setIsClosing] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
 
   const pagerRef = useRef<HTMLDivElement | null>(null);
   const vinylWrapperRef = useRef<HTMLDivElement | null>(null);
-  const ambientAuraRef = useRef<HTMLDivElement | null>(null);
   const visualizerCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const paletteRef = useRef<ArtworkColorPalette>(artworkPalette);
 
@@ -268,7 +284,6 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
   // Paused automatically while buffering/loading so iOS Safari devotes 100% CPU/GPU to audio decode & cover render.
   useEffect(() => {
     const wrapper = vinylWrapperRef.current;
-    const aura = ambientAuraRef.current;
     const canvas = visualizerCanvasRef.current;
     const activePlayback = isOpen && isPlaying && !isBuffering && !isLoading;
 
@@ -278,13 +293,9 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
       if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
     };
 
-    if (!activePlayback) {
+    if (!activePlayback || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       if (wrapper) {
         wrapper.style.transform = 'translate3d(0, 0, 0) scale(1)';
-      }
-      if (aura) {
-        aura.style.opacity = '0.9';
-        aura.style.transform = 'translate3d(0, 0, 0) scale(1)';
       }
       clearCanvas();
       return;
@@ -432,12 +443,6 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
         vinylWrapperRef.current.style.transform = `translate3d(0, 0, 0) scale(${scale.toFixed(4)})`;
       }
 
-      if (ambientAuraRef.current) {
-        const auraOpacity = (0.9 + pulseIntensity * 0.1).toFixed(3);
-        const auraScale = (1 + pulseIntensity * 0.05).toFixed(4);
-        ambientAuraRef.current.style.opacity = auraOpacity;
-        ambientAuraRef.current.style.transform = `translate3d(0, 0, 0) scale(${auraScale})`;
-      }
 
       // Draw live radial frequency spectrum + expanding bass shockwave rings on Canvas
       if (canvas) {
@@ -544,47 +549,71 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
       if (vinylWrapperRef.current) {
         vinylWrapperRef.current.style.transform = 'translate3d(0, 0, 0) scale(1)';
       }
-      if (ambientAuraRef.current) {
-        ambientAuraRef.current.style.opacity = '0.52';
-        ambientAuraRef.current.style.transform = 'translate3d(0, 0, 0) scale(1)';
-      }
     };
   }, [isOpen, isPlaying, isBuffering, isLoading, getAnalyserNode]);
 
-  const meshColors = useMemo<[RgbTuple, RgbTuple, RgbTuple, RgbTuple]>(() => {
-    const [pr, pg, pb] = artworkPalette.primary;
-    const [sr, sg, sb] = artworkPalette.secondary;
-    const deep: RgbTuple = [Math.round(pr * 0.32), Math.round(pg * 0.32), Math.round(pb * 0.38)];
-    const mid: RgbTuple = [
-      Math.round((pr + sr) * 0.45),
-      Math.round((pg + sg) * 0.45),
-      Math.round((pb + sb) * 0.5),
-    ];
-    return [artworkPalette.primary, artworkPalette.secondary, deep, mid];
-  }, [artworkPalette]);
+  const requestClose = useCallback(() => {
+    if (closeTimerRef.current !== null) return;
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      onClose();
+      return;
+    }
+    setHasEntered(true);
+    setIsSheetDragging(false);
+    setIsClosing(true);
+    closeTimerRef.current = window.setTimeout(onClose, 340);
+  }, [onClose]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) requestClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, requestClose]);
+
+  useEffect(() => () => {
+    if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+  }, []);
 
   if (!isOpen || !currentTrack) return null;
 
-  const handleHeaderTouchStart = (e: React.TouchEvent) => {
-    sheetTouchStartY.current = e.touches[0].clientY;
+  const handleHeaderTouchStart = (event: React.TouchEvent) => {
+    const touch = event.touches[0];
+    if (!touch || event.touches.length !== 1 || (event.target as HTMLElement).closest('button')) return;
+    sheetTouchStart.current = { x: touch.clientX, y: touch.clientY, offset: 0 };
   };
 
-  const handleHeaderTouchMove = (e: React.TouchEvent) => {
-    if (sheetTouchStartY.current === null) return;
-    const dy = e.touches[0].clientY - sheetTouchStartY.current;
-    if (dy > 0) {
-      setSheetDragY(dy);
+  const handleHeaderTouchMove = (event: React.TouchEvent) => {
+    const gesture = sheetTouchStart.current;
+    const touch = event.touches[0];
+    if (!gesture || !touch) return;
+    const dx = touch.clientX - gesture.x;
+    const dy = touch.clientY - gesture.y;
+    if (!gesture.offset && Math.abs(dx) > 9 && Math.abs(dx) > Math.abs(dy)) {
+      sheetTouchStart.current = null;
+      return;
     }
+    if (!gesture.offset && dy <= 9) return;
+    gesture.offset = Math.max(0, dy);
+    setHasEntered(true);
+    setIsSheetDragging(true);
+    setSheetDragY(gesture.offset * 0.84);
   };
 
   const handleHeaderTouchEnd = () => {
-    if (sheetDragY > 100) {
-      setSheetDragY(0);
-      onClose();
-    } else {
-      setSheetDragY(0);
-    }
-    sheetTouchStartY.current = null;
+    const offset = sheetTouchStart.current?.offset ?? 0;
+    sheetTouchStart.current = null;
+    setIsSheetDragging(false);
+    if (offset >= 105) requestClose();
+    else setSheetDragY(0);
+  };
+
+  const handleHeaderTouchCancel = () => {
+    sheetTouchStart.current = null;
+    setIsSheetDragging(false);
+    setSheetDragY(0);
   };
 
   const goToPage = (page: 0 | 1) => {
@@ -592,7 +621,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
     if (pagerRef.current) {
       pagerRef.current.scrollTo({
         left: page * pagerRef.current.clientWidth,
-        behavior: 'smooth',
+        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
       });
     }
   };
@@ -659,36 +688,32 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
 
   return (
     <div
-      className="full-player-overlay"
+      className={`full-player-overlay${hasEntered ? " is-settled" : ""}${isSheetDragging ? " is-dragging" : ""}${isClosing ? " is-closing" : ""}`}
       role="dialog"
       aria-modal="true"
+      aria-label="Trình phát nhạc"
+      onAnimationEnd={(event) => { if (event.target === event.currentTarget) setHasEntered(true); }}
       style={{
-        transform: sheetDragY > 0 ? `translateY(${sheetDragY}px)` : undefined,
-        transition: sheetDragY > 0 ? 'none' : 'transform 0.25s cubic-bezier(0.22, 1, 0.36, 1)',
+        transform: sheetDragY > 0 ? `translate3d(0, ${sheetDragY}px, 0)` : undefined,
       }}
     >
-      {/* 60fps WebGL Shader Mesh Gradient Background (288x288 internal res, 800ms color lerp, auto-fallback) */}
       <div className="full-player-bg" aria-hidden="true">
-        <div ref={ambientAuraRef} className="fp-ambient-mesh-wrap">
-          <MeshGradientBg
-            colors={meshColors}
-            isActive={isOpen}
-            isPlaying={isPlaying && !isBuffering && !isLoading}
-          />
-        </div>
+        <AmbientGlass identity={currentTrack.videoID} artwork={activeSmallCoverUrl} active={!isClosing && isPlaying} />
         <div className="full-player-bg-scrim" />
       </div>
 
       <div className="full-player-shell">
         {/* Top Header (3-column grid so title is dead-center + swipe-down to dismiss) */}
         <header
-          className="fp-header"
+          className="fp-header lg-surface-floating"
           onTouchStart={handleHeaderTouchStart}
           onTouchMove={handleHeaderTouchMove}
           onTouchEnd={handleHeaderTouchEnd}
+          onTouchCancel={handleHeaderTouchCancel}
         >
+          <span className="fp-grabber" aria-hidden="true" />
           <div className="fp-header-left">
-            <button type="button" className="icon-hit-btn" onClick={onClose} aria-label="Thu gọn">
+            <button type="button" className="icon-hit-btn" onClick={requestClose} aria-label="Thu gọn">
               <ChevronDown size={24} />
             </button>
           </div>
@@ -736,7 +761,13 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
         {/* Swipeable Center Area: Artwork <-> Word-by-Word Lyrics */}
         <div className="fp-center-wrap">
           <div ref={pagerRef} className="fp-pager" onScroll={handlePagerScroll}>
-            <div className="fp-page fp-page-art">
+            <div
+              className="fp-page fp-page-art"
+              onTouchStart={handleHeaderTouchStart}
+              onTouchMove={handleHeaderTouchMove}
+              onTouchEnd={handleHeaderTouchEnd}
+              onTouchCancel={handleHeaderTouchCancel}
+            >
               <canvas
                 ref={visualizerCanvasRef}
                 className="fp-visualizer-canvas"
@@ -794,20 +825,23 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             </div>
           </div>
 
-          {/* 2-dot page indicator (Artwork • Lyrics) */}
-          <div className="fp-dots">
+          <div className="fp-tabs" role="group" aria-label="Nội dung trình phát">
             <button
               type="button"
-              aria-label="Ảnh bìa"
-              className={`fp-dot ${centerPage === 0 ? 'is-active' : ''}`}
+              aria-pressed={centerPage === 0}
+              className={`fp-tab${centerPage === 0 ? ' lg-pill-active' : ''}`}
               onClick={() => goToPage(0)}
-            />
+            >
+              Ảnh bìa
+            </button>
             <button
               type="button"
-              aria-label="Lời bài hát"
-              className={`fp-dot ${centerPage === 1 ? 'is-active' : ''}`}
+              aria-pressed={centerPage === 1}
+              className={`fp-tab${centerPage === 1 ? ' lg-pill-active' : ''}`}
               onClick={() => goToPage(1)}
-            />
+            >
+              Lời bài hát
+            </button>
           </div>
         </div>
 

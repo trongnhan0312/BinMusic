@@ -1,6 +1,8 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Home, ListMusic, Loader2, Lock, RefreshCw, Search, Settings } from 'lucide-react';
+import { AmbientGlass } from './components/AmbientGlass';
+import { getThumbnailFallback } from './utils/time';
 import { AddToPlaylistModal } from './components/AddToPlaylistModal';
 import { MiniPlayerBar } from './components/MiniPlayerBar';
 import { PullToRefresh } from './components/PullToRefresh';
@@ -57,7 +59,13 @@ import {
 import { RemotePlaylist, Track, YouTubeAuthStatus } from './types/music';
 import { applyAppUpdateNow, startAutoUpdateWatcher } from './utils/autoUpdate';
 
-type TabKey = 'home' | 'search' | 'library' | 'settings';
+const tabs = [
+  { id: 'home', title: 'Trang chủ', Icon: Home },
+  { id: 'search', title: 'Tìm kiếm', Icon: Search },
+  { id: 'library', title: 'Thư viện', Icon: ListMusic },
+  { id: 'settings', title: 'Cài đặt', Icon: Settings },
+] as const;
+type TabKey = (typeof tabs)[number]['id'];
 
 const AppShell: React.FC = () => {
   const {
@@ -279,17 +287,18 @@ const AppShell: React.FC = () => {
   };
 
   const renderMainContent = () => {
+    if (selectedRemotePlaylist && (activeTab === 'home' || activeTab === 'search')) {
+      return (
+        <RemotePlaylistPage
+          playlist={selectedRemotePlaylist}
+          onBack={() => setSelectedRemotePlaylist(null)}
+          onOpenTrackActions={setActionTrack}
+          onShowToast={showToast}
+        />
+      );
+    }
+
     if (activeTab === 'home') {
-      if (selectedRemotePlaylist) {
-        return (
-          <RemotePlaylistPage
-            playlist={selectedRemotePlaylist}
-            onBack={() => setSelectedRemotePlaylist(null)}
-            onOpenTrackActions={setActionTrack}
-            onShowToast={showToast}
-          />
-        );
-      }
       return (
         <HomePage
           authRevision={authRevision}
@@ -306,7 +315,7 @@ const AppShell: React.FC = () => {
     }
 
     if (activeTab === 'search') {
-      return <SearchPage onOpenTrackActions={setActionTrack} />;
+      return <SearchPage onOpenTrackActions={setActionTrack} onOpenRemotePlaylist={setSelectedRemotePlaylist} />;
     }
 
     if (activeTab === 'library') {
@@ -387,6 +396,11 @@ const AppShell: React.FC = () => {
 
   return (
     <div className="app-shell">
+      <AmbientGlass
+        identity={currentTrack?.videoID}
+        artwork={currentTrack ? getThumbnailFallback(currentTrack.videoID, currentTrack.thumbnailURL, 'small') : undefined}
+        active={!showFullPlayer}
+      />
       <SplashScreen ready={!checkingAccess} />
       {hasUpdateAvailable && (
         <button
@@ -418,54 +432,34 @@ const AppShell: React.FC = () => {
       {/* Bottom Floating MiniPlayer + Docked Tab Bar (portaled to document.body for true iOS PWA bottom: 0) */}
       {typeof document !== 'undefined' &&
         createPortal(
-          <div className="bottom-chrome">
+          <div className="bottom-chrome" hidden={showFullPlayer}>
             <MiniPlayerBar onOpenFullPlayer={() => setShowFullPlayer(true)} />
 
-            <nav className="tab-bar" aria-label="Điều hướng chính">
-              <button
-                type="button"
-                className={`tab-btn ${activeTab === 'home' ? 'is-active' : ''}`}
-                onClick={() => {
-                  if (activeTab === 'home') setSelectedRemotePlaylist(null);
-                  setActiveTab('home');
-                }}
-              >
-                <Home size={20} />
-                <span>Trang chủ</span>
-              </button>
-
-              <button
-                type="button"
-                className={`tab-btn ${activeTab === 'search' ? 'is-active' : ''}`}
-                onClick={() => setActiveTab('search')}
-              >
-                <Search size={20} />
-                <span>Tìm kiếm</span>
-              </button>
-
-              <button
-                type="button"
-                className={`tab-btn ${activeTab === 'library' ? 'is-active' : ''}`}
-                onClick={() => {
-                  if (activeTab === 'library') {
-                    setSelectedLibraryPlaylistId(null);
-                    setShowingDownloads(false);
-                  }
-                  setActiveTab('library');
-                }}
-              >
-                <ListMusic size={20} />
-                <span>Thư viện</span>
-              </button>
-
-              <button
-                type="button"
-                className={`tab-btn ${activeTab === 'settings' ? 'is-active' : ''}`}
-                onClick={() => setActiveTab('settings')}
-              >
-                <Settings size={20} />
-                <span>Cài đặt</span>
-              </button>
+            <nav
+              className="tab-bar lg-surface-floating"
+              aria-label="Điều hướng chính"
+              style={{ '--dock-index': tabs.findIndex((tab) => tab.id === activeTab) } as React.CSSProperties}
+            >
+              <span className="dock-selected lg-pill-active" aria-hidden="true" />
+              {tabs.map(({ id, title, Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`tab-btn${activeTab === id ? ' is-active' : ''}`}
+                  aria-current={activeTab === id ? 'page' : undefined}
+                  onClick={() => {
+                    setSelectedRemotePlaylist(null);
+                    if (id === 'library' && activeTab === 'library') {
+                      setSelectedLibraryPlaylistId(null);
+                      setShowingDownloads(false);
+                    }
+                    setActiveTab(id);
+                  }}
+                >
+                  <Icon size={20} aria-hidden="true" />
+                  <span>{title}</span>
+                </button>
+              ))}
             </nav>
           </div>,
           document.body

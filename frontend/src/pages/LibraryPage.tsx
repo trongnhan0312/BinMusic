@@ -47,7 +47,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onOpenPlaylist, onOpen
 
   return (
     <div className="page-container">
-      <header className="page-top-header">
+      <header className="page-top-header lg-surface-floating">
         <h1>Thư viện</h1>
         <button
           type="button"

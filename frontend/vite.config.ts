@@ -16,7 +16,10 @@ export default defineConfig(({ command }) => {
     name: 'binmusic-version-json',
     apply: 'build',
     writeBundle(options) {
-      fs.writeFileSync(path.join(options.dir || path.resolve(__dirname, 'dist'), 'version.json'), versionFile);
+      const output = options.dir || path.resolve(__dirname, 'dist');
+      fs.writeFileSync(path.join(output, 'version.json'), versionFile);
+      const lifecycleWorker = fs.readFileSync(path.resolve(__dirname, 'public/sw.js'), 'utf8');
+      fs.writeFileSync(path.join(output, 'sw.js'), lifecycleWorker.replace('__BINMUSIC_BUILD__', version));
       const published = path.resolve(__dirname, 'public/version.json');
       const temporary = `${published}.${process.pid}.tmp`;
       fs.writeFileSync(temporary, versionFile);
@@ -29,7 +32,7 @@ export default defineConfig(({ command }) => {
       'import.meta.env.VITE_APP_VERSION': JSON.stringify(version),
     },
     plugins: [
-      react(),
+      react({ babel: { plugins: [['babel-plugin-react-compiler', { target: '19' }]] } }),
       versionPlugin,
       VitePWA({
         registerType: 'autoUpdate',
@@ -45,8 +48,8 @@ export default defineConfig(({ command }) => {
           name: 'BinMusic',
           short_name: 'BinMusic',
           description: 'Nghe nhạc YouTube không quảng cáo, phát nền & hỗ trợ CarPlay Now Playing.',
-          theme_color: '#0A0B0C',
-          background_color: '#0A0B0C',
+          theme_color: '#070B09',
+          background_color: '#070B09',
           display: 'standalone',
           orientation: 'portrait',
           start_url: '/',
@@ -131,6 +134,15 @@ export default defineConfig(({ command }) => {
         },
       }),
     ],
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(id)) return 'react-core';
+          },
+        },
+      },
+    },
     server: {
       host: true,
       port: 5173,

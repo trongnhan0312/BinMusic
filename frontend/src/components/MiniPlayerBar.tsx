@@ -18,10 +18,38 @@ const MiniProgressBar: React.FC<{ fallbackDuration: number }> = React.memo(({ fa
 
   return (
     <div className="mini-progress-track">
-      <div className="mini-progress-fill" style={{ width: `${progressPct}%` }} />
+      <div className="mini-progress-fill" style={{ transform: `scaleX(${progressPct / 100})` }} />
     </div>
   );
 });
+
+function MiniTitle({ title }: { title: string }) {
+  const viewportRef = useRef<HTMLSpanElement>(null);
+  const textRef = useRef<HTMLSpanElement>(null);
+  const [overflow, setOverflow] = useState(false);
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    const text = textRef.current;
+    if (!viewport || !text) return;
+    const measure = () => setOverflow(text.scrollWidth > viewport.clientWidth + 1);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    observer.observe(text);
+    return () => observer.disconnect();
+  }, [title]);
+
+  return (
+    <span ref={viewportRef} className={`mini-player-title${overflow ? ' is-overflowing' : ''}`}>
+      <span className="mini-title-belt">
+        <span ref={textRef}>{title}</span>
+        {overflow && <span aria-hidden="true">{title}</span>}
+      </span>
+    </span>
+  );
+}
 
 export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenFullPlayer }) => {
   const {
@@ -147,7 +175,7 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0 || isDismissing) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest('button')) return;
+    if (target?.closest('.mini-ctrl-btn')) return;
 
     const startX = e.clientX;
     const startY = e.clientY;
@@ -214,7 +242,7 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
       )}
 
       <div
-        className={`mini-player ${isDragging ? 'is-dragging' : ''} ${isDismissing ? 'is-dismissing' : ''}`}
+        className={`mini-player lg-surface-floating ${isDragging ? 'is-dragging' : ''} ${isDismissing ? 'is-dismissing' : ''}`}
         style={{
           transform: isDismissing
             ? 'translate3d(-120%, 0, 0)'
@@ -228,33 +256,27 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchEnd}
         onMouseDown={handleMouseDown}
-        onClick={() => {
-          if (suppressClickRef.current || isDragging || isDismissing) return;
-          onOpenFullPlayer();
-        }}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') onOpenFullPlayer();
-        }}
       >
         <div className="mini-player-inner">
-          <img
-            src={displayCover}
-            alt={displayTitle}
-            className="mini-player-thumb"
-            decoding="async"
-          />
-
-          <div className="mini-player-info">
-            <div className="mini-player-title">{displayTitle}</div>
-            <div className="mini-player-artist">{displayArtist}</div>
-          </div>
+          <button
+            type="button"
+            className="mini-player-open"
+            aria-label={`Mở trình phát: ${displayTitle}`}
+            onClick={() => {
+              if (!suppressClickRef.current && !isDragging && !isDismissing) onOpenFullPlayer();
+            }}
+          >
+            <img src={displayCover} alt="" className="mini-player-thumb" decoding="async" />
+            <span className="mini-player-info">
+              <MiniTitle title={displayTitle} />
+              <span className="mini-player-artist">{displayArtist}</span>
+            </span>
+          </button>
 
           <div className="mini-player-controls">
             <button
               type="button"
-              className="mini-ctrl-btn"
+              className="mini-ctrl-btn lg-pill-active"
               aria-label={isPlaying ? 'Tạm dừng' : 'Phát'}
               onClick={(e) => {
                 e.stopPropagation();

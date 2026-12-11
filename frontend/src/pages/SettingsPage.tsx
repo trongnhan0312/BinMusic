@@ -63,6 +63,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 }) => {
   const { records, totalStorageFormatted, removeAllDownloads } = useOffline();
   const {
+    qualityMode,
+    setQualityMode,
     transitionMode,
     crossfadeSeconds,
     sponsorBlockEnabled,
@@ -352,7 +354,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   return (
     <div className="settings-page-root">
       {/* 1. Sticky Account Header (stays pinned at top on scroll) */}
-      <header className="settings-sticky-header">
+      <header className="settings-sticky-header lg-surface-floating">
+        <h1 className="settings-page-title">Cài đặt</h1>
         <button
           type="button"
           className="settings-profile-row"
@@ -446,6 +449,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           <section className="settings-group">
             <h3 className="settings-section-heading">Phát nhạc &amp; Âm thanh</h3>
             <div className="settings-modern-card">
+              <div className="settings-card-pad">
+                <div className="settings-inline-head">Chất lượng phát</div>
+                <div className="segmented-control" role="group" aria-label="Chất lượng phát">
+                  {([{ value: 'auto', title: 'Tự động' }, { value: 'saver', title: 'Saver' }, { value: 'high', title: 'High' }] as const)
+                    .map(({ value, title }) => (
+                      <button
+                        key={value}
+                        type="button"
+                        aria-pressed={qualityMode === value}
+                        className={`segmented-btn${qualityMode === value ? ' is-active lg-pill-active' : ''}`}
+                        onClick={() => setQualityMode(value)}
+                      >{title}</button>
+                    ))}
+                </div>
+              </div>
+              <div className="settings-row-divider" />
               <div className="settings-card-pad">
                 <div className="settings-inline-head">
                   <Sliders size={16} className="accent-text shrink-0" />
