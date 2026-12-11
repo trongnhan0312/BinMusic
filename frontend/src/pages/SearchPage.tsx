@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpLeft,
   Disc3,
-  UserRound,
   Clock,
   History,
   Loader2,
@@ -550,9 +549,6 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
   const showingHistoryView = !hasSearched && trimmedQuery.length === 0;
   const hasAnyHistory = searchHistory.length > 0 || pickedItems.length > 0;
 
-  const artists = [...new Set(results.map((track) => track.channelName?.trim()))]
-    .filter((name): name is string => Boolean(name && !/^YouTube(?: Music)?$/i.test(name))).slice(0, 8);
-
   return (
     <div className="page-container">
       <div className="search-box-container">
@@ -694,20 +690,6 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
         </div>
       ) : results.length > 0 || matchingCollections.length > 0 ? (
         <div className="search-results">
-          {artists.length > 0 && (
-            <section className="search-result-section">
-              <h2>Nghệ sĩ</h2>
-              <div className="search-result-links">
-                {artists.map((artist) => (
-                  <button key={artist} type="button" className="filter-chip lg-card-scroll"
-                    onClick={() => void performSearch(undefined, artist)}>
-                    <UserRound size={15} aria-hidden="true" />
-                    <span className="truncate">{artist}</span>
-                  </button>
-                ))}
-              </div>
-            </section>
-          )}
           {matchingCollections.length > 0 && (
             <section className="search-result-section">
               <h2>Album &amp; Tuyển tập</h2>
