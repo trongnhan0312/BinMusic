@@ -11,7 +11,6 @@ export const AUDIO_QUALITY_MODE_KEY = 'binmusic_audio_quality_mode';
 export const PLAYBACK_STATE_KEY = 'binmusic_last_playback_state';
 export const PRE_RESOLVED_STREAMS_KEY = 'binmusic_preresolved_streams_v1';
 
-export const SKIP_DEBOUNCE_MS = 150;
 export const AUTO_DOWNGRADE_STALL_MS = 3500;
 export const STALL_RECOVERY_DELAY_MS = 5000;
 export const PERSIST_INTERVAL_MS = 3000;
@@ -1405,6 +1404,21 @@ export type BrowserAudioSessionType =
 interface NavigatorAudioSessionLike {
   type: BrowserAudioSessionType;
   readonly state?: string;
+}
+
+export function registerPlaybackMediaSessionActions(
+  handlers: Array<[MediaSessionAction, MediaSessionActionHandler | null]>
+): void {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+  // CarPlay should expose track changes instead of the seek-forward/back buttons.
+  const actions: typeof handlers = [...handlers, ['seekbackward', null], ['seekforward', null]];
+  for (const [action, handler] of actions) {
+    try {
+      navigator.mediaSession.setActionHandler(action, handler);
+    } catch {
+      // Individual actions may be unavailable on this browser.
+    }
+  }
 }
 
 export function setBrowserAudioSessionType(type: BrowserAudioSessionType): void {

@@ -299,11 +299,11 @@ async def lifespan(application: FastAPI):
     licensing_store.init_db()
     http_client = httpx.AsyncClient(
         http2=True,
-        timeout=httpx.Timeout(4.0, connect=2.0),
+        timeout=httpx.Timeout(5.0, connect=2.0),
         follow_redirects=True,
         limits=httpx.Limits(
-            max_keepalive_connections=30,
-            max_connections=60,
+            max_keepalive_connections=40,
+            max_connections=80,
             keepalive_expiry=60.0,
         ),
     )
@@ -1772,8 +1772,11 @@ async def stream_audio(
     client: httpx.AsyncClient = request.app.state.http_client
     info = await _resolve_stream_for_proxy(client, video_id, quality)
     headers = {"Accept-Encoding": "identity"}
-    if range_header := request.headers.get("range"):
+    range_header = request.headers.get("range")
+    if range_header:
         headers["Range"] = range_header
+        if if_range := request.headers.get("if-range"):
+            headers["If-Range"] = if_range
 
     for attempt in range(2):
         url = info["stream_url"]
@@ -1797,29 +1800,74 @@ async def stream_audio(
 
     response_headers = {
         name: upstream.headers[name]
-        for name in ("Content-Range", "Content-Length", "Content-Type")
+        for name in ("Content-Range", "Content-Length", "Content-Type", "ETag", "Last-Modified")
         if name in upstream.headers
     }
+    status = upstream.status_code
+    if status in (200, 206):
+        response_headers.setdefault("Content-Type", info.get("content_type") or "audio/mp4")
+
+    skip = 0
+    remaining: Optional[int] = None
+    total_length = response_headers.get("Content-Length", "")
+    # Some CDN responses ignore the Range header. Slice a single range from the
+    # full response without buffering it, provided its total size is known.
+    if status == 200 and range_header and "If-Range" not in headers and total_length.isdecimal():
+        total = int(total_length)
+        valid, start, end = _parse_range_header(range_header)
+        if suffix := re.fullmatch(r"bytes=-(\d+)", range_header.strip()):
+            valid, start, end = True, max(0, total - int(suffix[1])), None
+        if valid:
+            end = total - 1 if end is None else min(end, total - 1)
+            if start > end:
+                await upstream.aclose()
+                return Response(status_code=416, headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes */{total}",
+                    "Access-Control-Allow-Origin": "*",
+                    "Cache-Control": "private, no-store",
+                })
+            status = 206
+            skip, remaining = start, end - start + 1
+            response_headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+            response_headers["Content-Length"] = str(remaining)
+
+    cache_control = "public, max-age=3600"
+    if get_configured_passcode() or "passcode" in request.query_params or status == 416:
+        cache_control = "private, no-store"
     response_headers.update({
         "Accept-Ranges": "bytes",
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Expose-Headers": "Accept-Ranges, Content-Range, Content-Length",
-        "Cache-Control": "private, no-store",
+        "Cache-Control": cache_control,
     })
     if request.method == "HEAD":
         await upstream.aclose()
-        return Response(status_code=upstream.status_code, headers=response_headers)
+        return Response(status_code=status, headers=response_headers)
 
     async def chunks():
+        offset = skip
+        length = remaining
         try:
             async for chunk in upstream.aiter_raw(chunk_size=64 * 1024):
+                if offset >= len(chunk):
+                    offset -= len(chunk)
+                    continue
+                if offset:
+                    chunk = chunk[offset:]
+                    offset = 0
+                if length is not None:
+                    chunk = chunk[:length]
+                    length -= len(chunk)
                 yield chunk
+                if length == 0:
+                    break
         finally:
             await upstream.aclose()
 
     return StreamingResponse(
         chunks(),
-        status_code=upstream.status_code,
+        status_code=status,
         headers=response_headers,
         background=BackgroundTask(upstream.aclose),
     )
