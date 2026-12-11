@@ -74,7 +74,7 @@ rebuild_frontend() {
   fi
 
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] Đang build frontend PWA (npm run build)..."
-  BINMUSIC_SKIP_BUMP=1 run_with_timeout 180 npm run build || {
+  run_with_timeout 180 npm run build || {
     cd "$REPO_DIR" || true
     return 1
   }
@@ -86,10 +86,13 @@ rebuild_frontend() {
       cd "$REPO_DIR" || true
       return 1
     }
+  local version_file="${REPO_DIR}/frontend/public/version.json"
+  cp "${BUILD_STAGE}/frontend/public/version.json" "${version_file}.new" || return 1
   if [[ -d "${REPO_DIR}/frontend/dist" ]]; then
     mv "${REPO_DIR}/frontend/dist" "${REPO_DIR}/frontend/dist.prev"
   fi
-  mv "${REPO_DIR}/frontend/dist.new" "${REPO_DIR}/frontend/dist"
+  mv "${REPO_DIR}/frontend/dist.new" "${REPO_DIR}/frontend/dist" || return 1
+  mv "${version_file}.new" "$version_file" || return 1
   rm -rf "${REPO_DIR}/frontend/dist.prev"
 
   cd "$REPO_DIR" || true
@@ -139,7 +142,7 @@ fi
 
 FRONTEND_CHANGED=0
 NPM_INSTALL_NEEDED=0
-if echo "$CHANGED_FILES" | grep -q "^frontend/"; then
+if [[ -n "$CHANGED_FILES" ]]; then
   FRONTEND_CHANGED=1
   if echo "$CHANGED_FILES" | grep -qE "^frontend/(package\.json|package-lock\.json)$"; then
     NPM_INSTALL_NEEDED=1

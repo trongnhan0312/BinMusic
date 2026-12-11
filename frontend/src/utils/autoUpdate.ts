@@ -1,8 +1,5 @@
 import { APP_VERSION } from '../version';
 
-const CURRENT_APP_VERSION =
-  APP_VERSION || (typeof __APP_VERSION__ !== 'undefined' ? String(__APP_VERSION__) : '1.0.0');
-
 const RELOAD_GUARD_TS_KEY = 'binmusic_auto_reload_ts';
 const RELOAD_GUARD_VER_KEY = 'binmusic_auto_reload_ver';
 const RELOAD_COOLDOWN_MS = 5 * 60 * 1000; // Never auto-reload more than once per 5 min for same version
@@ -10,16 +7,29 @@ const RELOAD_COOLDOWN_MS = 5 * 60 * 1000; // Never auto-reload more than once pe
 let _isReloading = false;
 
 export function isNewerVersion(remote: string, current: string): boolean {
-  const r = remote.trim().split('.').map((n) => parseInt(n, 10));
-  const c = current.trim().split('.').map((n) => parseInt(n, 10));
-  if (r.length !== 3 || c.length !== 3 || r.some(Number.isNaN) || c.some(Number.isNaN)) {
-    return false;
+  const parse = (raw: string) => {
+    const match = /^(\d+)\.(\d+)\.(\d+)(?:\+(\d{8}-\d{9}))?$/.exec(raw.trim());
+    return match ? { parts: match.slice(1, 4).map(Number), build: match[4] || '' } : null;
+  };
+  const next = parse(remote);
+  const installed = parse(current);
+  if (!next || !installed) return false;
+  const difference = next.parts.findIndex((value, index) => value !== installed.parts[index]);
+  return difference === -1 ? next.build > installed.build : next.parts[difference] > installed.parts[difference];
+}
+
+export async function fetchPublishedVersion(): Promise<string | null> {
+  const timestamp = Date.now();
+  const responses = await Promise.allSettled(['/version.json', '/api/version'].map(async (path) => {
+    const response = await fetch(`${path}?t=${timestamp}`, { cache: 'no-store' });
+    if (!response.ok) return null;
+    const data = await response.json() as { version?: string };
+    return typeof data.version === 'string' ? data.version.trim() : null;
+  }));
+  for (const response of responses) {
+    if (response.status === 'fulfilled' && response.value) return response.value;
   }
-  for (let i = 0; i < 3; i++) {
-    if (r[i] > c[i]) return true;
-    if (r[i] < c[i]) return false;
-  }
-  return false;
+  return null;
 }
 
 function canAutoReloadForVersion(targetVersion: string): boolean {
@@ -51,21 +61,38 @@ function markAutoReloaded(targetVersion: string): void {
 
 export async function clearAllBrowserCachesAndUpdateSW(): Promise<void> {
   try {
-    if ('serviceWorker' in navigator) {
-      const regs = await navigator.serviceWorker.getRegistrations();
-      await Promise.all(regs.map((r) => r.update().catch(() => {})));
+    if ('caches' in window) {
+      const keys = await caches.keys();
+      await Promise.allSettled(keys.map((key) => caches.delete(key)));
     }
   } catch {
-    // ignore SW update errors
+    // Some browser modes disable CacheStorage.
   }
 
   try {
-    if ('caches' in window) {
-      const keys = await caches.keys();
-      await Promise.all(keys.map((key) => caches.delete(key).catch(() => false)));
+    if ('serviceWorker' in navigator) {
+      const registrations = await navigator.serviceWorker.getRegistrations();
+      await Promise.allSettled(registrations.map(async (registration) => {
+        await registration.update();
+        const worker = registration.installing ?? registration.waiting;
+        if (!worker || worker.state === 'activated' || worker.state === 'redundant') return;
+        await new Promise<void>((resolve) => {
+          const finish = () => {
+            window.clearTimeout(timeout);
+            worker.removeEventListener('statechange', onStateChange);
+            resolve();
+          };
+          const onStateChange = () => {
+            if (worker.state === 'activated' || worker.state === 'redundant') finish();
+          };
+          const timeout = window.setTimeout(finish, 3000);
+          worker.addEventListener('statechange', onStateChange);
+          onStateChange();
+        });
+      }));
     }
   } catch {
-    // ignore cache clear errors
+    // Reload the page even if a service worker is unavailable.
   }
 }
 
@@ -102,7 +129,6 @@ export function startAutoUpdateWatcher(options: AutoUpdateWatcherOptions): () =>
       return;
     }
     updateDetected = true;
-    await clearAllBrowserCachesAndUpdateSW();
     if (!options.isPlaying()) {
       await applyAppUpdateNow(targetVersion);
     } else {
@@ -115,40 +141,8 @@ export function startAutoUpdateWatcher(options: AutoUpdateWatcherOptions): () =>
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     checking = true;
     try {
-      // 1. Check backend /api/version
-      try {
-        const apiResp = await fetch(`/api/version?t=${Date.now()}`, {
-          cache: 'no-store',
-          headers: { 'Cache-Control': 'no-cache, no-store', Pragma: 'no-cache' },
-        });
-        if (apiResp.ok) {
-          const apiData = (await apiResp.json()) as { version?: string };
-          const serverVer = typeof apiData?.version === 'string' ? apiData.version.trim() : '';
-          if (serverVer && isNewerVersion(serverVer, CURRENT_APP_VERSION)) {
-            await triggerUpdateFlow(serverVer);
-            return;
-          }
-        }
-      } catch {
-        // ignore transient /api/version errors
-      }
-
-      // 2. Fallback to static /version.json (only trigger when semantic version is strictly newer)
-      const resp = await fetch(`/version.json?t=${Date.now()}`, {
-        cache: 'no-store',
-        headers: {
-          'Cache-Control': 'no-cache, no-store',
-          Pragma: 'no-cache',
-        },
-      });
-      if (!resp.ok) return;
-      const contentType = resp.headers.get('content-type') || '';
-      if (!contentType.includes('application/json')) return;
-      const data = (await resp.json()) as { version?: string };
-      const remoteVer = typeof data?.version === 'string' ? data.version.trim() : '';
-      if (remoteVer && isNewerVersion(remoteVer, CURRENT_APP_VERSION)) {
-        await triggerUpdateFlow(remoteVer);
-      }
+      const version = await fetchPublishedVersion();
+      if (version && isNewerVersion(version, APP_VERSION)) await triggerUpdateFlow(version);
     } catch {
       // ignore offline/network errors
     } finally {

@@ -16,11 +16,11 @@ from fastapi import HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 
 try:
-    from backend.services.cache_store import SingleFlight
-    from backend.youtube_service import _make_track_item, _parse_iso8601_duration, build_oauth_user_sections, validate_video_id
+    from backend.services.cache_store import SingleFlight, TTLCache
+    from backend.youtube_service import _make_track_item, _parse_iso8601_duration, build_oauth_user_sections, compose_account_music_home, fetch_account_music_home, validate_video_id
 except ImportError:
-    from services.cache_store import SingleFlight
-    from youtube_service import _make_track_item, _parse_iso8601_duration, build_oauth_user_sections, validate_video_id
+    from services.cache_store import SingleFlight, TTLCache
+    from youtube_service import _make_track_item, _parse_iso8601_duration, build_oauth_user_sections, compose_account_music_home, fetch_account_music_home, validate_video_id
 
 logger = logging.getLogger("binmusic.google_oauth")
 STATE_COOKIE = "binmusic_google_state"
@@ -31,6 +31,7 @@ YOUTUBE_SCOPE = "https://www.googleapis.com/auth/youtube.readonly"
 TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
 DATA_API = "https://www.googleapis.com/youtube/v3"
 _token_refreshes = SingleFlight()
+_google_home_cache: TTLCache[dict] = TTLCache(max_entries=500)
 
 
 @dataclass(frozen=True)
@@ -200,6 +201,7 @@ def _music_tracks(items: list[dict]) -> list[dict]:
         tracks.append({
             "videoID": video_id, "title": snippet.get("title") or video_id,
             "channelName": snippet.get("channelTitle") or "YouTube",
+            "categoryId": "10",
             "duration": _parse_iso8601_duration((item.get("contentDetails") or {}).get("duration")),
             "thumbnailURL": (thumbnails.get("high") or thumbnails.get("medium") or {}).get("url")
             or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
@@ -207,7 +209,15 @@ def _music_tracks(items: list[dict]) -> list[dict]:
     return tracks
 
 
-async def fetch_google_home(request: Request, store, account: dict) -> dict:
+async def fetch_google_home(
+    request: Request, store, account: dict, refresh: bool = False,
+    listening_history: list[dict] | None = None,
+) -> dict:
+    identity = f"google:{account['client_id']}:{account['email']}"
+    if refresh:
+        _google_home_cache.delete(identity)
+    elif cached := _google_home_cache.get(identity):
+        return cached
     client = request.app.state.http_client
     renewed = account["expires_at"] <= time.time() + 60
     if renewed:
@@ -260,12 +270,21 @@ async def fetch_google_home(request: Request, store, account: dict) -> dict:
     sections.extend(await build_oauth_user_sections(
         None, {"items": playlists}, {"items": subscriptions},
     ))
-    return {
+    active = await refresh_task if refresh_task is not None and not refresh_task.exception() else account
+    music_sections, continued = await fetch_account_music_home(active["access_token"], identity, refresh)
+    sections, tracks = compose_account_music_home(
+        music_sections, sections, _music_tracks(likes), identity, refresh, continued, listening_history,
+    )
+    result = {
         "sections": sections, "recommendations": tracks, "trending": tracks, "continuationToken": None,
-        "personalized": bool(sections), "feed_source": "youtube_account_personalized",
-        "recommendation_source": "youtube_data_api_v3", "cookieExpired": False,
+        "personalized": bool(sections),
+        "feed_source": "youtube_music_personalized" if music_sections and tracks else "youtube_account_personalized",
+        "recommendation_source": "youtube_music_innertube" if music_sections and tracks else "youtube_data_api_v3", "cookieExpired": False,
         "fallback_reason": (
             "youtube_data_api_unavailable: " + ", ".join(dict.fromkeys(unavailable))
             if unavailable else None if sections else "empty_account_history"
         ),
     }
+    if sections and not unavailable and music_sections:
+        _google_home_cache.set(identity, result, 600)
+    return result

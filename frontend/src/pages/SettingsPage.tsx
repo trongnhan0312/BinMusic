@@ -39,7 +39,7 @@ import {
   testBackendHealth,
 } from '../services/api';
 import { YouTubeAuthStatus } from '../types/music';
-import { applyAppUpdateNow, isNewerVersion } from '../utils/autoUpdate';
+import { applyAppUpdateNow, fetchPublishedVersion, isNewerVersion } from '../utils/autoUpdate';
 import { APP_VERSION } from '../version';
 
 interface SettingsPageProps {
@@ -76,24 +76,27 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [showAccountSheet, setShowAccountSheet] = useState(false);
   const [avatarLoadFailed, setAvatarLoadFailed] = useState(false);
   const [copiedDeviceId, setCopiedDeviceId] = useState(false);
-  const [serverVersion, setServerVersion] = useState<string | null>(null);
+  const [serverVersion, setServerVersion] = useState(APP_VERSION);
+  const [checkingVersion, setCheckingVersion] = useState(false);
 
-  useEffect(() => {
-    let active = true;
-    fetch(`/api/version?t=${Date.now()}`, { cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { version?: string } | null) => {
-        if (!active || !data?.version) return;
-        const ver = String(data.version).trim();
-        if (ver && isNewerVersion(ver, APP_VERSION)) {
-          setServerVersion(ver);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, []);
+  const checkVersion = async () => {
+    setCheckingVersion(true);
+    try {
+      const version = await fetchPublishedVersion();
+      if (!version) {
+        onShowToast('Không kiểm tra được phiên bản');
+        return;
+      }
+      setServerVersion(version);
+      if (isNewerVersion(version, APP_VERSION)) {
+        await applyAppUpdateNow(version);
+      } else {
+        onShowToast('Đang dùng phiên bản hiện tại');
+      }
+    } finally {
+      setCheckingVersion(false);
+    }
+  };
   const copyTimerRef = useRef<number | null>(null);
 
   const isSignedIn = isYoutubeLoggedIn && !isYoutubeSessionExpired;
@@ -714,18 +717,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 />
                 <div className="settings-modern-row-body">
                   <div className="settings-modern-row-title">BinMusic</div>
-                  <div className="settings-modern-row-sub">Phiên bản v{APP_VERSION}</div>
+                  <div className="settings-modern-row-sub">Phiên bản v{serverVersion}</div>
                 </div>
-                {serverVersion && (
-                  <button
-                    type="button"
-                    className="pill-accent"
-                    style={{ padding: '6px 12px', fontSize: 12, flexShrink: 0 }}
-                    onClick={() => void applyAppUpdateNow()}
-                  >
-                    Tải lại v{serverVersion}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className="pill-accent"
+                  style={{ padding: '6px 12px', fontSize: 12, flexShrink: 0 }}
+                  disabled={checkingVersion}
+                  onClick={() => void checkVersion()}
+                >
+                  {checkingVersion ? 'Đang kiểm tra…' : 'Kiểm tra phiên bản'}
+                </button>
               </div>
             </div>
           </section>

@@ -15,6 +15,7 @@ backend/youtube_cookies.txt
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+frontend/public/version.json
 
 # Logs & Environment
 logs/

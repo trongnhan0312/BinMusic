@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Home, ListMusic, Loader2, Lock, RefreshCw, Search, Settings } from 'lucide-react';
 import { AddToPlaylistModal } from './components/AddToPlaylistModal';
@@ -87,6 +87,7 @@ const AppShell: React.FC = () => {
   const [actionTrack, setActionTrack] = useState<Track | null>(null);
   const [playlistModalTrack, setPlaylistModalTrack] = useState<Track | null>(null);
   const [authRevision, setAuthRevision] = useState(0);
+  const [homeRefreshRevision, setHomeRefreshRevision] = useState(0);
   const [isYoutubeLoggedIn, setIsYoutubeLoggedIn] = useState<boolean>(() => isYouTubeLoggedIn());
   const [youtubeAccountName, setYoutubeAccountName] = useState<string | null>(
     () => getStoredYouTubeOAuth()?.name ?? null
@@ -196,12 +197,6 @@ const AppShell: React.FC = () => {
     }
     // Auto-restore Pro entitlement for the newly signed-in account on this device
     void refreshEntitlement(true);
-    // Pre-refresh home music feed in background so Home tab updates immediately
-    fetchHomeFeed('music', null, true)
-      .catch(() => null)
-      .finally(() => {
-        setAuthRevision((r) => r + 1);
-      });
     setAuthRevision((r) => r + 1);
   };
 
@@ -224,6 +219,11 @@ const AppShell: React.FC = () => {
       setVerifyingPasscode(false);
     }
   };
+
+  const handleYouTubeSessionExpired = useCallback(() => {
+    setIsYoutubeLoggedIn(false);
+    setIsYoutubeSessionExpired(true);
+  }, []);
 
   if (checkingAccess) {
     return (
@@ -293,13 +293,11 @@ const AppShell: React.FC = () => {
       return (
         <HomePage
           authRevision={authRevision}
+          homeRefreshRevision={homeRefreshRevision}
           isYoutubeLoggedIn={isYoutubeLoggedIn}
           youtubeAccountName={youtubeAccountName}
           isYoutubeSessionExpired={isYoutubeSessionExpired}
-          onSessionExpired={() => {
-            setIsYoutubeLoggedIn(false);
-            setIsYoutubeSessionExpired(true);
-          }}
+          onSessionExpired={handleYouTubeSessionExpired}
           onOpenRemotePlaylist={setSelectedRemotePlaylist}
           onOpenTrackActions={setActionTrack}
           onShowToast={showToast}
@@ -349,15 +347,17 @@ const AppShell: React.FC = () => {
     invalidateClientCollectionsCache();
 
     if (activeTab === 'home' && !selectedRemotePlaylist) {
-      // Home tab: strictly soft-refresh Home recommendations, Collections & Account/Plan — NEVER touch <audio> or stream cache
       syncYouTubeAuthStatus();
-      await Promise.allSettled([
+      const [feed] = await Promise.allSettled([
         fetchHomeFeed('music', null, true),
-        fetchHomeCollections(12, true),
         refreshEntitlement(true),
       ]);
-      setAuthRevision((r) => r + 1);
-      showToast('Đã làm mới đề xuất Trang chủ');
+      if (feed.status === 'fulfilled') {
+        setHomeRefreshRevision((revision) => revision + 1);
+        showToast('Đã làm mới đề xuất Trang chủ');
+      } else {
+        showToast('Không thể làm mới đề xuất Trang chủ');
+      }
       return;
     }
 

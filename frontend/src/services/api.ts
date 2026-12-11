@@ -1,3 +1,4 @@
+import { getStoredRecentPlayedIds } from '../utils/listeningHistory';
 import {
   AdminDeviceRecord,
   AdminLicenseKey,
@@ -836,7 +837,7 @@ export async function logoutYouTubeServer(): Promise<void> {
   }
 }
 
-const CLIENT_HOME_CACHE_KEY = 'binmusic_home_cache_v1';
+const CLIENT_HOME_CACHE_KEY = 'binmusic_home_cache_v2';
 const CLIENT_HOME_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const _homeFeedCache = new Map<HomeFeedMode, { page: HomeFeedPage; expiresAt: number }>();
 let _homeCacheHydrated = false;
@@ -901,6 +902,8 @@ export function getCachedHomeFeed(mode: HomeFeedMode): HomeFeedPage | null {
   return entry.page;
 }
 
+const homeRequestRevisions = new Map<HomeFeedMode, number>();
+
 export async function fetchHomeFeed(
   mode: HomeFeedMode,
   continuation?: string | null,
@@ -910,6 +913,8 @@ export async function fetchHomeFeed(
     const cached = getCachedHomeFeed(mode);
     if (cached) return cached;
   }
+  const revision = (homeRequestRevisions.get(mode) ?? 0) + 1;
+  if (!continuation) homeRequestRevisions.set(mode, revision);
   await ensureFreshYouTubeOAuth();
   const params = new URLSearchParams({ mode });
   if (continuation) {
@@ -917,9 +922,11 @@ export async function fetchHomeFeed(
   }
   if (forceRefresh) {
     params.set('refresh', '1');
+    params.set('t', String(Date.now()));
   }
   const page = await fetchJson<HomeFeedPage>(`/home?${params.toString()}`, {
     cache: 'no-store',
+    headers: { 'X-BinMusic-Recent-Tracks': getStoredRecentPlayedIds().slice(0, 20).join(',') },
   });
   if (page.newAccessToken) {
     const existing = getStoredYouTubeOAuth();
@@ -929,7 +936,7 @@ export async function fetchHomeFeed(
       expires_in: page.expiresIn ?? 3600,
     });
   }
-  if (!continuation) {
+  if (!continuation && homeRequestRevisions.get(mode) === revision) {
     _homeFeedCache.set(mode, { page, expiresAt: Date.now() + CLIENT_HOME_CACHE_TTL_MS });
     persistHomeFeedCache();
   }

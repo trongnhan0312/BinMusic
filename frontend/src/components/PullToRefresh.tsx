@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDown, Loader2 } from 'lucide-react';
 
 interface PullToRefreshProps {
@@ -41,8 +41,9 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
   } | null>(null);
 
   const handleTouchStart = useCallback(
-    (e: React.TouchEvent<HTMLElement>) => {
-      if (disabled || isRefreshing) return;
+    (e: TouchEvent) => {
+      dragRef.current = null;
+      if (disabled || isRefreshing || e.touches.length !== 1) return;
       if (isTargetScrolledDown(e.target, containerRef.current)) return;
       const t = e.touches[0];
       if (!t) return;
@@ -58,7 +59,7 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
   );
 
   const handleTouchMove = useCallback(
-    (e: React.TouchEvent<HTMLElement>) => {
+    (e: TouchEvent) => {
       const state = dragRef.current;
       if (!state || disabled || isRefreshing) return;
       const t = e.touches[0];
@@ -83,6 +84,7 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
         return;
       }
 
+      if (e.cancelable) e.preventDefault();
       const damped = Math.min(MAX_PULL_PX, dy * RESISTANCE);
       state.lastPull = damped;
       setPullDistance(damped);
@@ -120,6 +122,27 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
     }
   }, [isRefreshing, onRefresh]);
 
+  useEffect(() => {
+    const element = containerRef.current;
+    if (!element) return;
+    const end = () => void handleTouchEnd();
+    const cancel = () => {
+      dragRef.current = null;
+      if (!isRefreshing) setPullDistance(0);
+    };
+    element.addEventListener('touchstart', handleTouchStart, { passive: true });
+    // React's touchmove listener is passive on iOS, so intercept native overscroll here.
+    element.addEventListener('touchmove', handleTouchMove, { passive: false });
+    element.addEventListener('touchend', end);
+    element.addEventListener('touchcancel', cancel);
+    return () => {
+      element.removeEventListener('touchstart', handleTouchStart);
+      element.removeEventListener('touchmove', handleTouchMove);
+      element.removeEventListener('touchend', end);
+      element.removeEventListener('touchcancel', cancel);
+    };
+  }, [handleTouchStart, handleTouchMove, handleTouchEnd, isRefreshing]);
+
   const isReady = pullDistance >= PULL_THRESHOLD_PX;
   const visible = isRefreshing || pullDistance > 6;
   const progress = Math.min(1, pullDistance / PULL_THRESHOLD_PX);
@@ -128,13 +151,6 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
     <main
       ref={containerRef}
       className={className}
-      onTouchStart={handleTouchStart}
-      onTouchMove={handleTouchMove}
-      onTouchEnd={() => void handleTouchEnd()}
-      onTouchCancel={() => {
-        dragRef.current = null;
-        if (!isRefreshing) setPullDistance(0);
-      }}
     >
       {/* Floating iOS Pull-to-Refresh Pill */}
       <div

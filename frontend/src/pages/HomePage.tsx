@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowDown,
   CheckCircle2,
   ListFilter,
   ListMusic,
@@ -16,10 +15,8 @@ import {
 import { usePlayer } from '../context/PlayerContext';
 import {
   fetchCollectionDetail,
-  fetchHomeCollections,
   fetchHomeFeed,
   fetchRemotePlaylistTracks,
-  getCachedHomeCollections,
   getCachedHomeFeed,
   invalidateClientHomeCache,
   prefetchBatchDirectStreams,
@@ -35,6 +32,7 @@ import { formatTime, getThumbnailFallback } from '../utils/time';
 
 interface HomePageProps {
   authRevision: number;
+  homeRefreshRevision: number;
   isYoutubeLoggedIn: boolean;
   youtubeAccountName: string | null;
   isYoutubeSessionExpired: boolean;
@@ -44,25 +42,11 @@ interface HomePageProps {
   onShowToast: (msg: string) => void;
 }
 
-function rotateSectionsByStep(
-  incoming: HomeSection[],
-  stepOffset: number
-): HomeSection[] {
-  if (stepOffset <= 0) return incoming;
-  return incoming.map((sec) => {
-    const len = sec.items.length;
-    if (len <= 1) return sec;
-    const shift = stepOffset % len;
-    if (shift === 0) return sec;
-    return {
-      ...sec,
-      items: [...sec.items.slice(shift), ...sec.items.slice(0, shift)],
-    };
-  });
-}
+const FEATURED_SECTION_ID = 'binmusic-curated-collections';
 
 export const HomePage: React.FC<HomePageProps> = React.memo(({
   authRevision,
+  homeRefreshRevision,
   isYoutubeLoggedIn,
   youtubeAccountName,
   isYoutubeSessionExpired,
@@ -85,81 +69,38 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
     () => Boolean(getCachedHomeFeed('music')?.personalized ?? isYoutubeLoggedIn)
   );
   const [isLoading, setIsLoading] = useState(() => !getCachedHomeFeed('music'));
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [pullDistance, setPullDistance] = useState(0);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [quickPlayingId, setQuickPlayingId] = useState<string | null>(null);
-  const [collections, setCollections] = useState<RemotePlaylist[]>(
-    () => getCachedHomeCollections() ?? []
-  );
-  const [collectionsLoading, setCollectionsLoading] = useState<boolean>(
-    () => !getCachedHomeCollections()
-  );
-
-  useEffect(() => {
-    let active = true;
-    const cached = getCachedHomeCollections();
-    if (cached) {
-      setCollections(cached);
-      setCollectionsLoading(false);
-      return;
-    }
-    setCollectionsLoading(true);
-    fetchHomeCollections(12)
-      .then((list) => {
-        if (active) setCollections(list);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (active) setCollectionsLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [authRevision]);
+  const collections = useMemo(() =>
+    sections.find((section) => section.id === FEATURED_SECTION_ID)?.items.flatMap(
+      (item) => item.kind === 'playlist' ? [item.playlist] : []
+    ) ?? [], [sections]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [bannerDismissed, setBannerDismissed] = useState(false);
 
   const pageRef = useRef<HTMLDivElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
-  const pullStartYRef = useRef<number | null>(null);
-  const pullDistanceRef = useRef(0);
-  const refreshOffsetRef = useRef(0);
-  const isRefreshingRef = useRef(false);
-  isRefreshingRef.current = isRefreshing;
-
+  const feedRevision = useRef(0);
   const loadInitial = useCallback(
     async (showLoader = true, forceRefresh = false) => {
+      const revision = ++feedRevision.current;
       if (showLoader) setIsLoading(true);
       setErrorMessage(null);
       setContinuationToken(null);
       try {
         const page = await fetchHomeFeed(feedMode, null, forceRefresh);
+        if (revision !== feedRevision.current) return;
         if (page.fallback_reason) {
           console.warn('[BinMusic Home]', page.fallback_reason, {
             feed_source: page.feed_source,
           });
         }
-        const rawIncomingSections = page.sections ?? [];
-        const incomingSections =
-          page.feed_source === 'youtube_account_personalized'
-            ? rawIncomingSections.map((sec, idx) =>
-                idx === 0 || sec.title.toLowerCase() === 'thịnh hành'
-                  ? { ...sec, title: 'Đề xuất cho bạn' }
-                  : sec
-              )
-            : rawIncomingSections;
-        let finalSections = incomingSections;
+        const finalSections = page.sections ?? [];
+        setSections(finalSections);
         if (forceRefresh) {
-          refreshOffsetRef.current += 3;
-          finalSections = rotateSectionsByStep(incomingSections, refreshOffsetRef.current);
-          setSections(finalSections);
-          // Reset horizontal scroll of each shelf to the front so the next 3 items are immediately visible
-          pageRef.current?.querySelectorAll('.shelf-scroll').forEach((el) => {
-            el.scrollTo({ left: 0, behavior: 'smooth' });
+          pageRef.current?.querySelectorAll('.shelf-scroll').forEach((element) => {
+            element.scrollTo({ left: 0 });
           });
-        } else {
-          setSections(incomingSections);
         }
         setContinuationToken(page.continuationToken ?? null);
         setIsPersonalized(Boolean(page.personalized));
@@ -175,36 +116,21 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
           prefetchTrackStreams(topTrackIDs).catch(() => {});
         }
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : 'Không thể tải Trang chủ.');
+        if (revision === feedRevision.current) {
+          setErrorMessage(err instanceof Error ? err.message : 'Không thể tải Trang chủ.');
+        }
       } finally {
-        setIsLoading(false);
+        if (revision === feedRevision.current) setIsLoading(false);
       }
     },
     [feedMode, onSessionExpired]
   );
 
-  const triggerPullRefresh = useCallback(async () => {
-    if (isRefreshingRef.current) return;
-    setIsRefreshing(true);
-    invalidateClientHomeCache();
-    try {
-      await loadInitial(false, true);
-    } finally {
-      setIsRefreshing(false);
-      setPullDistance(0);
-      pullDistanceRef.current = 0;
-    }
-  }, [loadInitial]);
-
-  // Global PullToRefresh wrapper in App.tsx handles pull-to-refresh for Home & all tabs
-  void triggerPullRefresh;
-  void pullStartYRef;
-  void pullDistanceRef;
-  void setPullDistance;
-
   const prevAuthRevisionRef = useRef<number>(authRevision);
 
   useEffect(() => {
+    feedRevision.current += 1;
+    setErrorMessage(null);
     const authJustChanged = prevAuthRevisionRef.current !== authRevision;
     prevAuthRevisionRef.current = authRevision;
 
@@ -224,13 +150,15 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
       return;
     }
     loadInitial(true, false);
-  }, [feedMode, loadInitial, authRevision]);
+  }, [feedMode, loadInitial, authRevision, homeRefreshRevision]);
 
   const loadMore = useCallback(async () => {
     if (isLoading || isLoadingMore || !continuationToken) return;
     setIsLoadingMore(true);
+    const revision = feedRevision.current;
     try {
       const next = await fetchHomeFeed(feedMode, continuationToken);
+      if (revision !== feedRevision.current) return;
       setSections((prev) => {
         const merged = prev.map((s) => ({ ...s, items: [...s.items] }));
         const byTitle = new Map<string, number>();
@@ -257,7 +185,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
       });
       setContinuationToken(next.continuationToken ?? null);
     } catch {
-      setContinuationToken(null);
+      if (revision === feedRevision.current) setContinuationToken(null);
     } finally {
       setIsLoadingMore(false);
     }
@@ -295,11 +223,21 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
       if (normTitle) colTitles.add(normTitle);
     }
 
+    const seenVideoIds = new Set<string>();
+    const seenTitles = new Set<string>();
     const deduped = sections
+      .filter((section) => section.id !== FEATURED_SECTION_ID)
       .map((sec) => {
+        const title = sec.title.trim().toLocaleLowerCase('vi');
+        if (seenTitles.has(title)) return { ...sec, items: [] };
+        seenTitles.add(title);
         const filteredItems = sec.items.filter((it) => {
           if (filterMode === 'playlistsOnly' && it.kind !== 'playlist') return false;
-          if (it.kind !== 'playlist') return true;
+          if (it.kind === 'track') {
+            if (seenVideoIds.has(it.track.videoID)) return false;
+            seenVideoIds.add(it.track.videoID);
+            return true;
+          }
           const pl = it.playlist;
           const ids = [pl.id, pl.playlistId, pl.browseId].filter(Boolean) as string[];
           for (const raw of ids) {
@@ -347,37 +285,6 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
 
   return (
     <div ref={pageRef} className="page-container">
-      {/* Native Pull-to-Refresh Indicator */}
-      <div
-        className={`ptr-indicator ${isRefreshing ? 'is-refreshing' : ''}`}
-        style={{
-          height: isRefreshing ? 46 : pullDistance > 0 ? Math.round(pullDistance) : 0,
-          opacity: isRefreshing ? 1 : Math.min(1, pullDistance / 40),
-        }}
-        aria-live="polite"
-      >
-        <div className="ptr-pill">
-          {isRefreshing ? (
-            <>
-              <Loader2 size={15} className="spin accent-text" />
-              <span>Đang làm mới đề xuất...</span>
-            </>
-          ) : (
-            <>
-              <ArrowDown
-                size={15}
-                className="accent-text"
-                style={{
-                  transform: pullDistance >= 52 ? 'rotate(180deg)' : 'rotate(0deg)',
-                  transition: 'transform 0.18s ease',
-                }}
-              />
-              <span>{pullDistance >= 52 ? 'Thả tay để làm mới' : 'Kéo xuống để làm mới'}</span>
-            </>
-          )}
-        </div>
-      </div>
-
       <header className="page-top-header">
         <h1>Trang chủ</h1>
         <div className="header-actions">
@@ -465,7 +372,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
             Thử lại
           </button>
         </div>
-      ) : displayedSections.length === 0 ? (
+      ) : displayedSections.length === 0 && collections.length === 0 ? (
         <div className="center-state">
           <ListMusic size={36} className="muted-icon" />
           <h3>
@@ -489,21 +396,13 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                 return trackCount >= 4 && trackCount >= Math.ceil(sec.items.length * 0.7);
               })?.id ?? null;
 
-            const collectionsShelf = (collectionsLoading || collections.length > 0) && (
+            const collectionsShelf = collections.length > 0 && (
               <section key="binmusic-curated-collections" className="home-shelf">
                 <div className="shelf-header">
                   <h2>Tuyển tập &amp; Album nổi bật</h2>
                 </div>
                 <div className="collections-scroll-row">
-                  {collectionsLoading && collections.length === 0
-                    ? Array.from({ length: 5 }).map((_, i) => (
-                        <div key={`col-skel-${i}`} className="collection-card">
-                          <div className="collection-cover-skeleton" />
-                          <div className="collection-line-skeleton" style={{ width: '82%' }} />
-                          <div className="collection-line-skeleton" style={{ width: '64%' }} />
-                        </div>
-                      ))
-                    : collections.map((col) => (
+                  {collections.map((col) => (
                         <div
                           key={col.id}
                           className="collection-card"
@@ -543,6 +442,7 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
               </section>
             );
 
+            if (!displayedSections.length) return collectionsShelf;
             return displayedSections.map((section, sectionIdx) => {
               const sectionTracks = section.items
                 .filter((i): i is { kind: 'track'; id: string; track: Track } => i.kind === 'track')

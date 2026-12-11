@@ -1978,6 +1978,7 @@ async def build_youtube_user_music_feed(
             "duration": dur,
             "thumbnailURL": thumb,
             "viewCountText": view_text,
+            "categoryId": cat_id,
         }
         return track, cat_id, is_music_cat
 
@@ -2239,6 +2240,7 @@ async def build_youtube_user_music_feed(
         },
         "recommendation_source": "youtube_account_music",
         "tracks": final_tracks,
+        "liked_tracks": liked_tracks,
     }
     if not youtube_rejections.get():
         _yt_user_music_feed_cache.set(cache_id, payload, USER_MUSIC_FEED_TTL)
@@ -2518,7 +2520,7 @@ async def fetch_home_page(
         )
         logged_out = _is_innertube_logged_out(data)
         cookie_expired = bool(norm_cookie and logged_out is True)
-        personalized = bool((norm_cookie and logged_out is False) or (oauth_token and not norm_cookie))
+        personalized = bool((norm_cookie and logged_out is False) or (oauth_token and not norm_cookie and logged_out is not True))
         default_title = (
             "Khám phá thêm"
             if continuation
@@ -2543,7 +2545,7 @@ async def fetch_home_page(
     )
     logged_out = _is_innertube_logged_out(data)
     cookie_expired = bool(norm_cookie and logged_out is True)
-    personalized = bool((norm_cookie and logged_out is False) or (oauth_token and not norm_cookie))
+    personalized = bool((norm_cookie and logged_out is False) or (oauth_token and not norm_cookie and logged_out is not True))
     sections: List[dict] = []
     _collect_music_shelves(data, sections)
     return {
@@ -2687,12 +2689,135 @@ async def fetch_youtube_music_chip_home(
     return sections
 
 
-async def fetch_tv_home(access_token: str) -> List[dict]:
+_music_home_cursors: TTLCache[str] = TTLCache(max_entries=500)
+_music_home_rotations: TTLCache[int] = TTLCache(max_entries=500)
+_NON_MUSIC_HOME = re.compile(
+    r"\b(?:bong da|the thao|football|soccer|nba|premier league|match day|sports?|highlights?|"
+    r"phim|hai kich|tieu pham|sitcom|comedy|movie|trailer|podcast|tin tuc|gameplay)\b"
+)
+_MUSIC_HOME_LABEL = re.compile(r"\b(?:nhac|music|audio|mv|lyric(?:s)?|song|remix|album|live session)\b")
+_HOME_GENRES = (
+    re.compile(r"\b(?:bolero|nhac vang|tru tinh xua)\b"),
+    re.compile(r"\b(?:cai luong|vong co)\b"),
+)
+
+
+async def fetch_account_music_home(token: str, identity: str, refresh: bool = False) -> tuple:
+    cursor = _music_home_cursors.get(identity) if refresh else None
+    for continuation in ((cursor, None) if cursor else (None,)):
+        try:
+            page = await fetch_home_page(mode="music", continuation=continuation, oauth_token=token)
+        except (httpx.HTTPError, ValueError):
+            continue
+        if page.get("personalized") and page.get("sections"):
+            next_cursor = page.get("continuationToken")
+            if next_cursor and next_cursor != cursor:
+                _music_home_cursors.set(identity, next_cursor, HOME_CACHE_TTL)
+            elif cursor:
+                _music_home_cursors.delete(identity)
+            return page["sections"], bool(continuation)
+    return [], False
+
+
+def compose_account_music_home(
+    music_sections: List[dict], supplemental: List[dict], evidence: List[dict],
+    identity: str, refresh: bool = False, continued: bool = False,
+    listening_history: Optional[List[dict]] = None,
+) -> tuple:
+    history = [*evidence, *(listening_history or [])]
+    for section in music_sections:
+        if re.search(r"nghe gan day|recently played|history|lich su", _strip_diacritics(section["title"])):
+            history.extend(item["track"] for item in section["items"] if item["kind"] == "track")
+    history_text = " ".join(_strip_diacritics(f"{track.get('title', '')} {track.get('channelName', '')}") for track in history)
+    seen_videos: Set[str] = set()
+    tracks: List[dict] = []
+    remaining: List[dict] = []
+
+    def label_matches_taste(label: str) -> bool:
+        return not _NON_MUSIC_HOME.search(label) and not any(
+            genre.search(label) and not genre.search(history_text) for genre in _HOME_GENRES
+        )
+
+    def add_track(track: dict, title: str, trusted_music: bool) -> None:
+        video_id = track["videoID"]
+        label = _strip_diacritics(f"{track.get('title', '')} {track.get('channelName', '')}")
+        context = f"{label} {_strip_diacritics(title)}"
+        category = str(track.get("categoryId") or "")
+        if video_id in seen_videos or not label_matches_taste(context):
+            return
+        artist = _strip_diacritics(str(track.get("channelName") or "")).strip()
+        has_music_metadata = bool(trusted_music and artist and artist not in ("youtube", "youtube music", "song", "video", "bai hat"))
+        if category != "10" and not has_music_metadata and (
+            (track.get("duration") or 0) > 900 or not _MUSIC_HOME_LABEL.search(label)
+        ):
+            return
+        seen_videos.add(video_id)
+        tracks.append(track)
+
+    for section in music_sections:
+        if not _NON_MUSIC_HOME.search(_strip_diacritics(section["title"])):
+            for item in section["items"]:
+                if item["kind"] == "track":
+                    add_track(item["track"], section["title"], True)
+            playlist_items = [
+                item for item in section["items"]
+                if item["kind"] == "playlist" and label_matches_taste(_strip_diacritics(
+                    f"{section['title']} {item['playlist'].get('title', '')} {item['playlist'].get('subtitle', '')}"
+                ))
+            ]
+            if playlist_items:
+                remaining.append({**section, "items": playlist_items})
+
+    music_end = len(tracks)
+    for track in evidence:
+        add_track(track, "", True)
+    liked_end = len(tracks)
+
+    for section in supplemental:
+        keep = []
+        for item in section["items"]:
+            if item["kind"] == "track":
+                add_track(item["track"], section["title"], False)
+            else:
+                keep.append(item)
+        if keep:
+            remaining.append({**section, "items": keep})
+
+    if tracks:
+        if music_end and len(tracks) > music_end:
+            music = tracks[:music_end]
+            liked = tracks[music_end:liked_end]
+            related = tracks[liked_end:]
+            tracks = []
+            while music or liked or related:
+                tracks.extend(music[:3] + liked[:1] + related[:1])
+                del music[:3]
+                del liked[:1]
+                del related[:1]
+        offset = _music_home_rotations.get(identity) or 0
+        if refresh:
+            offset = 0 if continued else (offset + max(1, min(5, len(tracks) // 2))) % len(tracks)
+            _music_home_rotations.set(identity, offset, HOME_CACHE_TTL)
+        tracks = tracks[offset:] + tracks[:offset]
+        shelves = [{
+            "id": "personalized-music-primary", "title": "Đề xuất cho bạn",
+            "items": [_make_track_item(track) for track in tracks[:20]],
+        }]
+        if len(tracks) > 20:
+            shelves.append({
+                "id": "personalized-music-secondary", "title": "Gợi ý theo gu nghe",
+                "items": [_make_track_item(track) for track in tracks[20:40]],
+            })
+        return [*shelves, *remaining], tracks[:40]
+    return remaining, []
+
+
+async def fetch_tv_home(access_token: str, include_video_fallback: bool = False) -> List[dict]:
     async def browse(browse_id: str, music: bool) -> List[dict]:
         origin = "https://music.youtube.com" if music else "https://www.youtube.com"
         client = "WEB_REMIX" if music else "TVHTML5"
         version = "1.20250602.01.00" if music else "7.20250602.08.00"
-        label = "Nhạc bạn đã thích" if music else "Đề xuất cho bạn"
+        title = "Nhạc bạn đã thích" if music else "YouTube"
         try:
             data = await post_innertube(
                 f"{origin}/youtubei/v1/browse?prettyPrint=false", origin, client, version,
@@ -2707,11 +2832,14 @@ async def fetch_tv_home(access_token: str) -> List[dict]:
                 tracks: List[dict] = []
                 _collect_playlist_tracks_browse(data, tracks, set())
                 if tracks:
-                    sections.append({"id": "tv-liked", "title": label, "items": [_make_track_item(t) for t in tracks]})
-        return sections or _parse_video_sections(data, label)
+                    sections.append({"id": "tv-liked", "title": title, "items": [_make_track_item(t) for t in tracks]})
+            return [{**section, "id": f"tv-liked-{index}"} for index, section in enumerate(sections or _parse_video_sections(data, title))]
+        return _parse_video_sections(data, title)
 
-    home, liked = await asyncio.gather(browse("FEwhat_to_watch", False), browse("FEmusic_liked_videos", True))
-    return _merge_sections(home, liked)
+    if not include_video_fallback:
+        return await browse("FEmusic_liked_videos", True)
+    liked, video = await asyncio.gather(browse("FEmusic_liked_videos", True), browse("FEwhat_to_watch", False))
+    return liked + video
 
 
 async def fetch_initial_home(
@@ -2722,6 +2850,7 @@ async def fetch_initial_home(
     force_refresh: bool = False,
     device_id: Optional[str] = None,
     tv_oauth: bool = False,
+    listening_history: Optional[List[dict]] = None,
 ) -> dict:
     norm_cookie = normalize_cookie_header(cookie_header)
     active_oauth, active_refresh, refreshed_oauth, resolved_email = await get_valid_google_access_token(
@@ -2738,7 +2867,10 @@ async def fetch_initial_home(
     if use_tv:
         cache_key = f"tv:{cache_key}"
     now = time.time()
-    if not force_refresh:
+    if force_refresh:
+        _home_cache.pop(cache_key, None)
+        _yt_user_music_feed_cache.delete(cache_key)
+    else:
         cached = _home_cache.get(cache_key)
         if cached and cached[1] > now:
             return cached[0]
@@ -2755,6 +2887,7 @@ async def fetch_initial_home(
             device_id=device_id,
             user_email=resolved_email,
             tv_oauth=use_tv,
+            listening_history=listening_history,
         )
 
     if force_refresh:
@@ -2773,6 +2906,7 @@ async def _fetch_initial_home_uncached(
     device_id: Optional[str] = None,
     user_email: Optional[str] = None,
     tv_oauth: bool = False,
+    listening_history: Optional[List[dict]] = None,
 ) -> dict:
     merged: List[dict] = []
     token: Optional[str] = None
@@ -2782,21 +2916,22 @@ async def _fetch_initial_home_uncached(
     feed_source = "vn_trending_fallback"
     fallback_reason: Optional[str] = None
     personalized_tracks: List[dict] = []
+    music_sections: List[dict] = []
+    evidence: List[dict] = []
+    continued = False
+    if active_oauth:
+        music_sections, continued = await fetch_account_music_home(active_oauth, cache_key, force_refresh)
 
     has_personalized_yt_feed = False
     if active_oauth and tv_oauth:
-        merged = await fetch_tv_home(active_oauth)
-        personalized = has_personalized_yt_feed = bool(merged)
-        feed_source = "youtube_tv_innertube" if merged else "vn_trending_fallback"
-        recommendation_source = "youtube_tv_innertube" if merged else recommendation_source
-        fallback_reason = None if merged else "empty_tv_home"
-        tracks_by_id = {}
-        for section in merged:
-            for item in section["items"]:
-                if item.get("kind") == "track":
-                    track = item["track"]
-                    tracks_by_id.setdefault(track["videoID"], track)
-        personalized_tracks = list(tracks_by_id.values())
+        merged = await fetch_tv_home(active_oauth, include_video_fallback=not music_sections)
+        evidence = [
+            item["track"] for section in merged if section["id"].startswith("tv-liked-")
+            for item in section["items"] if item["kind"] == "track"
+        ]
+        feed_source = "youtube_tv_innertube"
+        recommendation_source = feed_source
+        fallback_reason = "empty_tv_home"
     elif active_oauth:
         # 1. Build personalized YouTube Home -> Music feed strictly from user's YouTube account
         #    (Likes + Subscriptions + www.youtube.com RD Mix — no genre filtering, no generic VN charts)
@@ -2820,7 +2955,7 @@ async def _fetch_initial_home_uncached(
                 )
                 feed_source = "youtube_account_personalized"
                 fallback_reason = None
-                personalized_tracks = yt_user_feed.get("tracks") or []
+                evidence = yt_user_feed.get("liked_tracks") or []
                 merged = _merge_sections(merged, [yt_user_feed["section"]])
             else:
                 fallback_reason = fb_reason or "empty_account_history"
@@ -2844,6 +2979,18 @@ async def _fetch_initial_home_uncached(
             pass
     else:
         fallback_reason = "no_linked_token"
+
+    if active_oauth:
+        merged, personalized_tracks = compose_account_music_home(
+            music_sections, merged, evidence, cache_key, force_refresh, continued, listening_history,
+        )
+        personalized = has_personalized_yt_feed = bool(merged)
+        if music_sections and personalized_tracks:
+            feed_source = "youtube_music_personalized"
+            recommendation_source = "youtube_music_innertube"
+            fallback_reason = None
+        if not merged:
+            feed_source = "vn_trending_fallback"
 
     # Only fall back to Vietnam YouTube Music when user is NOT logged in or has a brand-new empty YouTube account
     if not has_personalized_yt_feed:

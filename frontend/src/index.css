@@ -219,6 +219,7 @@ button:disabled {
 }
 
 .app-main {
+  overscroll-behavior-y: contain;
   flex: 1;
   min-height: 0;
   overflow-y: auto;

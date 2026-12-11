@@ -173,44 +173,16 @@ mimetypes.add_type("application/javascript", ".js")
 
 _START_TIME = time.time()
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_BOOT_APP_VERSION: str = "1.0.0"
 
 
-def _run_boot_version_bump() -> str:
-    global _BOOT_APP_VERSION
-    scripts_dir = str(_PROJECT_ROOT / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
+def _read_app_version_info() -> dict:
     try:
-        from bump_version import bump_version as _bump_ver
-        _BOOT_APP_VERSION = _bump_ver(_PROJECT_ROOT, lock_by_ppid=True)
-        logger.info("BinMusic boot version: v%s", _BOOT_APP_VERSION)
-    except Exception as exc:
-        logger.warning("Boot version bump skipped: %s", exc)
-        ver_path = _PROJECT_ROOT / "version.json"
-        if ver_path.exists():
-            try:
-                _BOOT_APP_VERSION = str(json.loads(ver_path.read_text(encoding="utf-8")).get("version") or "1.0.0")
-            except Exception:
-                pass
-    return _BOOT_APP_VERSION
-
-
-def _read_current_app_version() -> str:
-    # Prefer built frontend/dist/version.json so /api/version always matches the live PWA bundle (prevents reload loops)
-    for candidate in (
-        _PROJECT_ROOT / "frontend" / "dist" / "version.json",
-        _PROJECT_ROOT / "frontend" / "public" / "version.json",
-        _PROJECT_ROOT / "version.json",
-    ):
-        if candidate.exists():
-            try:
-                ver = str(json.loads(candidate.read_text(encoding="utf-8")).get("version") or "").strip()
-                if ver:
-                    return ver
-            except Exception:
-                pass
-    return _BOOT_APP_VERSION
+        data = json.loads((_PROJECT_ROOT / "frontend" / "public" / "version.json").read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("version"), str) and data["version"].strip():
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"version": os.getenv("APP_VERSION", "").strip() or "1.1.1"}
 
 
 def get_configured_passcode() -> str:
@@ -626,9 +598,8 @@ def health() -> dict:
 
 @public_router.get("/version")
 async def get_server_version() -> Response:
-    ver = _read_current_app_version()
     return JSONResponse(
-        content={"version": ver},
+        content=_read_app_version_info(),
         headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
     )
 
@@ -2055,6 +2026,62 @@ def _allow_force_refresh(request: Request, scope: str) -> bool:
     return True
 
 
+async def _order_home_sections(result: dict, featured: bool) -> dict:
+    seen_videos: set[str] = set()
+    seen_playlists: set[str] = set()
+    by_title: dict[str, dict] = {}
+    additional_recommendations = 0
+    featured_title = "Tuyển tập & Album nổi bật"
+    for section in result.get("sections") or []:
+        if not section["items"]:
+            continue
+        title = section["title"].strip()
+        recommendation = title.casefold() in ("đề xuất", "đề xuất cho bạn")
+        if recommendation:
+            if by_title or not result.get("personalized"):
+                additional_recommendations += 1
+                title = "Gợi ý theo gu nghe" if additional_recommendations == 1 else "Khám phá thêm"
+            else:
+                title = "Đề xuất cho bạn"
+        shelf = by_title.setdefault(title.casefold(), {**section, "title": title, "items": []})
+        for item in section["items"]:
+            if item["kind"] == "track":
+                video_id = item["track"]["videoID"]
+                if video_id in seen_videos:
+                    continue
+                seen_videos.add(video_id)
+            else:
+                playlist = item["playlist"]
+                playlist_id = str(playlist.get("playlistId") or playlist.get("browseId") or playlist.get("id") or item["id"])
+                playlist_id = playlist_id.removeprefix("VL")
+                if playlist_id in seen_playlists:
+                    continue
+                seen_playlists.add(playlist_id)
+            shelf["items"].append(item)
+
+    sections = [section for section in by_title.values() if section["items"]]
+    if featured:
+        try:
+            collections = await fetch_featured_collections(limit=12)
+        except Exception as exc:
+            logger.debug("Home featured collections unavailable: %s", type(exc).__name__)
+            collections = []
+        items = []
+        for collection in collections:
+            identity = str(collection.get("playlistId") or collection.get("browseId") or collection["id"]).removeprefix("VL")
+            if identity in seen_playlists:
+                continue
+            seen_playlists.add(identity)
+            items.append({"kind": "playlist", "id": collection["id"], "playlist": collection})
+        if items:
+            duplicate = by_title.get(featured_title.casefold())
+            if duplicate:
+                items = duplicate["items"] + items
+                sections.remove(duplicate)
+            sections.insert(1, {"id": "binmusic-curated-collections", "title": featured_title, "items": items})
+    return {**result, "sections": sections}
+
+
 @protected_router.get("/home")
 @protected_router.get("/recommendations")
 async def api_home(
@@ -2068,6 +2095,7 @@ async def api_home(
     x_youtube_oauth: Optional[str] = Header(None, alias="X-YouTube-OAuth"),
     x_youtube_refresh: Optional[str] = Header(None, alias="X-YouTube-Refresh"),
     x_tv_access_token: Optional[str] = Header(None, alias="X-YouTube-TV-Access-Token"),
+    recent_tracks: str = Header("", alias="X-BinMusic-Recent-Tracks", max_length=500),
 ) -> dict:
     failures: list[dict] = []
     diagnostics_context = youtube_diagnostics.youtube_rejections.set(failures)
@@ -2079,10 +2107,16 @@ async def api_home(
         google_account = await google_oauth.get_google_session(request, licensing_store)
         if google_account or request.cookies.get(google_oauth.SESSION_COOKIE) or oauth_tok or x_youtube_cookie:
             response.headers["Cache-Control"] = "private, no-store"
-        effective_refresh = bool(refresh and _allow_force_refresh(request, f"home:{mode}"))
+        recent_ids = list(dict.fromkeys(filter(None, (validate_video_id(item) for item in recent_tracks.split(",")[:20]))))
+        listening_history = await asyncio.to_thread(
+            lambda: [track for video_id in recent_ids if (track := persistent_cache.get_track_metadata(video_id))]
+        ) if recent_ids and (google_account or oauth_tok) else []
+        effective_refresh = refresh
         if google_account and not tv_token:
-            result = await google_oauth.fetch_google_home(request, licensing_store, google_account)
-        elif continuation and not is_tv:
+            result = await google_oauth.fetch_google_home(
+                request, licensing_store, google_account, refresh=effective_refresh, listening_history=listening_history,
+            )
+        elif continuation and not is_tv and not refresh:
             result = await fetch_home_page(
                 mode=mode, continuation=continuation, cookie_header=x_youtube_cookie, oauth_token=oauth_tok,
             )
@@ -2090,12 +2124,14 @@ async def api_home(
             result = await fetch_initial_home(
                 mode=mode, cookie_header=x_youtube_cookie, oauth_token=oauth_tok,
                 refresh_token=x_youtube_refresh, force_refresh=effective_refresh,
-                device_id=_resolve_request_device_id(request), tv_oauth=is_tv,
+                device_id=_resolve_request_device_id(request), tv_oauth=is_tv, listening_history=listening_history,
             )
-        if result.get("personalized") or result.get("newAccessToken") or result.get("upstream_errors"):
+        result = await _order_home_sections(result, featured=refresh or not continuation)
+        if refresh:
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        elif failures or result.get("personalized") or result.get("newAccessToken") or result.get("upstream_errors"):
             response.headers["Cache-Control"] = "private, no-store"
         if failures:
-            response.headers["Cache-Control"] = "private, no-store"
             return {
                 **result, "fallback_reason": youtube_diagnostics.summarize_youtube_rejections(failures),
                 "upstream_errors": failures,
@@ -2655,23 +2691,17 @@ class ImmutableStaticFiles(StaticFiles):
         return response
 
 
+@app.api_route("/version.json", methods=["GET", "HEAD"])
+async def serve_version_json():
+    return JSONResponse(_read_app_version_info(), headers=_NO_CACHE_HEADERS)
+
+
 _DIST_DIR = _ROOT_DIR / "frontend" / "dist"
 if _DIST_DIR.is_dir():
     if (_DIST_DIR / "assets").is_dir():
         app.mount("/assets", ImmutableStaticFiles(directory=str(_DIST_DIR / "assets")), name="assets")
     if (_DIST_DIR / "icons").is_dir():
         app.mount("/icons", StaticFiles(directory=str(_DIST_DIR / "icons")), name="icons")
-
-    @app.api_route("/version.json", methods=["GET", "HEAD"])
-    async def serve_version_json():
-        version_path = _DIST_DIR / "version.json"
-        if version_path.is_file():
-            return FileResponse(
-                str(version_path),
-                media_type="application/json",
-                headers=_NO_CACHE_HEADERS,
-            )
-        raise HTTPException(status_code=404)
 
     @app.api_route("/manifest.webmanifest", methods=["GET", "HEAD"])
     async def serve_manifest():
@@ -2696,8 +2726,9 @@ if _DIST_DIR.is_dir():
         raise HTTPException(status_code=404)
 
     @app.api_route("/sw.js", methods=["GET", "HEAD"])
-    async def serve_sw():
-        sw_path = _DIST_DIR / "sw.js"
+    @app.api_route("/binmusic-sw.js", methods=["GET", "HEAD"])
+    async def serve_sw(request: Request):
+        sw_path = _DIST_DIR / request.url.path.lstrip("/")
         if sw_path.is_file():
             return FileResponse(
                 str(sw_path),
