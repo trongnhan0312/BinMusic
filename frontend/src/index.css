@@ -2933,14 +2933,16 @@ button:disabled {
   color: #fca5a5;
 }
 
-/* Settings Compact Device ID Footer */
+/* Settings device footer */
 .settings-device-footer {
   display: flex;
-  justify-content: center;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
   padding: 4px 8px 28px;
 }
 
-.settings-device-id-btn {
+.settings-device-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2955,13 +2957,14 @@ button:disabled {
   border: 1px solid rgba(255, 255, 255, 0.06);
 }
 
-.settings-device-id-btn.is-copied {
+.settings-device-badge.is-copied {
   color: var(--accent);
   border-color: rgba(0, 229, 163, 0.28);
   background: rgba(0, 229, 163, 0.08);
 }
 
-.settings-device-id-text {
+.settings-device-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

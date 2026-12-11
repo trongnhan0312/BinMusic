@@ -895,17 +895,6 @@ class LicensingStore:
             ),
         )
 
-    def rename_device_sync(self, device_id: str, name: str, user_email: Optional[str]) -> dict:
-        with self._lock, self._get_conn() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = self._ensure_device_row_locked(conn, device_id)
-            email = normalize_email(user_email)
-            if email and row["user_email"] and row["user_email"] != email:
-                raise PermissionError("Vui lòng đăng nhập tài khoản của thiết bị để đổi tên.")
-            conn.execute("UPDATE devices SET device_name = ? WHERE device_id = ?", (name.strip()[:120], device_id))
-            row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
-            return self._row_to_entitlement(row) if email and row["user_email"] == email else self._independent_entitlement(row)
-
     def record_device_activity_sync(
         self,
         device_id: str,

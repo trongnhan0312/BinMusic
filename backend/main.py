@@ -244,10 +244,6 @@ class CreateOrderPayload(BaseModel):
     user_email: Optional[str] = None
 
 
-class DeviceNamePayload(BaseModel):
-    name: str = Field(max_length=120)
-
-
 class AdminUpdateDevicePayload(BaseModel):
     device_name: Optional[str] = Field(None, max_length=120)
     plan: Optional[str] = None
@@ -2405,19 +2401,6 @@ async def api_device_entitlement(request: Request, response: Response) -> dict:
     except Exception:
         logger.error("Device entitlement failed:\n%s", traceback.format_exc())
         return licensing_store.free_entitlement(dev_id, user_agent)
-
-
-@protected_router.patch("/device/name")
-async def api_device_rename(request: Request, payload: DeviceNamePayload) -> dict:
-    dev_id = _resolve_request_device_id(request)
-    if not dev_id or sanitize_device_id(request.cookies.get("binmusic_device_id")) != dev_id:
-        raise HTTPException(status_code=403, detail="Không xác minh được thiết bị hiện tại.")
-    try:
-        return await asyncio.to_thread(
-            licensing_store.rename_device_sync, dev_id, payload.name, await _resolve_request_account_email(request),
-        )
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
 @protected_router.post("/device/heartbeat")

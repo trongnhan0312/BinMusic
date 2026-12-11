@@ -1337,14 +1337,6 @@ export async function fetchDeviceEntitlement(forceRefresh = false): Promise<Devi
   return fetchJson<DeviceEntitlement>(`/device/entitlement${q}`);
 }
 
-export async function renameDevice(name: string): Promise<DeviceEntitlement> {
-  return fetchJson('/device/name', {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name }),
-  });
-}
-
 export async function sendDeviceHeartbeat(state: {
   isPlaying: boolean;
   currentTrack: string | null;

@@ -12,7 +12,6 @@ import {
   KeyRound,
   Loader2,
   LogOut,
-  Pencil,
   RefreshCw,
   Server,
   SkipForward,
@@ -33,7 +32,6 @@ import {
   clearBackendCache,
   getApiBaseUrl,
   logoutYouTubeServer,
-  renameDevice,
   pollYouTubeDeviceLogin,
   saveYouTubeOAuth,
   setApiBaseUrl,
@@ -323,17 +321,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       expired: false,
     });
     onShowToast('Đã đăng xuất');
-  };
-
-  const handleRenameDevice = async () => {
-    const name = window.prompt('Tên thiết bị (để trống để dùng tên tự động)', entitlement.customDeviceName ?? '');
-    if (name === null) return;
-    try {
-      applyEntitlement(await renameDevice(name.trim().slice(0, 120)));
-      onShowToast('Đã lưu tên thiết bị');
-    } catch (error) {
-      onShowToast(error instanceof Error ? error.message : 'Không thể đổi tên thiết bị.');
-    }
   };
 
   const handleTestBackend = async () => {
@@ -781,24 +768,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </div>
           </section>
 
-          <section className="settings-group">
-            <h3 className="settings-section-heading">Thông tin thiết bị</h3>
-            <div className="settings-modern-card">
-              <div className="settings-modern-row">
-                <Smartphone size={17} className="accent-text shrink-0" />
-                <div className="settings-modern-row-body min-w-0">
-                  <div className="settings-modern-row-title truncate">{entitlement.deviceName || getCachedDeviceModelSync()}</div>
-                </div>
-                <button type="button" className="icon-hit-btn" aria-label="Đổi tên thiết bị" onClick={() => void handleRenameDevice()}>
-                  <Pencil size={16} />
-                </button>
-              </div>
-            </div>
-          </section>
           <div className="settings-device-footer">
+            <div className="settings-device-badge">
+              <span className="settings-device-text">Thiết bị: {entitlement.deviceName || getCachedDeviceModelSync()}</span>
+            </div>
             <button
               type="button"
-              className={`settings-device-id-btn ${copiedDeviceId ? 'is-copied' : ''}`}
+              className={`settings-device-badge ${copiedDeviceId ? 'is-copied' : ''}`}
               onClick={() => void handleCopyDeviceId()}
               title="Chạm để sao chép đầy đủ Device ID"
             >
@@ -809,7 +785,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 </>
               ) : (
                 <>
-                  <span className="settings-device-id-text">Device ID: {deviceId}</span>
+                  <span className="settings-device-text">Device ID: {deviceId}</span>
                   <Copy size={11} className="shrink-0" />
                 </>
               )}
