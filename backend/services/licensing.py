@@ -350,8 +350,8 @@ class LicensingStore:
                 """
                 INSERT INTO devices (
                     device_id, platform, device_model, user_email, user_agent, plan, expires_at,
-                    is_blocked, created_at, last_seen_at, total_plays, active_license_key
-                ) VALUES (?, ?, ?, ?, ?, 'FREE', NULL, 0, ?, ?, ?, NULL)
+                    is_blocked, created_at, last_seen_at, updated_at, total_plays, active_license_key
+                ) VALUES (?, ?, ?, ?, ?, 'FREE', NULL, 0, ?, ?, ?, ?, NULL)
                 """,
                 (
                     device_id,
@@ -359,6 +359,7 @@ class LicensingStore:
                     clean_model,
                     clean_email,
                     user_agent[:300],
+                    now,
                     now,
                     now,
                     1 if increment_play else 0,
@@ -716,7 +717,7 @@ class LicensingStore:
         return {
             "deviceId": row["device_id"],
             "platform": row["platform"],
-            "userEmail": (str(row["user_email"]) or None) if "user_email" in row.keys() else None,
+            "userEmail": (str(row["user_email"] or "") or None) if "user_email" in row.keys() else None,
             "plan": plan,
             "isPro": is_paid_active,
             "hasAds": has_ads,

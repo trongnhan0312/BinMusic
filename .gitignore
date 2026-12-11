@@ -2,6 +2,7 @@
 backend/.venv/
 backend/__pycache__/
 backend/data/
+backend/youtube_cookies.txt
 *.db
 *.db-wal
 *.db-shm

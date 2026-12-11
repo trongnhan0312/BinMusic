@@ -37,7 +37,7 @@ if not logger.handlers:
     logger.addHandler(_handler)
 logger.setLevel(logging.INFO)
 
-STREAM_CACHE_TTL = 4 * 60 * 60  # 4 hours (capped by YouTube URL expire param)
+STREAM_CACHE_TTL = 3 * 60 * 60  # 3 hours (capped by YouTube URL expire param)
 STREAM_CACHE_MAX_ENTRIES = 500
 MAX_CONCURRENT_STREAMS = max(1, int(os.getenv("MAX_CONCURRENT_STREAMS", "10")))
 YTDLP_CACHE_DIR = Path(os.path.join(tempfile.gettempdir(), "binmusic_ytdlp_cache"))
@@ -52,7 +52,7 @@ LONG_STREAM_CHUNK_BYTES = 2 * 1024 * 1024  # 2 MB chunk cap for open-ended Range
 
 # Prioritize lightweight Safari-compatible audio-only M4A/AAC (itag 140/139),
 # only falling back to 18 if no audio-only MP4 stream exists.
-SAFARI_IOS_FORMAT_HIGH = "140/139/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/18"
+SAFARI_IOS_FORMAT_HIGH = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio"
 SAFARI_IOS_FORMAT_SAVER = "139/249/250/140/bestaudio[ext=m4a]/bestaudio[protocol=https]"
 SAFARI_IOS_FORMAT = SAFARI_IOS_FORMAT_HIGH
 
@@ -76,6 +76,7 @@ def is_long_track(filesize: Optional[int], duration: float = 0.0) -> bool:
 
 # Ordered yt-dlp player_client fallback strategies (used only if fast InnerTube fails or 403 retry)
 _CLIENT_STRATEGIES: List[Optional[List[str]]] = [
+    ["android_vr", "ios", "tv_embedded"],
     None,
     ["android_vr"],
     ["tv_embedded"],
@@ -515,7 +516,9 @@ async def resolve_via_innertube_fast(
 
 def _get_ydl(strategy_key: str, clients: Optional[List[str]], quality: str = "high") -> yt_dlp.YoutubeDL:
     q = normalize_quality(quality)
-    full_key = f"{q}:{strategy_key}"
+    cookiefile = Path(__file__).resolve().parents[1] / "youtube_cookies.txt"
+    has_cookies = cookiefile.is_file()
+    full_key = f"{q}:{strategy_key}:{has_cookies}"
     instances = getattr(_thread_local, "ydl_instances", None)
     if instances is None:
         instances = {}
@@ -532,9 +535,13 @@ def _get_ydl(strategy_key: str, clients: Optional[List[str]], quality: str = "hi
             "extract_flat": False,
             "cachedir": False,
             "socket_timeout": 6,
+            "extractor_retries": 0,
+            "retries": 0,
         }
         if clients is not None:
             ydl_opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        if has_cookies:
+            ydl_opts["cookiefile"] = str(cookiefile)
         instances[full_key] = yt_dlp.YoutubeDL(ydl_opts)
     return instances[full_key]
 
@@ -575,10 +582,17 @@ def _extract_with_client(
     if not stream_url or ".m3u8" in stream_url:
         raise ValueError("No direct audio stream URL found")
 
-    raw_headers = selected_info.get("http_headers") or info.get("http_headers") or {}
-    http_headers = {str(k): str(v) for k, v in raw_headers.items() if k and v}
-    if "User-Agent" not in http_headers:
-        http_headers["User-Agent"] = (
+    raw_headers = httpx.Headers(info.get("http_headers") or {})
+    raw_headers.update(selected_info.get("http_headers") or {})
+    http_headers = {
+        str(k): str(v) for k, v in raw_headers.items()
+        if k and v and str(k).lower() in (
+            "user-agent", "accept", "accept-language", "referer", "origin", "sec-fetch-mode",
+            "sec-fetch-site", "sec-fetch-dest",
+        )
+    }
+    if "user-agent" not in http_headers:
+        http_headers["user-agent"] = (
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
             "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
         )
@@ -638,8 +652,7 @@ def _resolve_blocking(video_id: str, quality: str = "high") -> dict:
             )
 
     if payload is None:
-        logger.error("All yt-dlp strategies failed for video_id=%s (%s): %s", video_id, q, last_error)
-        raise RuntimeError(f"yt-dlp failed for {video_id}: {last_error}")
+        raise RuntimeError(f"yt-dlp failed for {video_id}") from last_error
 
     _store_cache(video_id, payload, quality=q)
     return payload
@@ -681,17 +694,20 @@ async def resolve_audio_info_async(
             _head_cache.pop(cache_key, None)
             await asyncio.to_thread(persistent_cache.delete_stream_cache, cache_key)
 
-        if not force_refresh:
+        try:
+            async with _ytdlp_semaphore:
+                return await asyncio.wait_for(asyncio.to_thread(_resolve_blocking, video_id, q), timeout=18.0)
+        except (RuntimeError, asyncio.TimeoutError):
+            if force_refresh or rejected_url is not None:
+                raise
             payload = await resolve_via_innertube(video_id, http_client=http_client, quality=q)
-            if usable(payload):
-                await asyncio.to_thread(_store_cache, video_id, payload, q)
-                return payload
-
-        async with _ytdlp_semaphore:
-            return await asyncio.wait_for(asyncio.to_thread(_resolve_blocking, video_id, q), timeout=18.0)
+            if not usable(payload):
+                raise
+            await asyncio.to_thread(_store_cache, video_id, payload, q)
+            return payload
 
     result = await _stream_singleflight.do(cache_key, _do_resolve)
-    if rejected_url is not None and result.get("stream_url") == rejected_url:
+    if rejected_url is not None and result.get("cached") and result.get("stream_url") == rejected_url:
         # An ordinary cache read may already have been in flight when the 403 arrived.
         result = await _stream_singleflight.do(cache_key, _do_resolve)
     return result

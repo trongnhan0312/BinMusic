@@ -1,4 +1,5 @@
 import { AUDIO_RETRY_DELAY_MS } from '../store/playerStore';
+import { reportPlaybackLog } from './playbackTelemetry';
 
 const MAX_TRACKS = 4;
 const MAX_TRACK_BYTES = 12 * 1024 * 1024;
@@ -19,11 +20,23 @@ export class AudioBlobCache {
     return URL.createObjectURL(entry.blob);
   }
 
-  async prefetch(source: string, full: boolean, signal: AbortSignal): Promise<void> {
+  async prefetch(source: string, full: boolean, signal: AbortSignal, videoId?: string): Promise<void> {
     if (signal.aborted || this.tracks.has(source) || (this.failures.get(source) ?? 0) > Date.now()) return;
     const options = { signal, headers: full ? undefined : { Range: `bytes=0-${PREFIX_BYTES - 1}` } };
-    let response = await fetch(source, options);
-    if (response.status >= 500) {
+    const startedAt = performance.now();
+    const fetchAudio = async (url: string) => {
+      const result = await fetch(url, options);
+      if (result.status === 403 || result.status >= 500) {
+        reportPlaybackLog({
+          event: 'stream_error', video_id: videoId, source: 'network_stream',
+          hidden: document.hidden, status: result.status,
+          elapsed_ms: Math.round(performance.now() - startedAt),
+        });
+      }
+      return result;
+    };
+    let response = await fetchAudio(source);
+    if (response.status === 403 || response.status >= 500) {
       await response.body?.cancel();
       await new Promise<void>((resolve) => {
         const finish = () => {
@@ -37,8 +50,8 @@ export class AudioBlobCache {
       });
       if (signal.aborted) return;
       const retrySource = source.replace(/([?&]quality=)saver(?=&|$)/, '$1standard');
-      response = await fetch(retrySource, options);
-      if (response.status >= 500) {
+      response = await fetchAudio(retrySource);
+      if (response.status === 403 || response.status >= 500) {
         this.failures.delete(source);
         this.failures.set(source, Date.now() + 30_000);
         if (this.failures.size > 24) {
@@ -78,6 +91,13 @@ export class AudioBlobCache {
     }
 
     if (!full || signal.aborted || !size || this.tracks.has(source)) return;
+    const elapsedMs = Math.round(performance.now() - startedAt);
+    if (elapsedMs > 1200) {
+      reportPlaybackLog({
+        event: 'slow_load', video_id: videoId, source: 'network_stream',
+        hidden: document.hidden, elapsed_ms: elapsedMs,
+      });
+    }
     const blob = new Blob(chunks, { type });
     this.tracks.set(source, { blob, url: URL.createObjectURL(blob) });
     while (this.tracks.size > MAX_TRACKS) {

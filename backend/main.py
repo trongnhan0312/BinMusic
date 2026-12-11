@@ -7,13 +7,15 @@ import mimetypes
 import os
 import re
 import sys
+import tempfile
+import threading
 import time
 import traceback
 from uuid import uuid4
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Literal, Optional, Tuple
 from urllib.parse import urlsplit
 
 import httpx
@@ -23,7 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
 from starlette.background import BackgroundTask
 
 _ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -453,10 +455,15 @@ def _normalize_api_path(path: str) -> str:
     return path[4:] if path.startswith("/api/") else path
 
 
+_client_log_rate_limit_buckets: Dict[str, Deque[float]] = {}
+
+
 def _classify_rate_limit(path: str) -> Optional[Tuple[int, Dict[str, Deque[float]]]]:
     normalized = _normalize_api_path(path)
     if normalized == "/api" or normalized.startswith(_EXEMPT_RATE_LIMIT_PREFIXES):
         return None
+    if normalized == "/debug/client-log":
+        return (60, _client_log_rate_limit_buckets)
     if normalized.startswith(_STRICT_RATE_LIMITED_PREFIXES):
         return (BILLING_RATE_LIMIT_MAX_REQUESTS, _strict_rate_limit_buckets)
     if normalized.startswith(_SEARCH_RATE_LIMITED_PREFIXES):
@@ -556,11 +563,12 @@ async def ip_rate_limit_middleware(request: Request, call_next):
             len(_search_rate_limit_buckets)
             + len(_stream_rate_limit_buckets)
             + len(_strict_rate_limit_buckets)
+            + len(_client_log_rate_limit_buckets)
         )
         > 256
     ):
         _rate_limit_last_gc = now
-        for mp in (_search_rate_limit_buckets, _stream_rate_limit_buckets, _strict_rate_limit_buckets):
+        for mp in (_search_rate_limit_buckets, _stream_rate_limit_buckets, _strict_rate_limit_buckets, _client_log_rate_limit_buckets):
             stale_keys = [k for k, dq in mp.items() if not dq or dq[-1] <= cutoff]
             for k in stale_keys:
                 mp.pop(k, None)
@@ -1763,6 +1771,56 @@ async def _proxy_stream_response(
     )
 
 
+class ClientPlaybackLog(BaseModel):
+    event: Literal["media_skip", "slow_load", "stream_error"]
+    action: Optional[Literal["nexttrack", "previoustrack"]] = None
+    source: Optional[Literal["blob_cache", "network_stream", "offline"]] = None
+    outcome: Optional[Literal["playing", "failed", "unavailable", "superseded"]] = None
+    hidden: bool
+    video_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{11}$")
+    elapsed_ms: Optional[int] = Field(default=None, ge=0, le=86_400_000)
+    status: Optional[int] = Field(default=None, ge=400, le=599)
+
+
+_CLIENT_LOG_PATH = Path(__file__).resolve().parent / "carplay_debug.log"
+_client_log_lock = threading.Lock()
+
+
+def _append_client_playback_log(entry: ClientPlaybackLog) -> None:
+    record = {"timestamp": time.time(), **entry.model_dump(exclude_none=True)}
+    with _client_log_lock:
+        lines: deque[str] = deque(maxlen=2000)
+        if _CLIENT_LOG_PATH.exists():
+            with _CLIENT_LOG_PATH.open(encoding="utf-8") as old_log:
+                lines.extend(old_log)
+        lines.append(json.dumps(record, separators=(",", ":")) + "\n")
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=_CLIENT_LOG_PATH.parent, suffix=".log", delete=False
+        ) as output:
+            temp_path = Path(output.name)
+            try:
+                output.writelines(lines)
+                output.flush()
+                temp_path.replace(_CLIENT_LOG_PATH)
+            finally:
+                temp_path.unlink(missing_ok=True)
+
+
+@protected_router.post("/debug/client-log", status_code=204)
+async def record_client_playback_log(request: Request) -> Response:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 2048:
+            raise HTTPException(status_code=413, detail="Playback log exceeds 2 KiB")
+        body.extend(chunk)
+    try:
+        entry = ClientPlaybackLog.model_validate_json(body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="Invalid playback log") from exc
+    await asyncio.to_thread(_append_client_playback_log, entry)
+    return Response(status_code=204)
+
+
 @protected_router.api_route("/stream/audio/{video_id}", methods=["GET", "HEAD"])
 async def stream_audio(
     request: Request, video_id: str, quality: str = "high"
@@ -1786,27 +1844,33 @@ async def stream_audio(
         host = parsed.hostname or ""
         if parsed.scheme != "https" or not (host == "googlevideo.com" or host.endswith(".googlevideo.com")):
             raise HTTPException(status_code=502, detail="Unexpected audio source")
-        # Some CDN URLs require the client User-Agent used to resolve the URL.
-        user_agent = httpx.Headers(info.get("http_headers") or {}).get("user-agent")
-        if user_agent:
-            headers["User-Agent"] = user_agent
-        else:
-            headers.pop("User-Agent", None)
-        upstream_request = client.build_request("GET", url, headers=headers)
+        session_headers = httpx.Headers(info.get("http_headers") or {})
+        upstream_headers = {
+            name: session_headers[name]
+            for name in ("User-Agent", "Accept", "Accept-Language", "Referer", "Origin",
+                         "Sec-Fetch-Mode", "Sec-Fetch-Site", "Sec-Fetch-Dest")
+            if name in session_headers
+        }
+        upstream_headers.update(headers)
+        upstream_request = client.build_request("GET", url, headers=upstream_headers)
         try:
             upstream = await client.send(upstream_request, stream=True, follow_redirects=False)
         except httpx.TimeoutException as exc:
+            logger.warning("Audio CDN timeout for %s (attempt %s)", video_id, attempt + 1)
             if attempt:
                 raise HTTPException(status_code=502, detail="Audio upstream timed out") from exc
-        except httpx.RequestError as exc:
+        except httpx.HTTPError as exc:
+            logger.warning("Audio CDN connection failed for %s: %s", video_id, type(exc).__name__)
             raise HTTPException(status_code=502, detail="Audio upstream unavailable") from exc
         else:
-            if upstream.status_code not in (403, 404) or attempt:
+            if upstream.status_code not in (403, 404, 410) or attempt:
                 break
+            logger.info("Refreshing audio URL for %s after CDN HTTP %s", video_id, upstream.status_code)
             await upstream.aclose()
         info = await _resolve_stream_for_proxy(client, video_id, quality, rejected_url=url)
 
     if upstream.status_code not in (200, 206, 416):
+        logger.warning("Audio CDN rejected %s with HTTP %s", video_id, upstream.status_code)
         await upstream.aclose()
         raise HTTPException(status_code=502, detail="Audio upstream rejected the request")
 

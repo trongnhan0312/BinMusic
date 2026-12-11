@@ -81,6 +81,20 @@ import { AudioQuality, AudioQualityMode, RepeatMode, Track } from '../types/musi
 import { getAdPlaybackUrl, preloadAudioAds } from '../utils/adPreloader';
 import { getThumbnailFallback } from '../utils/time';
 import { AudioBlobCache } from '../utils/audioPrefetchCache';
+import {
+  MediaSkipAction,
+  PlaybackSource,
+  reportPlaybackLog,
+} from '../utils/playbackTelemetry';
+
+type MediaSkipTiming = { action: MediaSkipAction; hidden: boolean; startedAt: number };
+type PlaybackLoadTiming = {
+  requestId: number;
+  startedAt: number;
+  source: PlaybackSource;
+  videoId: string;
+  skip: MediaSkipTiming | null;
+};
 
 interface PlayerProgressValue {
   currentTime: number;
@@ -817,6 +831,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const reportAudioFailureRef = useRef<() => void>(() => {});
   const failedAttemptRef = useRef(-1);
   const streamQualityRef = useRef<AudioQuality | 'standard'>('high');
+  const pendingMediaSkipRef = useRef<MediaSkipTiming | null>(null);
+  const playbackLoadTimingRef = useRef<PlaybackLoadTiming | null>(null);
   const historyRef = useRef<number[]>([]);
   const radioAbortRef = useRef<AbortController | null>(null);
   const activeStreamAbortRef = useRef<AbortController | null>(null);
@@ -978,29 +994,37 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const bindMediaSessionHandlers = useCallback(() => {
     const adLocked = isPlayingAdRef.current;
+    const withSkipTiming = (action: MediaSkipAction, skip: () => void) => () => {
+      const startedAt = performance.now();
+      const hidden = document.hidden;
+      const requestId = playRequestIdRef.current;
+      const active = playbackLoadTimingRef.current;
+      pendingMediaSkipRef.current = { action, hidden, startedAt };
+      skip();
+      if (playRequestIdRef.current === requestId) {
+        pendingMediaSkipRef.current = null;
+        reportPlaybackLog({ event: 'media_skip', action, hidden, outcome: 'unavailable' });
+      } else if (active?.skip) {
+        reportPlaybackLog({
+          event: 'media_skip', action: active.skip.action, hidden: active.skip.hidden,
+          source: active.source, video_id: active.videoId, outcome: 'superseded',
+          elapsed_ms: Math.round(startedAt - active.skip.startedAt),
+        });
+      }
+    };
     registerPlaybackMediaSessionActions([
       [
         'play',
         () => {
-          // Zero-Await synchronous resume in the same CarPlay / Bluetooth AVRCP 'play' tick!
           setBrowserAudioSessionType('playback');
           void webAudioEngine.resumeContext({ force: true });
           mediaActionsRef.current.resume(true);
         },
       ],
       ['pause', () => mediaActionsRef.current.pause()],
-      ['previoustrack', adLocked ? null : () => mediaActionsRef.current.previousTrack(true)],
-      ['nexttrack', adLocked ? null : () => mediaActionsRef.current.nextTrack(true, true)],
-      [
-        'seekto',
-        adLocked
-          ? null
-          : (details) => {
-              if (typeof details.seekTime === 'number') {
-                mediaActionsRef.current.seek(details.seekTime);
-              }
-            },
-      ],
+      ['previoustrack', adLocked ? null : withSkipTiming('previoustrack', () => mediaActionsRef.current.previousTrack(true))],
+      ['nexttrack', adLocked ? null : withSkipTiming('nexttrack', () => mediaActionsRef.current.nextTrack(true, true))],
+      ['seekto', null],
     ]);
   }, []);
 
@@ -1372,7 +1396,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       syncMediaSessionPlaybackState(true);
       syncMediaSessionPosition(resumeSeconds, track.duration || authoritativeDurationRef.current, rateRef.current);
 
-      const startAudioSrc = (src: string, mode: 'offline' | 'proxy') => {
+      const startAudioSrc = (
+        src: string, mode: 'offline' | 'proxy', source: PlaybackSource = mode === 'proxy' ? 'network_stream' : 'offline'
+      ) => {
         const isOfflineLocal = mode === 'offline';
         if (!audio || playRequestIdRef.current !== reqId) {
           if (isOfflineLocal) URL.revokeObjectURL(src);
@@ -1411,6 +1437,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           applyDeckGain('active', 1.0);
         }
         audio.preload = 'auto';
+        playbackLoadTimingRef.current = {
+          requestId: reqId,
+          startedAt: performance.now(),
+          source,
+          videoId: track.videoID,
+          skip: pendingMediaSkipRef.current ?? (retryQuality ? playbackLoadTimingRef.current?.skip ?? null : null),
+        };
+        pendingMediaSkipRef.current = null;
         audio.src = src;
         audio.playbackRate = rateRef.current;
         if (webAudioReady) {
@@ -1465,6 +1499,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             webAudioEngine.setSwitchingTrack(false);
             // iOS Safari autoplay policy rejection -> immediately release loading spinner and wait for user tap
             if (err?.name === 'NotAllowedError') {
+              const timing = playbackLoadTimingRef.current;
+              if (timing?.requestId === reqId && timing.skip) {
+                reportPlaybackLog({
+                  event: 'media_skip', action: timing.skip.action, hidden: timing.skip.hidden,
+                  source: timing.source, video_id: timing.videoId, outcome: 'failed',
+                  elapsed_ms: Math.round(performance.now() - timing.skip.startedAt),
+                });
+                playbackLoadTimingRef.current = null;
+              }
               shouldPlayRef.current = false;
               isBufferingRef.current = false;
               setIsBuffering(false);
@@ -1524,7 +1567,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
         const cachedAudio = forceCacheBust ? undefined : audioBlobCache.get(streamUrl);
         if (cachedAudio) {
-          startAudioSrc(cachedAudio, 'offline');
+          startAudioSrc(cachedAudio, 'offline', 'blob_cache');
         } else if ((userSkipped || fromMediaSession) && navigator.onLine) {
           startProxy();
         } else if (!forceCacheBust && hasOfflineTrackSync(track.videoID)) {
@@ -2489,10 +2532,25 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (!track) return;
 
       failedAttemptRef.current = requestId;
+      const timing = playbackLoadTimingRef.current;
+      if (timing?.requestId === requestId) {
+        reportPlaybackLog({
+          event: 'stream_error', hidden: document.hidden, source: timing.source,
+          video_id: timing.videoId, elapsed_ms: Math.round(performance.now() - timing.startedAt),
+        });
+      }
       clearStallAndRetryTimers();
       audioPrefetchAbortRef.current?.abort();
       const resumeAt = savedTimeRef.current || (Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
       if (!errorGuardRef.current.registerRetry()) {
+        if (timing?.skip) {
+          reportPlaybackLog({
+            event: 'media_skip', action: timing.skip.action, hidden: timing.skip.hidden,
+            source: timing.source, video_id: timing.videoId, outcome: 'failed',
+            elapsed_ms: Math.round(performance.now() - timing.skip.startedAt),
+          });
+        }
+        playbackLoadTimingRef.current = null;
         const message = formatAudioErrorMessage(track.title ?? 'Bài hát', audio.error);
         const list = queueRef.current;
         const nextIndex = list.findIndex((item, index) => index > idx && item.videoID !== track.videoID);
@@ -3087,6 +3145,25 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const onPlaying = () => {
       if (failedAttemptRef.current === playRequestIdRef.current) return;
       if (audioRef.current !== audio) return;
+      const timing = playbackLoadTimingRef.current;
+      if (timing?.requestId === playRequestIdRef.current && !isPlayingAdRef.current) {
+        playbackLoadTimingRef.current = null;
+        const now = performance.now();
+        const elapsedMs = Math.round(now - timing.startedAt);
+        if (elapsedMs > 1200) {
+          reportPlaybackLog({
+            event: 'slow_load', hidden: document.hidden, source: timing.source,
+            video_id: timing.videoId, elapsed_ms: elapsedMs, outcome: 'playing',
+          });
+        }
+        if (timing.skip) {
+          reportPlaybackLog({
+            event: 'media_skip', action: timing.skip.action, hidden: timing.skip.hidden,
+            source: timing.source, video_id: timing.videoId, outcome: 'playing',
+            elapsed_ms: Math.round(now - timing.skip.startedAt),
+          });
+        }
+      }
       isSwitchingTrackRef.current = false;
       webAudioEngine.setSwitchingTrack(false);
       clearStallAndRetryTimers();
@@ -3590,8 +3667,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       .filter((track) => !track.needsResolve && /^[A-Za-z0-9_-]{11}$/.test(track.videoID))
       .map((track) => track.videoID))];
     void prefetchBatchDirectStreams(upcoming, audioQuality, signal);
-    void Promise.allSettled(upcoming.map((id, index) =>
-      audioBlobCache.prefetch(getAudioPlaybackUrl(id, { quality: audioQuality }), index < 2, signal)
+    void Promise.allSettled(upcoming.slice(0, 4).map((id, index) =>
+      audioBlobCache.prefetch(getAudioPlaybackUrl(id, { quality: audioQuality }), index < 2, signal, id)
     ));
     extendAutoplayIfNeeded(queue, currentIndex);
     return () => controller.abort();
