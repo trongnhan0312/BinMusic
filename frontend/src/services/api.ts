@@ -249,6 +249,21 @@ export function getAudioStreamProxyUrl(
   return `${base}/stream/${encodeURIComponent(videoID)}${query ? `?${query}` : ''}`;
 }
 
+export function getAudioPlaybackUrl(
+  videoID: string,
+  options?: { cacheBust?: number; quality?: AudioQuality }
+): string {
+  const base = getApiBaseUrl();
+  const params = new URLSearchParams();
+  const quality = options?.quality ?? readActiveAudioQuality();
+  params.set('quality', quality);
+  const passcode = getStoredPasscode();
+  if (passcode) params.set('passcode', passcode);
+  if (options?.cacheBust) params.set('_cb', String(options.cacheBust));
+  const query = params.toString();
+  return `${base}/stream/audio/${encodeURIComponent(videoID)}${query ? `?${query}` : ''}`;
+}
+
 export function getAudioCorsProxyUrl(
   videoID: string,
   options?: { retry?: boolean; cacheBust?: number; quality?: AudioQuality }
@@ -480,7 +495,7 @@ export async function prefetchAudioInfo(
 }
 
 /**
- * Batch-prefetches up to 5 upcoming tracks via POST /api/stream/prefetch-batch and stores
+ * Batch-prefetches up to 6 upcoming tracks via POST /api/stream/prefetch-batch and stores
  * their resolved direct URLs + cors_ok flags in both RAM and localStorage for instant 0ms skips.
  */
 export async function prefetchBatchDirectStreams(
@@ -492,9 +507,8 @@ export async function prefetchBatchDirectStreams(
   const uncached: string[] = [];
   for (const id of videoIDs) {
     if (!id || uncached.includes(id)) continue;
-    if (getCachedDirectAudioInfo(id, quality)) continue;
     uncached.push(id);
-    if (uncached.length >= 5) break;
+    if (uncached.length >= 6) break;
   }
   if (!uncached.length) return {};
 

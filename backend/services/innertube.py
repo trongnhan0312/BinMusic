@@ -320,6 +320,7 @@ async def resolve_via_innertube(
         for profile in _INNERTUBE_PROFILES
     ]
     pending = set(tasks)
+    fallback = None
     try:
         while pending:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
@@ -329,10 +330,12 @@ async def resolve_via_innertube(
                 except Exception:
                     result = None
                 if result is not None:
-                    for p in pending:
-                        p.cancel()
-                    return result
+                    if result["content_type"] == "audio/mp4":
+                        return result
+                    fallback = result
     finally:
-        for p in pending:
-            p.cancel()
-    return None
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    return fallback

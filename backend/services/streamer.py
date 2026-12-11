@@ -18,7 +18,6 @@ import yt_dlp
 try:
     from backend.services.cache_store import SingleFlight, TTLCache, persistent_cache
     from backend.services.innertube import (
-        check_stream_cors_ok,
         get_visitor_data as innertube_get_visitor_data,
         resolve_via_innertube,
         set_innertube_http_client,
@@ -26,7 +25,6 @@ try:
 except ImportError:
     from services.cache_store import SingleFlight, TTLCache, persistent_cache
     from services.innertube import (
-        check_stream_cors_ok,
         get_visitor_data as innertube_get_visitor_data,
         resolve_via_innertube,
         set_innertube_http_client,
@@ -302,8 +300,7 @@ def _compute_cache_expiry(stream_url: str) -> float:
     if "expire" in qs and qs["expire"]:
         try:
             url_exp = float(qs["expire"][0]) - 120
-            if url_exp > now:
-                expiry = min(expiry, url_exp)
+            expiry = min(expiry, url_exp)
         except ValueError:
             pass
     return expiry
@@ -312,7 +309,7 @@ def _compute_cache_expiry(stream_url: str) -> float:
 def _store_cache(video_id: str, payload: dict, quality: str = "high") -> None:
     key = make_cache_key(video_id, quality)
     expiry = _compute_cache_expiry(payload["stream_url"])
-    ttl_seconds = max(60.0, expiry - time.time())
+    ttl_seconds = max(0.0, expiry - time.time())
     _stream_cache.set(key, payload, ttl_seconds)
     persistent_cache.set_stream_cache(
         cache_key=key,
@@ -657,55 +654,51 @@ async def resolve_audio_info_async(
     force_refresh: bool = False,
     http_client: Optional[httpx.AsyncClient] = None,
     quality: str = "high",
+    rejected_url: Optional[str] = None,
 ) -> dict:
-    """Non-blocking, deduplicated audio stream resolver (InnerTube fast-path -> yt-dlp fallback)."""
+    """Resolve once per video and quality, including concurrent expired-URL retries."""
     q = normalize_quality(quality)
     cache_key = make_cache_key(video_id, q)
-    now = time.time()
-    if not force_refresh:
-        cached = _stream_cache.get(cache_key)
-        if cached is not None and cached.get("stream_url"):
-            return {**cached, "cached": True}
 
-        # L2 persistent SQLite stream_cache (survives server restarts & git push updates)
-        sqlite_hit = await asyncio.to_thread(persistent_cache.get_stream_cache, cache_key)
-        if sqlite_hit is not None:
-            sqlite_payload, sqlite_exp = sqlite_hit
-            if sqlite_exp > now and sqlite_payload.get("stream_url"):
-                _stream_cache.set(cache_key, sqlite_payload, max(60.0, sqlite_exp - now))
-                return {**sqlite_payload, "cached": True}
+    def usable(payload: Optional[dict]) -> bool:
+        return bool(payload and payload.get("stream_url") and payload["stream_url"] != rejected_url)
 
-    if force_refresh:
-        _stream_cache.delete(cache_key)
-        await asyncio.to_thread(persistent_cache.delete_stream_cache, cache_key)
+    cached = _stream_cache.get(cache_key)
+    if not force_refresh and usable(cached):
+        return {**cached, "cached": True}
 
     async def _do_resolve() -> dict:
-        # Priority 1: Fast InnerTube direct extractor (~150-350ms, 3.5s timeout, itag=140 AAC priority)
-        payload = (
-            None
-            if force_refresh
-            else await resolve_via_innertube(video_id, http_client=http_client, quality=q)
-        )
-        if payload is not None:
-            _store_cache(video_id, payload, quality=q)
-            return payload
+        cached = _stream_cache.get(cache_key)
+        if not force_refresh and usable(cached):
+            return {**cached, "cached": True}
 
-        # Priority 2: Blocking yt-dlp run off the event loop via thread pool (hard 18s ceiling)
+        if not force_refresh and rejected_url is None:
+            sqlite_hit = await asyncio.to_thread(persistent_cache.get_stream_cache, cache_key)
+            if sqlite_hit is not None:
+                payload, expiry = sqlite_hit
+                ttl = expiry - time.time()
+                if ttl > 0 and usable(payload):
+                    _stream_cache.set(cache_key, payload, ttl)
+                    return {**payload, "cached": True}
+        else:
+            _stream_cache.delete(cache_key)
+            _head_cache.pop(cache_key, None)
+            await asyncio.to_thread(persistent_cache.delete_stream_cache, cache_key)
+
+        if not force_refresh:
+            payload = await resolve_via_innertube(video_id, http_client=http_client, quality=q)
+            if usable(payload):
+                await asyncio.to_thread(_store_cache, video_id, payload, q)
+                return payload
+
         async with _ytdlp_semaphore:
-            payload = await asyncio.wait_for(asyncio.to_thread(_resolve_blocking, video_id, q), timeout=18.0)
+            return await asyncio.wait_for(asyncio.to_thread(_resolve_blocking, video_id, q), timeout=18.0)
 
-        if payload is not None and "cors_ok" not in payload:
-            payload["cors_ok"] = await check_stream_cors_ok(
-                str(payload.get("stream_url") or ""),
-                client=http_client or _get_fallback_http_client(),
-            )
-            _store_cache(video_id, payload, quality=q)
-        return payload
-
-    if force_refresh:
-        return await _do_resolve()
-
-    return await _stream_singleflight.do(cache_key, _do_resolve)
+    result = await _stream_singleflight.do(cache_key, _do_resolve)
+    if rejected_url is not None and result.get("stream_url") == rejected_url:
+        # An ordinary cache read may already have been in flight when the 403 arrived.
+        result = await _stream_singleflight.do(cache_key, _do_resolve)
+    return result
 
 
 def resolve_audio_info(video_id: str, force_refresh: bool = False, quality: str = "high") -> dict:

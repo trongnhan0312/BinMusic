@@ -11,7 +11,7 @@ export const AUDIO_QUALITY_MODE_KEY = 'binmusic_audio_quality_mode';
 export const PLAYBACK_STATE_KEY = 'binmusic_last_playback_state';
 export const PRE_RESOLVED_STREAMS_KEY = 'binmusic_preresolved_streams_v1';
 
-export const SKIP_DEBOUNCE_MS = 180;
+export const SKIP_DEBOUNCE_MS = 150;
 export const AUTO_DOWNGRADE_STALL_MS = 3500;
 export const STALL_RECOVERY_DELAY_MS = 5000;
 export const PERSIST_INTERVAL_MS = 3000;
@@ -1806,6 +1806,26 @@ export class AudioErrorGuard {
   }
 }
 
+export function prepareNextDeck(
+  deck: HTMLAudioElement,
+  src: string,
+  useCors: boolean,
+  onMetadata: () => void,
+  signal: AbortSignal
+): void {
+  deck.pause();
+  deck.muted = true;
+  deck.preload = 'auto';
+  if (useCors) {
+    deck.crossOrigin = 'anonymous';
+  } else {
+    deck.removeAttribute('crossorigin');
+  }
+  deck.addEventListener('loadedmetadata', onMetadata, { once: true, signal });
+  deck.src = src;
+  deck.load();
+}
+
 export function prefetchUpcomingQueueTracks(
   queue: Track[],
   activeIndex: number,
@@ -1813,7 +1833,7 @@ export function prefetchUpcomingQueueTracks(
   signal?: AbortSignal
 ): void {
   const upcomingIds: string[] = [];
-  for (let offset = 1; offset <= 4; offset++) {
+  for (let offset = 1; offset <= 5; offset++) {
     const idx = activeIndex + offset;
     const item = queue[idx];
     if (

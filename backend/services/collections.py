@@ -45,13 +45,14 @@ _MIXED_CHART_RE = re.compile(
 )
 
 
-def _get_client() -> httpx.AsyncClient:
+def set_collections_http_client(client: Optional[httpx.AsyncClient]) -> None:
     global _http_client
-    if _http_client is None or _http_client.is_closed:
-        _http_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(8.0, connect=4.0),
-            limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
-        )
+    _http_client = client
+
+
+def _get_client() -> httpx.AsyncClient:
+    if _http_client is None:
+        raise RuntimeError("HTTP pool is not initialized")
     return _http_client
 
 

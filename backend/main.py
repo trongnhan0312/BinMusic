@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import mimetypes
 import os
@@ -11,6 +12,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Deque, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 import httpx
 from dotenv import load_dotenv
@@ -20,6 +22,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 _ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(_ROOT_DIR / "backend" / ".env")
@@ -58,6 +61,7 @@ try:
     from backend.services.collections import (
         fetch_featured_collection_detail,
         fetch_featured_collections,
+        set_collections_http_client,
     )
     from backend.youtube_service import (
         clear_all_caches as clear_youtube_caches,
@@ -114,6 +118,7 @@ except ImportError:
     from services.collections import (
         fetch_featured_collection_detail,
         fetch_featured_collections,
+        set_collections_http_client,
     )
     from youtube_service import (
         clear_all_caches as clear_youtube_caches,
@@ -294,18 +299,19 @@ async def lifespan(application: FastAPI):
     licensing_store.init_db()
     http_client = httpx.AsyncClient(
         http2=True,
-        timeout=httpx.Timeout(connect=5.0, read=60.0, write=30.0, pool=10.0),
+        timeout=httpx.Timeout(4.0, connect=2.0),
         follow_redirects=True,
         limits=httpx.Limits(
             max_keepalive_connections=30,
-            max_connections=100,
+            max_connections=60,
             keepalive_expiry=60.0,
         ),
     )
     application.state.http_client = http_client
     set_shared_http_client(http_client)
     set_yt_shared_http_client(http_client)
-    asyncio.create_task(warm_innertube_visitor_data(http_client))
+    set_collections_http_client(http_client)
+    warmup_task = asyncio.create_task(warm_innertube_visitor_data(http_client))
 
     async def _periodic_activity_flush() -> None:
         while True:
@@ -333,9 +339,9 @@ async def lifespan(application: FastAPI):
     try:
         yield
     finally:
-        flush_task.cancel()
-        cleanup_task.cancel()
-        for t in (flush_task, cleanup_task):
+        for task in (warmup_task, flush_task, cleanup_task):
+            task.cancel()
+        for t in (warmup_task, flush_task, cleanup_task):
             try:
                 await t
             except asyncio.CancelledError:
@@ -346,6 +352,7 @@ async def lifespan(application: FastAPI):
             pass
         set_shared_http_client(None)
         set_yt_shared_http_client(None)
+        set_collections_http_client(None)
         await http_client.aclose()
 
 
@@ -913,13 +920,13 @@ async def prefetch_stream_urls_batch(request: Request, payload: PrefetchPayload)
 @protected_router.post("/stream/prefetch-batch")
 async def prefetch_stream_batch(request: Request, payload: PrefetchPayload) -> dict:
     """
-    Concurrently resolves up to 5 upcoming video_ids via asyncio.gather + SingleFlight
+    Concurrently resolves up to 6 upcoming video_ids via asyncio.gather + SingleFlight
     (skipping already-cached entries in RAM TTLCache / SQLite stream_cache) and returns
     a map { video_id: { url, stream_url, duration, cors_ok, ... } } for 0ms lock-screen skips.
     """
     raw_list = payload.video_ids or payload.videoIDs
     valid_ids: List[str] = []
-    for raw in raw_list[:5]:
+    for raw in raw_list[:6]:
         vid = validate_video_id(raw)
         if vid and vid not in valid_ids:
             valid_ids.append(vid)
@@ -1752,6 +1759,82 @@ async def _proxy_stream_response(
         headers=response_headers,
         media_type=final_ct,
     )
+
+
+@protected_router.api_route("/stream/audio/{video_id}", methods=["GET", "HEAD"])
+async def stream_audio(
+    request: Request, video_id: str, quality: str = "high"
+) -> Response:
+    video_id = validate_video_id(video_id)
+    if not video_id:
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+
+    client: httpx.AsyncClient = request.app.state.http_client
+    info = await _resolve_stream_for_proxy(client, video_id, quality)
+    headers = {"Accept-Encoding": "identity"}
+    if range_header := request.headers.get("range"):
+        headers["Range"] = range_header
+
+    for attempt in range(2):
+        url = info["stream_url"]
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        if parsed.scheme != "https" or not (host == "googlevideo.com" or host.endswith(".googlevideo.com")):
+            raise HTTPException(status_code=502, detail="Unexpected audio source")
+        upstream_request = client.build_request("GET", url, headers=headers)
+        try:
+            upstream = await client.send(upstream_request, stream=True, follow_redirects=False)
+        except httpx.RequestError as exc:
+            raise HTTPException(status_code=502, detail="Audio upstream unavailable") from exc
+        if upstream.status_code != 403 or attempt:
+            break
+        await upstream.aclose()
+        info = await _resolve_stream_for_proxy(client, video_id, quality, rejected_url=url)
+
+    if upstream.status_code not in (200, 206, 416):
+        await upstream.aclose()
+        raise HTTPException(status_code=502, detail="Audio upstream rejected the request")
+
+    response_headers = {
+        name: upstream.headers[name]
+        for name in ("Content-Range", "Content-Length", "Content-Type")
+        if name in upstream.headers
+    }
+    response_headers.update({
+        "Accept-Ranges": "bytes",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "Accept-Ranges, Content-Range, Content-Length",
+        "Cache-Control": "private, no-store",
+    })
+    if request.method == "HEAD":
+        await upstream.aclose()
+        return Response(status_code=upstream.status_code, headers=response_headers)
+
+    async def chunks():
+        try:
+            async for chunk in upstream.aiter_raw(chunk_size=64 * 1024):
+                yield chunk
+        finally:
+            await upstream.aclose()
+
+    return StreamingResponse(
+        chunks(),
+        status_code=upstream.status_code,
+        headers=response_headers,
+        background=BackgroundTask(upstream.aclose),
+    )
+
+
+async def _resolve_stream_for_proxy(
+    client: httpx.AsyncClient, video_id: str, quality: str, rejected_url: Optional[str] = None
+) -> dict:
+    try:
+        return await resolve_audio_info_async(
+            video_id, http_client=client, quality=quality, rejected_url=rejected_url
+        )
+    except Exception as exc:
+        logger.warning("Audio resolution failed for %s: %s", video_id, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Cannot resolve audio stream") from exc
 
 
 @protected_router.api_route("/stream", methods=["GET", "HEAD"])

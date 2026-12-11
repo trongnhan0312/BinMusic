@@ -76,21 +76,17 @@ class SingleFlight:
         if existing is not None and not existing.done():
             return await asyncio.shield(existing)
 
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future = loop.create_future()
-        self._in_flight[key] = future
-        try:
-            result = await coro_factory()
-            if not future.done():
-                future.set_result(result)
-            return result
-        except Exception as exc:
-            if not future.done():
-                future.set_exception(exc)
-            raise
-        finally:
-            if self._in_flight.get(key) is future:
+        task = asyncio.create_task(coro_factory())
+        self._in_flight[key] = task
+
+        def clear_finished(finished: asyncio.Task) -> None:
+            if self._in_flight.get(key) is finished:
                 self._in_flight.pop(key, None)
+            if not finished.cancelled():
+                finished.exception()
+
+        task.add_done_callback(clear_finished)
+        return await asyncio.shield(task)
 
 
 class PersistentSQLiteCache:
