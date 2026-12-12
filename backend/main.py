@@ -19,6 +19,7 @@ from typing import Deque, Dict, List, Literal, Optional, Tuple
 from urllib.parse import urlsplit
 
 import httpx
+from anyio import CancelScope
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -1837,23 +1838,21 @@ async def record_client_playback_log(request: Request) -> Response:
     return Response(status_code=204)
 
 
-@protected_router.api_route("/stream/audio/{video_id}", methods=["GET", "HEAD"])
-async def stream_audio(
-    request: Request, video_id: str, quality: str = "high"
-) -> Response:
-    video_id = validate_video_id(video_id)
-    if not video_id:
-        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+async def _close_audio_cdn(response: httpx.Response) -> None:
+    # A skipped song cancels StreamingResponse's task, including awaits in finally.
+    with CancelScope(shield=True):
+        await response.aclose()
 
-    client: httpx.AsyncClient = request.app.state.http_client
-    info = await _resolve_stream_for_proxy(client, video_id, quality)
-    headers = {"Accept-Encoding": "identity"}
-    range_header = request.headers.get("range")
-    if range_header:
-        headers["Range"] = range_header
-        if if_range := request.headers.get("if-range"):
-            headers["If-Range"] = if_range
 
+def _audio_response_cache(request: Request, status: int = 200) -> str:
+    if get_configured_passcode() or "passcode" in request.query_params or status == 416:
+        return "private, no-store, no-transform"
+    return "public, max-age=3600, no-transform"
+
+
+async def _open_audio_cdn(
+    client: httpx.AsyncClient, video_id: str, quality: str, info: dict, headers: dict,
+) -> Tuple[httpx.Response, dict]:
     for attempt in range(2):
         url = info["stream_url"]
         parsed = urlsplit(url)
@@ -1882,14 +1881,144 @@ async def stream_audio(
             if upstream.status_code not in (403, 404, 410) or attempt:
                 break
             logger.info("Refreshing audio URL for %s after CDN HTTP %s", video_id, upstream.status_code)
-            await upstream.aclose()
+            await _close_audio_cdn(upstream)
         info = await _resolve_stream_for_proxy(client, video_id, quality, rejected_url=url)
 
     if upstream.status_code not in (200, 206, 416):
         logger.warning("Audio CDN rejected %s with HTTP %s", video_id, upstream.status_code)
-        await upstream.aclose()
+        await _close_audio_cdn(upstream)
         raise HTTPException(status_code=502, detail="Audio upstream rejected the request")
 
+    return upstream, info
+
+
+_CDN_BYTE_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
+
+
+async def _stream_audio_ranges(
+    request: Request, client: httpx.AsyncClient, video_id: str, quality: str,
+    info: dict, range_header: Optional[str],
+) -> Optional[Response]:
+    """Relay bounded CDN ranges as one continuous, byte-accurate media response."""
+    has_range, start, requested_end = _parse_range_header(range_header)
+    if range_header and not has_range:
+        return None  # Let the CDN handle suffix and multi-range requests.
+    size_hint = info.get("filesize")
+    first_end = start + (HEAD_CACHE_BYTES if start == 0 else LONG_STREAM_CHUNK_BYTES) - 1
+    if requested_end is not None:
+        first_end = min(first_end, requested_end)
+    if size_hint and start < size_hint:
+        first_end = min(first_end, size_hint - 1)
+    if first_end < start:
+        return None
+
+    async def open_range(offset: int, end: int, candidate: dict) -> Tuple[httpx.Response, dict]:
+        return await _open_audio_cdn(client, video_id, quality, candidate, {
+            "Range": f"bytes={offset}-{end}", "Accept-Encoding": "identity",
+        })
+
+    first, info = await open_range(start, first_end, info)
+    first_range = _CDN_BYTE_RANGE_RE.fullmatch(first.headers.get("content-range", ""))
+    if first.status_code != 206 or first_range is None:
+        await _close_audio_cdn(first)
+        return None
+    actual_start, burst_end, total = map(int, first_range.groups())
+    if actual_start != start or not start <= burst_end < total or burst_end > first_end:
+        await _close_audio_cdn(first)
+        return None
+    if total != size_hint:
+        update_cached_filesize(video_id, total, quality=quality)
+    target_end = total - 1 if requested_end is None else min(requested_end, total - 1)
+    status = 206 if has_range else 200
+    content_type = first.headers.get("content-type") or info.get("content_type") or "audio/mp4"
+    headers = _build_stream_headers(
+        make_cache_key(video_id, quality), content_type, target_end - start + 1,
+        f"bytes {start}-{target_end}/{total}" if has_range else None,
+        duration=info.get("duration") or 0,
+    )
+    # CDN validators describe its representation; do not invent a strong validator for this relay.
+    headers.pop("ETag", None)
+    headers.update({"Cache-Control": _audio_response_cache(request, status), "X-Accel-Buffering": "no"})
+    if request.method == "HEAD":
+        await _close_audio_cdn(first)
+        return Response(status_code=status, headers=headers)
+
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    validator = first.headers.get("etag")
+    async def relay():
+        cursor = start
+        upstream = first
+        current = info
+        target_burst_end = burst_end
+        recovered = False
+        while cursor <= target_end:
+            try:
+                async for chunk in upstream.aiter_bytes(chunk_size=64 * 1024):
+                    piece = chunk[:target_burst_end - cursor + 1]
+                    if piece:
+                        cursor += len(piece)
+                        yield piece
+                    if cursor > target_burst_end:
+                        break
+            except httpx.HTTPError as exc:
+                logger.debug("Interrupted long audio %s at byte %s: %s", video_id, cursor, type(exc).__name__)
+            finally:
+                await _close_audio_cdn(upstream)
+
+            if cursor > target_end:
+                break
+            if cursor <= target_burst_end:
+                if recovered:
+                    logger.warning("Long audio %s could not resume at byte %s", video_id, cursor)
+                    break
+                recovered = True
+            else:
+                target_burst_end = min(cursor + LONG_STREAM_CHUNK_BYTES - 1, target_end)
+                recovered = False
+
+            try:
+                upstream, current = await open_range(cursor, target_burst_end, current)
+            except HTTPException:
+                logger.warning("Long audio %s could not open the range at byte %s", video_id, cursor)
+                break
+            actual_range = _CDN_BYTE_RANGE_RE.fullmatch(upstream.headers.get("content-range", ""))
+            next_media_type = upstream.headers.get("content-type", media_type).split(";", 1)[0].strip().lower()
+            if (
+                upstream.status_code != 206 or not actual_range
+                or tuple(map(int, actual_range.groups())) != (cursor, target_burst_end, total)
+                or next_media_type != media_type
+                or (validator and upstream.headers.get("etag", validator) != validator)
+            ):
+                await _close_audio_cdn(upstream)
+                logger.warning("Long audio %s returned a mismatched range at byte %s", video_id, cursor)
+                break
+
+    return StreamingResponse(relay(), status_code=status, headers=headers, background=BackgroundTask(_close_audio_cdn, first))
+
+
+@protected_router.api_route("/stream/audio/{video_id}", methods=["GET", "HEAD"])
+async def stream_audio(
+    request: Request, video_id: str, quality: str = "high"
+) -> Response:
+    video_id = validate_video_id(video_id)
+    if not video_id:
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+
+    client: httpx.AsyncClient = request.app.state.http_client
+    info = await _resolve_stream_for_proxy(client, video_id, quality)
+    headers = {"Accept-Encoding": "identity"}
+    range_header = request.headers.get("range")
+    if range_header:
+        headers["Range"] = range_header
+        if if_range := request.headers.get("if-range"):
+            headers["If-Range"] = if_range
+
+    if "If-Range" not in headers and is_long_track(info.get("filesize"), info.get("duration") or 0):
+        segmented = await _stream_audio_ranges(request, client, video_id, quality, info, range_header)
+        if segmented is not None:
+            return segmented
+
+    upstream, info = await _open_audio_cdn(client, video_id, quality, info, headers)
     response_headers = {
         name: upstream.headers[name]
         for name in ("Content-Range", "Content-Length", "Content-Type", "ETag", "Last-Modified")
@@ -1912,7 +2041,7 @@ async def stream_audio(
         if valid:
             end = total - 1 if end is None else min(end, total - 1)
             if start > end:
-                await upstream.aclose()
+                await _close_audio_cdn(upstream)
                 return Response(status_code=416, headers={
                     "Accept-Ranges": "bytes",
                     "Content-Range": f"bytes */{total}",
@@ -1924,18 +2053,15 @@ async def stream_audio(
             response_headers["Content-Range"] = f"bytes {start}-{end}/{total}"
             response_headers["Content-Length"] = str(remaining)
 
-    cache_control = "public, max-age=3600, no-transform"
-    if get_configured_passcode() or "passcode" in request.query_params or status == 416:
-        cache_control = "private, no-store, no-transform"
     response_headers.update({
         "Accept-Ranges": "bytes",
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Expose-Headers": "Accept-Ranges, Content-Range, Content-Length",
-        "Cache-Control": cache_control,
+        "Cache-Control": _audio_response_cache(request, status),
         "X-Accel-Buffering": "no",
     })
     if request.method == "HEAD":
-        await upstream.aclose()
+        await _close_audio_cdn(upstream)
         return Response(status_code=status, headers=response_headers)
 
     async def chunks():
@@ -1960,13 +2086,13 @@ async def stream_audio(
         except asyncio.CancelledError:
             raise
         finally:
-            await upstream.aclose()
+            await _close_audio_cdn(upstream)
 
     return StreamingResponse(
         chunks(),
         status_code=status,
         headers=response_headers,
-        background=BackgroundTask(upstream.aclose),
+        background=BackgroundTask(_close_audio_cdn, upstream),
     )
 
 

@@ -886,6 +886,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, []);
 
+  const armLoadWatchdog = useCallback((audio: HTMLAudioElement, requestId: number, timeout: number) => {
+    if (stallTimerRef.current !== null) return;
+    stallTimerRef.current = window.setTimeout(() => {
+      stallTimerRef.current = null;
+      if (playRequestIdRef.current !== requestId || audioRef.current !== audio || !shouldPlayRef.current) return;
+      if (!isSwitchingTrackRef.current && !audio.paused && audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) return;
+      reportAudioFailureRef.current();
+    }, timeout);
+  }, []);
+
   const persistPlaybackSnapshot = useCallback((wasPlayingOverride?: boolean) => {
     const list = queueRef.current;
     const idx = indexRef.current;
@@ -1170,6 +1180,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       activeStreamAbortRef.current?.abort();
       activeStreamAbortRef.current = null;
       audioPrefetchAbortRef.current?.abort();
+      lruCacheAbortRef.current?.abort();
+      if (lruCacheTimerRef.current !== null) {
+        window.clearTimeout(lruCacheTimerRef.current);
+        lruCacheTimerRef.current = null;
+      }
       activeSponsorAbortRef.current?.abort();
       activeSponsorAbortRef.current = null;
       cancelScheduledPrefetch();
@@ -1197,6 +1212,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (
         !skipAdCheck &&
         !forceCacheBust &&
+        !userSkipped &&
+        !fromMediaSession &&
         resumeSeconds <= 0 &&
         isFreePlanRef.current &&
         !isPlayingAdRef.current &&
@@ -1454,6 +1471,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         pendingMediaSkipRef.current = null;
         audio.src = src;
         audio.playbackRate = rateRef.current;
+        // Some background WebKit loads emit neither "waiting" nor "error".
+        armLoadWatchdog(audio, reqId, track.duration > 900 ? 22_000 : 15_000);
         if (webAudioReady) {
           void webAudioEngine.resumeContext({ force: true });
         }
@@ -1501,7 +1520,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           })
           .catch((err) => {
             if (playRequestIdRef.current !== reqId) return;
-            if (err?.name === 'AbortError') return;
+            if (err?.name === 'AbortError' && !shouldPlayRef.current) return;
             isSwitchingTrackRef.current = false;
             webAudioEngine.setSwitchingTrack(false);
             // iOS Safari autoplay policy rejection -> immediately release loading spinner and wait for user tap
@@ -1683,7 +1702,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       };
 
       const voiceCooldownMs = getVoiceCooldownRemainingMs();
-      const effectiveDelayMs = fromMediaSession || userSkipped ? 0 : Math.max(debounceMs, voiceCooldownMs);
+      const effectiveDelayMs = fromMediaSession || userSkipped || document.hidden ? 0 : Math.max(debounceMs, voiceCooldownMs);
       if (effectiveDelayMs > 0) {
         skipDebounceTimerRef.current = window.setTimeout(() => {
           skipDebounceTimerRef.current = null;
@@ -1695,6 +1714,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     },
     [
       applyDeckGain,
+      armLoadWatchdog,
       audioBlobCache,
       bindMediaSessionHandlers,
       stopAndResetNextDeck,
@@ -2250,7 +2270,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const nextIdx = (indexRef.current ?? -1) + 1;
       if (nextIdx < list.length) {
         playTrackAt(nextIdx, undefined, false, 0, 0, false, userInitiated, fromMediaSession);
-      } else if (repeatRef.current === 'all' || fromMediaSession) {
+      } else if (repeatRef.current === 'all' || userInitiated) {
         playTrackAt(0, undefined, false, 0, 0, false, userInitiated, fromMediaSession);
       } else {
         // Always auto-append similar tracks when reaching end of queue
@@ -2278,8 +2298,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               queueRef.current = updated;
               setQueue(updated);
               playTrackAt(startAt, updated, false, 0, 0, false, userInitiated, fromMediaSession);
-            } else if (userInitiated) {
-              playTrackAt(0, undefined, false, 0, 0, false, true, fromMediaSession);
             } else {
               setIsLoading(false);
               pause();
@@ -2288,13 +2306,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           })
           .catch(() => {
             if (radioController.signal.aborted) return;
-            if (userInitiated) {
-              playTrackAt(0, undefined, false, 0, 0, false, true, fromMediaSession);
-            } else {
-              setIsLoading(false);
-              pause();
-              seek(0);
-            }
+            setIsLoading(false);
+            pause();
+            seek(0);
           })
           .finally(() => {
             if (!radioController.signal.aborted) {
@@ -2578,17 +2592,19 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       isSwitchingTrackRef.current = true;
       webAudioEngine.setSwitchingTrack(true);
-      audio.pause();
       isBufferingRef.current = true;
       setIsBuffering(true);
       setIsLoading(true);
       syncMediaSessionPosition(resumeAt, authoritativeDurationRef.current, 0);
       const quality = streamQualityRef.current === 'saver' ? 'standard' : streamQualityRef.current;
-      retryTimerRef.current = window.setTimeout(() => {
+      const retry = () => {
         retryTimerRef.current = null;
         if (!shouldPlayRef.current || playRequestIdRef.current !== requestId || indexRef.current !== idx) return;
         playTrackAt(idx, undefined, true, resumeAt, 0, true, false, false, quality);
-      }, AUDIO_RETRY_DELAY_MS);
+      };
+      // Avoid waiting on a background timer while the OS owns the playback controls.
+      if (document.hidden) retry();
+      else retryTimerRef.current = window.setTimeout(retry, AUDIO_RETRY_DELAY_MS);
     };
     reportAudioFailureRef.current = scheduleNetworkRetry;
 
@@ -2627,13 +2643,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             : 0;
       syncMediaSessionPosition(savedTimeRef.current, effDur, 0);
 
-      if (shouldPlayRef.current && stallTimerRef.current === null && retryTimerRef.current === null) {
-        stallTimerRef.current = window.setTimeout(() => {
-          stallTimerRef.current = null;
-          if (isBufferingRef.current && shouldPlayRef.current) {
-            scheduleNetworkRetry();
-          }
-        }, STALL_RECOVERY_DELAY_MS);
+      if (shouldPlayRef.current && retryTimerRef.current === null) {
+        armLoadWatchdog(audio, playRequestIdRef.current, STALL_RECOVERY_DELAY_MS);
       }
     };
 
@@ -3227,6 +3238,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const playingTrack = queueRef.current[idx];
         if (
           playingTrack?.videoID &&
+          playingTrack.duration <= 900 &&
           !isPlayingAdRef.current &&
           !activeBlobUrlRef.current &&
           !hasOfflineTrackSync(playingTrack.videoID) &&
@@ -3255,6 +3267,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       // ONLY process pause when deck === activeDeck AND !isCrossfading AND !isSwitchingTrack (and not promoting/rebinding)
       if (
         audioRef.current !== audio ||
+        !audio.paused ||
         isCrossfadingRef.current ||
         isSwitchingTrackRef.current ||
         isDeckPromotingRef.current ||
@@ -3293,8 +3306,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const onWaiting = () => enterBufferingState(false);
     const onStalled = () => enterBufferingState(true);
     const onCanPlay = () => {
-      if (failedAttemptRef.current === playRequestIdRef.current) return;
-      clearStallAndRetryTimers();
+      if (audioRef.current !== audio || failedAttemptRef.current === playRequestIdRef.current ||
+          audio.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) return;
+      if (!isSwitchingTrackRef.current) clearStallAndRetryTimers();
       isBufferingRef.current = false;
       setIsBuffering(false);
       setIsLoading(false);
@@ -3310,9 +3324,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           pendingLyricIntroRef.current = null;
         }
       }
-      if (shouldPlayRef.current && audio.paused) {
+      if (shouldPlayRef.current && audio.paused && !isSwitchingTrackRef.current) {
+        const requestId = playRequestIdRef.current;
         audio.play().catch((err) => {
-          if (err?.name === 'NotAllowedError') {
+          if (err?.name === 'NotAllowedError' && playRequestIdRef.current === requestId && audioRef.current === audio) {
             shouldPlayRef.current = false;
             isBufferingRef.current = false;
             setIsBuffering(false);
@@ -3324,7 +3339,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     };
     const onEnded = () => {
-      if (audioRef.current !== audio || skipDebounceTimerRef.current !== null) return;
+      if (audioRef.current !== audio || !audio.ended || isSwitchingTrackRef.current ||
+          skipDebounceTimerRef.current !== null) return;
       isBufferingRef.current = false;
       setIsBuffering(false);
       setIsLoading(false);
@@ -3659,6 +3675,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, [
     deckEpoch,
     applyDeckGain,
+    armLoadWatchdog,
     bindMediaSessionHandlers,
     clearSkipDebounceTimer,
     clearStallAndRetryTimers,
@@ -3684,12 +3701,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const controller = new AbortController();
     audioPrefetchAbortRef.current = controller;
     const { signal } = controller;
-    const upcoming = [...new Set(queue.slice(currentIndex + 1, currentIndex + 6)
+    const upcoming = [...new Map(queue.slice(currentIndex + 1, currentIndex + 6)
       .filter((track) => !track.needsResolve && /^[A-Za-z0-9_-]{11}$/.test(track.videoID))
-      .map((track) => track.videoID))];
-    void prefetchBatchDirectStreams(upcoming, audioQuality, signal);
-    void Promise.allSettled(upcoming.slice(0, 4).map((id, index) =>
-      audioBlobCache.prefetch(getAudioPlaybackUrl(id, { quality: audioQuality }), index < 2, signal, id)
+      .map((track) => [track.videoID, track])).values()];
+    void prefetchBatchDirectStreams(upcoming.map(track => track.videoID), audioQuality, signal);
+    void Promise.allSettled(upcoming.slice(0, 4).map((track, index) =>
+      audioBlobCache.prefetch(
+        getAudioPlaybackUrl(track.videoID, { quality: audioQuality }),
+        !document.hidden && index < 2 && track.duration > 0 && track.duration <= 900,
+        signal,
+        track.videoID,
+      )
     ));
     extendAutoplayIfNeeded(queue, currentIndex);
     return () => controller.abort();

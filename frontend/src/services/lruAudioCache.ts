@@ -128,7 +128,10 @@ export async function cacheTrackAudioInBackground(
     const resp = await fetch(url, { headers, signal });
     if (!resp.ok) return;
     const lenHdr = resp.headers.get('content-length');
-    if (lenHdr && Number(lenHdr) > MAX_LRU_FILE_BYTES) return;
+    if (lenHdr && Number(lenHdr) > MAX_LRU_FILE_BYTES) {
+      await resp.body?.cancel();
+      return;
+    }
 
     const blob = await resp.blob();
     if (signal?.aborted || !blob || blob.size === 0 || blob.size > MAX_LRU_FILE_BYTES) return;

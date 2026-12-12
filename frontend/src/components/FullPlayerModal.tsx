@@ -326,7 +326,11 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
     let pulseIntensity = 0;
     let lastShockwaveAt = 0;
     const shockwaves: Array<{ radius: number; alpha: number; lineWidth: number }> = [];
-    const BAR_COUNT = 44;
+    const BAR_COUNT = 56;
+    const directions = Array.from({ length: BAR_COUNT }, (_, i) => {
+      const angle = (i / BAR_COUNT) * Math.PI * 2 - Math.PI / 2;
+      return { x: Math.cos(angle), y: Math.sin(angle) };
+    });
     const maxArtworkPulse = 0.045;
     const smoothBars = new Float32Array(BAR_COUNT);
 
@@ -472,7 +476,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
           const maxOuterR = minDim * 0.48;
           const innerR = Math.min(minDim * 0.44, Math.max(minDim * 0.35, artworkRadius + 3 * dpr));
           const maxBarLen = maxOuterR - innerR;
-          const barWidth = Math.max(2.2, Math.min(3.4, (minDim / dpr) * 0.0088)) * dpr;
+
 
           // 1. Expanding Bass Shockwave Rings (kept strictly within canvas bounds so never clipped)
           for (let i = shockwaves.length - 1; i >= 0; i--) {
@@ -483,7 +487,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
               shockwaves.splice(i, 1);
               continue;
             }
-            const ringR = innerR * 0.94 + sw.radius * Math.max(14 * dpr, maxOuterR - innerR * 0.94);
+            const ringR = innerR + sw.radius * (maxOuterR - innerR);
             ctx.beginPath();
             ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
             ctx.strokeStyle = `rgba(${pr}, ${pg}, ${pb}, ${sw.alpha.toFixed(3)})`;
@@ -491,32 +495,58 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             ctx.stroke();
           }
 
-          // 2. Real-time Radial Spectrum Halo (uniform circular ring around Cover + Vinyl on every screen size)
           if (hasLiveAudio) {
+            const gradient = ctx.createLinearGradient(cx - maxOuterR, cy - maxOuterR, cx + maxOuterR, cy + maxOuterR);
+            gradient.addColorStop(0, `rgb(${Math.round(pr * 0.7 + 76)}, ${Math.round(pg * 0.7 + 76)}, ${Math.round(pb * 0.7 + 76)})`);
+            gradient.addColorStop(0.52, '#c8ffeb');
+            gradient.addColorStop(1, `rgb(${Math.round(sr * 0.65 + 89)}, ${Math.round(sg * 0.65 + 89)}, ${Math.round(sb * 0.65 + 89)})`);
+
+            const traceWave = (strength: number, base: number) => {
+              const points = directions.map((direction, index) => {
+                const before = smoothBars[(index + BAR_COUNT - 1) % BAR_COUNT];
+                const after = smoothBars[(index + 1) % BAR_COUNT];
+                const value = (before + 2 * smoothBars[index] + after) * 0.25;
+                const radius = innerR + maxBarLen * (base + strength * value);
+                return { x: cx + direction.x * radius, y: cy + direction.y * radius };
+              });
+              const last = points[BAR_COUNT - 1];
+              ctx.moveTo((last.x + points[0].x) * 0.5, (last.y + points[0].y) * 0.5);
+              points.forEach((point, index) => {
+                const next = points[(index + 1) % BAR_COUNT];
+                ctx.quadraticCurveTo(point.x, point.y, (point.x + next.x) * 0.5, (point.y + next.y) * 0.5);
+              });
+              ctx.closePath();
+            };
+
+            // A translucent ribbon and a luminous edge follow the spectrum.
+            ctx.save();
+            ctx.fillStyle = gradient;
+            ctx.globalAlpha = 0.14 + pulseIntensity * 0.14;
+            ctx.beginPath();
+            traceWave(0.83, 0.13);
+            traceWave(0.13, 0);
+            ctx.fill('evenodd');
+
+            ctx.strokeStyle = gradient;
+            ctx.globalAlpha = 0.22;
+            ctx.lineWidth = 4 * dpr;
+            ctx.beginPath();
+            traceWave(0.83, 0.13);
+            ctx.stroke();
+
+            ctx.globalAlpha = 0.86;
+            ctx.lineWidth = 1.35 * dpr;
+            ctx.stroke();
+
+            // A quiet dotted orbit gives the waveform depth without another glow pass.
+            ctx.globalAlpha = 0.38;
+            ctx.lineWidth = dpr;
             ctx.lineCap = 'round';
-            for (let b = 0; b < BAR_COUNT; b++) {
-              const val = smoothBars[b];
-              if (val < 0.03) continue;
-              const angle = (b / BAR_COUNT) * Math.PI * 2 - Math.PI / 2;
-              const len = Math.min(maxBarLen, Math.max(3 * dpr, val * maxBarLen));
-              const x1 = cx + Math.cos(angle) * innerR;
-              const y1 = cy + Math.sin(angle) * innerR;
-              const x2 = cx + Math.cos(angle) * (innerR + len);
-              const y2 = cy + Math.sin(angle) * (innerR + len);
-
-              const mix = b / BAR_COUNT;
-              // Lift the spectrum off backgrounds tinted with the same palette.
-              const r = Math.round((pr + (sr - pr) * mix) * 0.76 + 61);
-              const g = Math.round((pg + (sg - pg) * mix) * 0.76 + 61);
-              const bl = Math.round((pb + (sb - pb) * mix) * 0.76 + 61);
-
-              ctx.beginPath();
-              ctx.moveTo(x1, y1);
-              ctx.lineTo(x2, y2);
-              ctx.strokeStyle = `rgba(${r}, ${g}, ${bl}, ${(0.44 + val * 0.52).toFixed(3)})`;
-              ctx.lineWidth = barWidth;
-              ctx.stroke();
-            }
+            ctx.setLineDash([dpr, 5 * dpr]);
+            ctx.beginPath();
+            ctx.arc(cx, cy, Math.min(minDim * 0.492, maxOuterR + 3 * dpr), 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
           }
         }
       }
