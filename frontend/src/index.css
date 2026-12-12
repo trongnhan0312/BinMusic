@@ -1988,6 +1988,7 @@ button:disabled {
 
 .fp-time-row {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   font-size: 12px;
   font-variant-numeric: tabular-nums;

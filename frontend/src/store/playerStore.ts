@@ -326,10 +326,27 @@ export interface RebuildAudioEngineOptions {
 }
 
 const POST_CALL_HFP_A2DP_WAIT_MS = 1200;
+const OUTPUT_VOLUME_KEY = 'binmusic_output_volume';
+
+function loadOutputVolume(): number {
+  try {
+    const value = localStorage.getItem(OUTPUT_VOLUME_KEY);
+    if (value !== null && value.trim() !== '') {
+      const volume = Number(value);
+      if (Number.isFinite(volume) && volume >= 0 && volume <= 1) return volume;
+    }
+  } catch {
+    // Storage can be unavailable in private browsing.
+  }
+  return 1;
+}
 
 class WebAudioAutoMixEngine {
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
+  private outputGain: GainNode | null = null;
+  private outputVolume = loadOutputVolume();
+  private nativeDeckGains = new WeakMap<HTMLAudioElement, number>();
   private chains = new WeakMap<HTMLAudioElement, DeckAudioChain>();
   private keepAliveOsc: OscillatorNode | null = null;
   private keepAliveGain: GainNode | null = null;
@@ -375,6 +392,31 @@ class WebAudioAutoMixEngine {
 
   getAnalyser(): AnalyserNode | null {
     return this.analyser;
+  }
+
+  getOutputVolume(): number {
+    return this.outputVolume;
+  }
+
+  setOutputVolume(volume: number): void {
+    if (!Number.isFinite(volume) || isIOSHardwareVolumeLocked()) return;
+    this.outputVolume = Math.max(0, Math.min(1, volume));
+    try {
+      localStorage.setItem(OUTPUT_VOLUME_KEY, String(this.outputVolume));
+    } catch {
+      // The current session still uses the chosen volume.
+    }
+    if (this.outputGain) this.outputGain.gain.value = this.outputVolume;
+    for (const deck of [this.deckA, this.deckB]) {
+      if (deck && !this.chains.has(deck)) this.setNativeDeckGain(deck, this.nativeDeckGains.get(deck) ?? 1);
+    }
+  }
+
+  setNativeDeckGain(deck: HTMLAudioElement | null, level: number): void {
+    if (!deck || isIOSHardwareVolumeLocked()) return;
+    const gain = Math.max(0, Math.min(1, level));
+    this.nativeDeckGains.set(deck, gain);
+    deck.volume = gain * this.outputVolume;
   }
 
   setAutoMixEnabled(enabled: boolean): void {
@@ -535,6 +577,8 @@ class WebAudioAutoMixEngine {
     if (alreadyBound) return;
 
     this.detachBoundDeckListeners();
+    this.deckA = deckA;
+    this.deckB = deckB;
 
     const onDeckAutoPlay = async (deck: HTMLAudioElement) => {
       if (deck !== this.activeDeck) return;
@@ -580,6 +624,9 @@ class WebAudioAutoMixEngine {
     };
 
     for (const deck of [deckA, deckB]) {
+      if (!this.chains.has(deck)) {
+        this.setNativeDeckGain(deck, this.nativeDeckGains.get(deck) ?? (deck === this.activeDeck ? 1 : 0));
+      }
       const onPlay = () => {
         void onDeckAutoPlay(deck);
       };
@@ -743,6 +790,7 @@ class WebAudioAutoMixEngine {
       const oldCtx = this.ctx;
       this.ctx = null;
       this.analyser = null;
+      this.outputGain = null;
       this.timeDomainBuf = null;
       this.attached = false;
       this.chains = new WeakMap<HTMLAudioElement, DeckAudioChain>();
@@ -778,7 +826,7 @@ class WebAudioAutoMixEngine {
         this.bindDeckListeners(newDeckA, newDeckB);
         try {
           newDeckA.muted = false;
-          newDeckA.volume = 1.0;
+          this.setNativeDeckGain(newDeckA, 1);
         } catch {
           // ignore hardware volume lock on iOS
         }
@@ -946,7 +994,14 @@ class WebAudioAutoMixEngine {
       analyser.smoothingTimeConstant = 0.68;
 
       compressor.connect(analyser);
-      analyser.connect(ctx.destination);
+      const outputGain = isIOSHardwareVolumeLocked() ? null : ctx.createGain();
+      if (outputGain) {
+        outputGain.gain.value = this.outputVolume;
+        analyser.connect(outputGain);
+        outputGain.connect(ctx.destination);
+      } else {
+        analyser.connect(ctx.destination);
+      }
 
       const attachDeck = (deck: HTMLAudioElement, initialGain: number) => {
         const source = ctx.createMediaElementSource(deck);
@@ -963,6 +1018,7 @@ class WebAudioAutoMixEngine {
         gain.connect(compressor);
 
         this.chains.set(deck, { source, highpass, gain });
+        if (outputGain) deck.volume = 1;
       };
 
       attachDeck(deckA, 1);
@@ -970,6 +1026,7 @@ class WebAudioAutoMixEngine {
 
       this.ctx = ctx;
       this.analyser = analyser;
+      this.outputGain = outputGain;
       this.timeDomainBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
       this.attached = true;
 
@@ -1575,9 +1632,7 @@ export async function restoreAudioAfterVoice(
     webAudioEngine.restoreDeckGainSmooth(deck, 1.0, 0.08);
     try {
       deck.muted = false;
-      if (!isIOSHardwareVolumeLocked()) {
-        deck.volume = 1.0;
-      }
+      if (!webAudioEngine.isAttached()) webAudioEngine.setNativeDeckGain(deck, 1);
     } catch {
       // ignore hardware volume lock on iOS
     }
@@ -2016,13 +2071,13 @@ export function rampAudioVolume(
   const startVol = Math.max(0, Math.min(1, fromVolume));
   const endVol = Math.max(0, Math.min(1, toVolume));
   try {
-    audio.volume = startVol;
+    webAudioEngine.setNativeDeckGain(audio, startVol);
   } catch {
     return;
   }
   if (durationMs <= 0 || Math.abs(endVol - startVol) < 0.01) {
     try {
-      audio.volume = endVol;
+      webAudioEngine.setNativeDeckGain(audio, endVol);
     } catch {
       // ignore
     }
@@ -2033,7 +2088,7 @@ export function rampAudioVolume(
     const progress = Math.min(1, (now - startedAt) / durationMs);
     const val = startVol + (endVol - startVol) * progress;
     try {
-      audio.volume = Math.max(0, Math.min(1, val));
+      webAudioEngine.setNativeDeckGain(audio, val);
     } catch {
       return;
     }

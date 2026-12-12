@@ -3,6 +3,7 @@ import { Loader2, Pause, Play, SkipForward, Trash2 } from 'lucide-react';
 import { usePlayer, usePlayerProgress } from '../context/PlayerContext';
 import { getThumbnailFallback } from '../utils/time';
 import { MarqueeTitle } from './MarqueeTitle';
+import { PlayerVolumeControl } from './PlayerVolumeControl';
 
 interface MiniPlayerBarProps {
   onOpenFullPlayer: () => void;
@@ -98,7 +99,7 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
 
   // Touch handlers (mobile iOS / Android)
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (isDismissing) return;
+    if (isDismissing || (e.target as HTMLElement).closest('.player-volume')) return;
     const t = e.touches[0];
     if (!t) return;
     gestureRef.current = {
@@ -148,7 +149,7 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0 || isDismissing) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest('.mini-ctrl-btn')) return;
+    if (target?.closest('.mini-ctrl-btn, .player-volume')) return;
 
     const startX = e.clientX;
     const startY = e.clientY;
@@ -247,6 +248,7 @@ export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = React.memo(({ onOpenF
           </button>
 
           <div className="mini-player-controls">
+            <PlayerVolumeControl />
             <button
               type="button"
               className="mini-ctrl-btn lg-pill-active"

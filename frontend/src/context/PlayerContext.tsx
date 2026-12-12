@@ -163,8 +163,16 @@ interface PlayerContextValue {
 
 const PlayerContext = createContext<PlayerContextValue | null>(null);
 const PlayerProgressContext = createContext<PlayerProgressValue>({ currentTime: 0, duration: 0, lyricIntroStart: 0, mediaDuration: 0 });
+const PlayerVolumeContext = createContext<{ volume: number; setVolume: (level: number) => void } | null>(null);
 
 export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [volume, setVolumeState] = useState(() => webAudioEngine.getOutputVolume());
+  const setVolume = useCallback((level: number) => {
+    webAudioEngine.setOutputVolume(level);
+    setVolumeState(webAudioEngine.getOutputVolume());
+  }, []);
+  const volumeContextValue = useMemo(() => ({ volume, setVolume }), [volume, setVolume]);
+
   const {
     entitlement,
     canUseAutoMix,
@@ -552,13 +560,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const clamped = Math.max(0.0, Math.min(1, level));
     const el = which === 'active' ? audioRef.current : nextDeckRef.current;
     const controlledByWebAudio = webAudioEngine.setDeckGain(el, clamped);
-    if (!controlledByWebAudio && el && !iosVolumeLockedRef.current) {
-      try {
-        el.volume = clamped;
-      } catch {
-        // iOS Safari hardware volume is read-only
-      }
-    }
+    if (!controlledByWebAudio) webAudioEngine.setNativeDeckGain(el, clamped);
   }, []);
 
   const applyDeckHighPass = useCallback((which: 'active' | 'next', freqHz: number) => {
@@ -1277,13 +1279,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         audio.muted = false;
         audio.preload = 'auto';
         audio.playbackRate = 1.0;
-        if (!iosVolumeLockedRef.current) {
-          try {
-            audio.volume = 0;
-          } catch {
-            // ignore
-          }
-        }
+        webAudioEngine.setNativeDeckGain(audio, 0);
         audio.src = adPlaybackUrl;
 
         // 2-second safety watchdog: if ad fails to start playing within 2s, skip straight to pending track
@@ -3925,7 +3921,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   return (
     <PlayerContext.Provider value={playerContextValue}>
       <PlayerProgressContext.Provider value={progressContextValue}>
-        {children}
+        <PlayerVolumeContext.Provider value={volumeContextValue}>
+          {children}
+        </PlayerVolumeContext.Provider>
       </PlayerProgressContext.Provider>
     </PlayerContext.Provider>
   );
@@ -3941,4 +3939,10 @@ export function usePlayer(): PlayerContextValue {
 
 export function usePlayerProgress(): PlayerProgressValue {
   return useContext(PlayerProgressContext);
+}
+
+export function usePlayerVolume() {
+  const context = useContext(PlayerVolumeContext);
+  if (!context) throw new Error('usePlayerVolume must be used within PlayerProvider');
+  return context;
 }

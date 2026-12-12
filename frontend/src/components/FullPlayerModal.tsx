@@ -36,6 +36,7 @@ import { formatTime, getThumbnailFallback } from '../utils/time';
 import { LyricsView } from './LyricsView';
 import { AmbientGlass } from './AmbientGlass';
 import { MarqueeTitle } from './MarqueeTitle';
+import { PlayerVolumeControl } from './PlayerVolumeControl';
 
 interface FullPlayerModalProps {
   isOpen: boolean;
@@ -130,6 +131,7 @@ const FullPlayerSeekSection: React.FC<{
 
       <div className="fp-time-row">
         <span>{formatTime(displayedTime)}</span>
+        <PlayerVolumeControl />
         <span>{effDuration > 0 ? formatTime(effDuration) : '--:--'}</span>
       </div>
     </div>

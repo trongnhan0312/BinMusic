@@ -167,6 +167,23 @@ html, body, #root { background: var(--bg); }
 
 .mini-player.lg-surface-floating { margin: 0 0 9px; border-radius: 999px; overflow: hidden; }
 .mini-player-inner { padding: 7px 9px 7px 8px; }
+.player-volume { display: none; }
+@media (hover: hover) and (pointer: fine) {
+  .player-volume {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text-secondary);
+  }
+  .mini-player-controls .player-volume { margin-inline: 6px 10px; }
+  .player-volume input {
+    width: clamp(40px, 11vw, 80px);
+    height: 20px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+}
 .mini-player-open {
   display: flex;
   gap: 10px;
