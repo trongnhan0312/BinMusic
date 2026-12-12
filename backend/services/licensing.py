@@ -27,7 +27,7 @@ USERS_DB_PATH = _BACKEND_DIR / "data" / "binmusic_users.db"
 ACCOUNT_DEVICE_LIMIT = 5
 ONLINE_TTL_SECONDS = 95.0  # Device considered Online if pinged within last 95s (matches 60s client heartbeat)
 FREE_MAX_CROSSFADE_SECONDS = 3
-PRO_MAX_CROSSFADE_SECONDS = 12
+PRO_MAX_CROSSFADE_SECONDS = 16
 FREE_MAX_QUEUE_LENGTH = 25
 ORDER_TTL_SECONDS = 30 * 60  # 30 minutes
 

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Airplay,
   ArrowDownCircle,
@@ -24,7 +24,6 @@ import {
 import { useEntitlement } from '../context/EntitlementContext';
 import { useOffline } from '../context/OfflineContext';
 import { usePlayer, usePlayerProgress } from '../context/PlayerContext';
-import { webAudioEngine } from '../store/playerStore';
 import { Track } from '../types/music';
 import {
   ArtworkColorPalette,
@@ -33,7 +32,8 @@ import {
   getFallbackArtworkPalette,
 } from '../utils/color';
 import { formatTime, getThumbnailFallback } from '../utils/time';
-import { LyricsView } from './LyricsView';
+import { SyncedLyricsView } from './SyncedLyricsView';
+import { AutoMixControls } from './AutoMixControls';
 import { AmbientGlass } from './AmbientGlass';
 import { MarqueeTitle } from './MarqueeTitle';
 import { PlayerVolumeControl } from './PlayerVolumeControl';
@@ -50,9 +50,10 @@ const SPEEDS = [0.75, 1.0, 1.25, 1.5, 2.0];
 
 const FullPlayerSeekSection: React.FC<{
   fallbackDuration: number;
+  waveform?: readonly number[];
   disabled?: boolean;
   onSeek: (seconds: number) => void;
-}> = React.memo(({ fallbackDuration, disabled = false, onSeek }) => {
+}> = React.memo(({ fallbackDuration, waveform, disabled = false, onSeek }) => {
   const { currentTime, duration } = usePlayerProgress();
   const [isDragging, setIsDragging] = useState(false);
   const [dragTime, setDragTime] = useState(0);
@@ -62,6 +63,12 @@ const FullPlayerSeekSection: React.FC<{
   const displayedTime = isDragging ? dragTime : currentTime;
   const progressPct =
     effDuration > 0 ? Math.min(100, Math.max(0, (displayedTime / effDuration) * 100)) : 0;
+
+  const waveformBars = useMemo(() => Array.from({ length: 60 }, (_, i) => {
+    if (!waveform?.length) return 0.25 + 0.35 * Math.abs(Math.sin(i * 1.82) * Math.cos(i * 0.53));
+    const sample = Math.min(waveform.length - 1, Math.floor(i * waveform.length / 60));
+    return Math.min(1, Math.max(0.16, waveform[sample]));
+  }), [waveform]);
 
   const computeSeekTime = (clientX: number) => {
     const el = seekTrackRef.current;
@@ -121,9 +128,12 @@ const FullPlayerSeekSection: React.FC<{
           }
         }}
       >
-        <div className="fp-seek-rail">
-          <div className="fp-seek-fill" style={{ transform: `scaleX(${progressPct / 100})` }} />
-        </div>
+        <svg className="fp-waveform" viewBox="0 0 300 24" preserveAspectRatio="none" aria-hidden="true">
+          {waveformBars.map((height, index) => (
+            <rect key={index} className={index < progressPct * 0.6 ? 'is-played' : undefined}
+              x={index * 5} y={12 - height * 11} width="2.6" height={height * 22} rx="1.3" />
+          ))}
+        </svg>
         <div className="fp-seek-thumb-position" style={{ transform: `translate3d(${progressPct}%, 0, 0)` }}>
           <div className="fp-seek-thumb" />
         </div>
@@ -148,7 +158,8 @@ const FullPlayerLyricsSection: React.FC<{
 }> = React.memo(({ track, isPlaying, isActivePage, isAudioLoading, getAudioElement, onSeek }) => {
   const { currentTime, lyricIntroStart, mediaDuration } = usePlayerProgress();
   return (
-    <LyricsView
+    <SyncedLyricsView
+      key={track.videoID}
       track={track}
       currentTime={isActivePage ? currentTime : 0}
       isPlaying={isPlaying}
@@ -182,7 +193,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
     audioQuality,
     transitionMode,
     djTransitionLabel,
-    crossfadeSeconds,
+    waveform,
     isPlayingAd,
     currentAd,
     sleepTimerRemaining,
@@ -195,7 +206,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
     cycleRepeatMode,
     setPlaybackRate,
     cycleQualityMode,
-    cycleTransitionMode,
+
     setSleepTimer,
     setSleepTimerEndOfTrack,
     cancelSleepTimer,
@@ -209,6 +220,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
 
   const [centerPage, setCenterPage] = useState<0 | 1>(0);
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
+  const [showDjMenu, setShowDjMenu] = useState(false);
   const [showSleepMenu, setShowSleepMenu] = useState(false);
   const [sheetDragY, setSheetDragY] = useState(0);
   const [artworkPalette, setArtworkPalette] = useState<ArtworkColorPalette>(() => {
@@ -224,6 +236,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
   const pagerRef = useRef<HTMLDivElement | null>(null);
   const vinylWrapperRef = useRef<HTMLDivElement | null>(null);
   const visualizerCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
   const paletteRef = useRef<ArtworkColorPalette>(artworkPalette);
 
   paletteRef.current = artworkPalette;
@@ -307,18 +320,19 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
 
     let rafId: number | null = null;
     const analyser = getAnalyserNode();
+    const overlay = overlayRef.current;
     const freqData: Uint8Array<ArrayBuffer> | null = analyser
       ? new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount))
       : null;
 
-    // Exact bin ranges for fftSize = 1024 (~46.8 Hz per bin)
+    // Use only physical frequency bins within the bass range.
     let kickStartBin = 1;
     let kickEndBin = 4;
     if (analyser) {
       const sampleRate = analyser.context.sampleRate || 48000;
       const binHz = sampleRate / analyser.fftSize;
-      kickStartBin = Math.max(1, Math.floor(45 / binHz));
-      kickEndBin = Math.min(analyser.frequencyBinCount - 1, Math.max(kickStartBin + 2, Math.ceil(155 / binHz)));
+      kickStartBin = Math.max(1, Math.ceil(20 / binHz));
+      kickEndBin = Math.min(analyser.frequencyBinCount - 1, Math.max(kickStartBin, Math.floor(140 / binHz)));
     }
 
     // Bass transient & shockwave state
@@ -344,9 +358,6 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
       let hasLiveAudio = false;
 
       if (analyser && freqData) {
-        if (analyser.context.state !== 'running') {
-          void webAudioEngine.resumeContext();
-        }
         analyser.getByteFrequencyData(freqData);
 
         // Compute kick/bass band energy (45Hz - 155Hz)
@@ -441,6 +452,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
       const smoothing = targetIntensity > pulseIntensity ? 0.65 : 0.15;
       pulseIntensity += (targetIntensity - pulseIntensity) * smoothing;
       if (pulseIntensity < 0.004) pulseIntensity = 0;
+      overlay?.style.setProperty('--bass-pulse', (hasLiveAudio ? pulseIntensity : 0).toFixed(3));
 
       const [pr, pg, pb] = paletteRef.current.primary;
       const [sr, sg, sb] = paletteRef.current.secondary;
@@ -580,13 +592,14 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
 
     return () => {
       stopVizLoop();
+      overlay?.style.removeProperty('--bass-pulse');
       document.removeEventListener('visibilitychange', onVizVisibilityChange);
       clearCanvas();
       if (vinylWrapperRef.current) {
         vinylWrapperRef.current.style.transform = 'translate3d(0, 0, 0) scale(1)';
       }
     };
-  }, [isOpen, isPlaying, isBuffering, isLoading, getAnalyserNode]);
+  }, [isOpen, isPlaying, isBuffering, isLoading, getAnalyserNode, transitionMode]);
 
   const requestClose = useCallback(() => {
     if (closeTimerRef.current !== null) return;
@@ -709,12 +722,10 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
 
   const repeatLabel =
     repeatMode === 'off' ? 'Tắt lặp' : repeatMode === 'all' ? 'Lặp tất' : 'Lặp 1';
-  const transitionLabel =
-    transitionMode === 'automix'
-      ? 'AutoMix'
-      : transitionMode === 'crossfade'
-        ? `Đan xen ${crossfadeSeconds}s`
-        : 'Tắt mix';
+  const transitionLabel = djTransitionLabel || (transitionMode === 'off' ? 'Tắt mix'
+    : transitionMode === 'crossfade' ? 'Crossfade'
+    : transitionMode === 'filter' ? 'Filter Sweep'
+    : transitionMode === 'beatmatch' ? 'Beatmatch' : 'AutoMix DJ');
 
   const formatSpeed = (rate: number) => `${Number.isInteger(rate) ? rate.toFixed(0) : rate}x`;
   const activeCoverUrl = isPlayingAd && currentAd ? currentAd.cover : thumbUrl;
@@ -724,6 +735,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
 
   return (
     <div
+      ref={overlayRef}
       className={`full-player-overlay${hasEntered ? " is-settled" : ""}${isSheetDragging ? " is-dragging" : ""}${isClosing ? " is-closing" : ""}`}
       role="dialog"
       aria-modal="true"
@@ -738,7 +750,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
         <div className="full-player-bg-scrim" />
       </div>
 
-      <div className="full-player-shell">
+      <div className={`full-player-shell ${isPlaying && !isBuffering ? 'is-playing' : ''}`}
+        style={{ '--fp-track-color': artworkPalette.primary.join(' ') } as React.CSSProperties}>
         {/* Top Header (3-column grid so title is dead-center + swipe-down to dismiss) */}
         <header
           className="fp-header lg-surface-floating"
@@ -910,12 +923,13 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
         {/* Spotify Interactive Seek Bar (isolated high-frequency progress subscriber; disabled during Ad) */}
         <FullPlayerSeekSection
           fallbackDuration={isPlayingAd ? 0 : currentTrack.duration}
+          waveform={isPlayingAd ? undefined : waveform}
           disabled={isPlayingAd}
           onSeek={seek}
         />
 
         {/* Transport Controls: Prev / -15s / Play-Pause / +15s / Next */}
-        <div className="fp-transport">
+        <div className="fp-transport lg-surface-floating">
           <button
             type="button"
             className="fp-transport-btn"
@@ -998,32 +1012,18 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             <span>{repeatLabel}</span>
           </button>
 
-          <button
-            type="button"
-            className={`fp-pill-btn ${transitionMode !== 'off' ? 'is-active' : ''}`}
-            onClick={() => {
-              const nextMode =
-                transitionMode === 'automix'
-                  ? 'crossfade'
-                  : transitionMode === 'crossfade'
-                    ? 'off'
-                    : 'automix';
-              cycleTransitionMode();
-              if (nextMode === 'automix') {
-                if (isPro) {
-                  onShowToast('AutoMix — Chuyển tiếp thông minh kiểu DJ');
-                }
-              } else if (nextMode === 'crossfade') {
-                onShowToast(`Đan xen (Crossfade) — ${crossfadeSeconds} giây`);
-              } else {
-                onShowToast('Đã tắt hòa trộn chuyển bài');
-              }
-            }}
-            aria-label="Chuyển tiếp bài hát (AutoMix / Đan xen / Tắt)"
-          >
-            <AudioWaveform size={13} className="shrink-0" />
-            <span>{transitionLabel}</span>
-          </button>
+          <div className="fp-util-anchor">
+            <button type="button" className={`fp-pill-btn ${transitionMode !== 'off' ? 'is-active' : ''}`}
+              onClick={() => {
+                setShowSpeedMenu(false);
+                setShowSleepMenu(false);
+                setShowDjMenu(open => !open);
+              }} aria-label="Chuyển tiếp bài hát" aria-expanded={showDjMenu}>
+              <AudioWaveform size={13} className="shrink-0" />
+              <span>{transitionLabel}</span>
+            </button>
+            {showDjMenu && <div className="fp-popover fp-dj-menu"><AutoMixControls /></div>}
+          </div>
 
           <button
             type="button"
@@ -1066,12 +1066,13 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
               type="button"
               className={`fp-util-btn ${playbackRate !== 1 ? 'is-active' : ''}`}
               onClick={() => {
+                setShowDjMenu(false);
                 setShowSleepMenu(false);
                 setShowSpeedMenu((v) => !v);
               }}
             >
               <span className="fp-speed-badge">{formatSpeed(playbackRate)}</span>
-              <span>Tốc độ</span>
+              <span>Tốc độ / Pitch</span>
             </button>
 
             {showSpeedMenu && (
@@ -1108,6 +1109,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
               type="button"
               className={`fp-util-btn ${hasSleepTimer ? 'is-active' : ''}`}
               onClick={() => {
+                setShowDjMenu(false);
                 setShowSpeedMenu(false);
                 setShowSleepMenu((v) => !v);
               }}

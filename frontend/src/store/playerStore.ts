@@ -5,7 +5,7 @@ import {
   prefetchBatchDirectStreams,
 } from '../services/api';
 import { AudioQuality, AudioQualityMode, Track } from '../types/music';
-import { DjDeck, DjTransition, prepareDjDeck, resetDjDeck, scheduleDjMix } from '../audio/djAutoMixer';
+import { DjDeck, DjTransition, prepareDjDeck, resetDjDeck, scheduleDjMix } from '../audio/DJAutoMixEngine';
 
 export const AUDIO_QUALITY_KEY = 'binmusic_audio_quality';
 export const AUDIO_QUALITY_MODE_KEY = 'binmusic_audio_quality_mode';
@@ -991,7 +991,7 @@ class WebAudioAutoMixEngine {
       compressor.release.setValueAtTime(0.18, ctx.currentTime);
 
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 1024;
+      analyser.fftSize = 4096;
       analyser.smoothingTimeConstant = 0.68;
 
       compressor.connect(analyser);
@@ -1016,7 +1016,7 @@ class WebAudioAutoMixEngine {
 
         const low = ctx.createBiquadFilter();
         low.type = 'lowshelf';
-        low.frequency.value = 130;
+        low.frequency.value = 150;
         const mid = ctx.createBiquadFilter();
         mid.type = 'peaking';
         mid.frequency.value = 1000;
@@ -1024,11 +1024,16 @@ class WebAudioAutoMixEngine {
         const high = ctx.createBiquadFilter();
         high.type = 'highshelf';
         high.frequency.value = 6000;
+        const lowpass = ctx.createBiquadFilter();
+        lowpass.type = 'lowpass';
+        lowpass.frequency.value = 20000;
+        lowpass.Q.value = 0.707;
         source.connect(highpass);
         highpass.connect(low);
         low.connect(mid);
         mid.connect(high);
-        high.connect(gain);
+        high.connect(lowpass);
+        lowpass.connect(gain);
         gain.connect(compressor);
 
         const echoSend = ctx.createGain();
@@ -1050,7 +1055,7 @@ class WebAudioAutoMixEngine {
         echoFilter.connect(echoWet);
         echoWet.connect(compressor);
 
-        this.chains.set(deck, { source, highpass, gain, low, mid, high, echoSend, echoWet, echoDelay });
+        this.chains.set(deck, { source, highpass, lowpass, gain, low, mid, high, echoSend, echoWet, echoDelay });
         if (outputGain) deck.volume = 1;
       };
 
@@ -1971,13 +1976,25 @@ export function prefetchUpcomingQueueTracks(
   }
 }
 
-export type TransitionMode = 'automix' | 'crossfade' | 'off';
+export type TransitionMode = 'automix' | 'beatmatch' | 'filter' | 'crossfade' | 'off';
+
+export const TRANSITION_MODES: ReadonlyArray<{ key: TransitionMode; label: string }> = [
+  { key: 'automix', label: 'Tự động thông minh (DJ Pro)' },
+  { key: 'beatmatch', label: 'Beatmatch & Bass Swap' },
+  { key: 'filter', label: 'Filter Sweep' },
+  { key: 'crossfade', label: 'Crossfade mượt' },
+  { key: 'off', label: 'Tắt' },
+];
+
+export function isDjTransitionMode(mode: TransitionMode): mode is 'automix' | 'beatmatch' | 'filter' {
+  return mode === 'automix' || mode === 'beatmatch' || mode === 'filter';
+}
 
 const TRANSITION_MODE_KEY = 'binmusic_transition_mode';
 const CROSSFADE_STORAGE_KEY = 'binmusic_crossfade_seconds';
 
-export const MIN_CROSSFADE_SECONDS = 1;
-export const MAX_CROSSFADE_SECONDS = 12;
+export const MIN_CROSSFADE_SECONDS = 4;
+export const MAX_CROSSFADE_SECONDS = 16;
 
 export function clampCrossfadeSeconds(seconds: number): number {
   const rounded = Math.round(Number(seconds) || 6);
@@ -1987,9 +2004,8 @@ export function clampCrossfadeSeconds(seconds: number): number {
 export function getStoredTransitionMode(): TransitionMode {
   try {
     const raw = localStorage.getItem(TRANSITION_MODE_KEY)?.trim().toLowerCase();
-    if (raw === 'automix' || raw === 'crossfade' || raw === 'off') {
-      return raw;
-    }
+    const mode = TRANSITION_MODES.find(option => option.key === raw);
+    if (mode) return mode.key;
   } catch {
     // ignore storage errors
   }
@@ -2002,12 +2018,6 @@ export function setStoredTransitionMode(mode: TransitionMode): void {
   } catch {
     // ignore storage errors
   }
-}
-
-export function getNextTransitionMode(current: TransitionMode): TransitionMode {
-  if (current === 'automix') return 'crossfade';
-  if (current === 'crossfade') return 'off';
-  return 'automix';
 }
 
 export function getStoredCrossfadeSeconds(): number {

@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS track_dj_metadata (
     video_id TEXT PRIMARY KEY, bpm REAL NOT NULL, first_beat REAL NOT NULL,
     beats_json TEXT NOT NULL, downbeats_json TEXT NOT NULL,
     outro_start REAL NOT NULL, intro_end REAL NOT NULL,
-    energy_profile_json TEXT NOT NULL, updated_at INTEGER NOT NULL
+    energy_profile_json TEXT NOT NULL, updated_at INTEGER NOT NULL,
+    cue_in REAL, cue_out REAL
 )
 """
 
@@ -46,6 +47,11 @@ def _connect() -> sqlite3.Connection:
 def init_db() -> None:
     with closing(_connect()) as conn, conn:
         conn.execute(SCHEMA)
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(track_dj_metadata)")}
+        for name in ("cue_in", "cue_out"):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE track_dj_metadata ADD COLUMN {name} REAL")
 
 
 def get_metadata(video_id: str) -> dict | None:
@@ -65,11 +71,12 @@ def _save_metadata(video_id: str, data: dict) -> None:
             """
             INSERT OR REPLACE INTO track_dj_metadata (
                 video_id, bpm, first_beat, beats_json, downbeats_json, outro_start, intro_end,
-                energy_profile_json, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                energy_profile_json, updated_at, cue_in, cue_out
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (video_id, data["bpm"], data["first_beat"], json.dumps(data["beats"]), json.dumps(data["downbeats"]),
-             data["outro_start"], data["intro_end"], json.dumps(data["energy_profile"]), int(time.time())),
+             data["outro_start"], data["intro_end"], json.dumps(data["energy_profile"]), int(time.time()),
+             data["cue_in"], data["cue_out"]),
         )
 
 
@@ -89,15 +96,30 @@ def analyze_audio(path: Path) -> dict:
     duration = len(audio) / sr
     if not 15 <= duration <= MAX_ANALYSIS_SECONDS or float(np.max(np.abs(audio))) < 0.002:
         raise AnalysisUnavailable("No analyzable musical signal")
+    rms_window = sr // 10
+    windows = audio[:len(audio) // rms_window * rms_window].reshape(-1, rms_window)
+    audible = np.flatnonzero(np.sqrt(np.mean(windows ** 2, axis=1)) >= 10 ** (-38 / 20))
+    cue_in = max(0.0, (float(audible[0]) - 1) / 10) if len(audible) else 0.0
+    cue_out = min(duration, (float(audible[-1]) + 2) / 10) if len(audible) else duration
+    rms = np.array([np.sqrt(np.mean(audio[i:i + sr] ** 2)) for i in range(0, len(audio), sr)])
+    rms = np.clip(rms / max(float(np.percentile(rms, 95)), 1e-6), 0, 1)
+    cues = {
+        "energy_profile": np.round(rms, 3).tolist(),
+        "cue_in": round(cue_in, 3), "cue_out": round(cue_out, 3),
+    }
+    unmetered = {
+        "bpm": 0.0, "first_beat": 0.0, "beats": [], "downbeats": [],
+        "intro_end": 0.0, "outro_start": 0.0, **cues,
+    }
     onset = librosa.onset.onset_strength(y=audio, sr=sr, hop_length=hop)
     _, frames = librosa.beat.beat_track(onset_envelope=onset, sr=sr, hop_length=hop, trim=False)
     grid = librosa.frames_to_time(frames, sr=sr, hop_length=hop)
     if len(grid) < 12:
-        raise AnalysisUnavailable("Beat grid is too short")
+        return unmetered
     intervals = np.diff(grid)
     beat_period = float(np.median(intervals))
     if beat_period <= 0 or float(np.mean(np.abs(intervals - beat_period) < 0.18 * beat_period)) < 0.65:
-        raise AnalysisUnavailable("Beat grid is irregular")
+        return unmetered
     # Count missed beats in gaps and estimate the tempo over the entire grid.
     # A median interval alone is rounded to a single analysis frame.
     beat_count = int(np.maximum(1, np.rint(intervals / beat_period)).sum())
@@ -109,7 +131,7 @@ def analyze_audio(path: Path) -> dict:
         grid = np.sort(np.concatenate((grid, (grid[1:] + grid[:-1]) / 2)))
         bpm *= 2
     if not 70 <= bpm <= 160:
-        raise AnalysisUnavailable("Tempo falls outside the supported range")
+        return unmetered
 
     # Emphasize bass/onset accents to infer the first beat of each 4/4 bar.
     low = librosa.feature.melspectrogram(y=audio, sr=sr, hop_length=hop, n_mels=24, fmin=35, fmax=240)
@@ -120,8 +142,6 @@ def analyze_audio(path: Path) -> dict:
     accents = peaks[grid_frames] + 0.75 * lows[grid_frames]
     phase = int(np.argmax([np.mean(accents[i::4]) for i in range(4)]))
     downbeats = grid[phase::4]
-    rms = np.array([np.sqrt(np.mean(audio[i:i + sr] ** 2)) for i in range(0, len(audio), sr)])
-    rms = np.clip(rms / max(float(np.percentile(rms, 95)), 1e-6), 0, 1)
 
     def boundary(min_time: float, max_time: float, rising: bool, preferred: float) -> float:
         candidates = [float(t) for t in downbeats if min_time <= t <= max_time]
@@ -138,13 +158,13 @@ def analyze_audio(path: Path) -> dict:
         "beats": np.round(grid, 3).tolist(), "downbeats": np.round(downbeats, 3).tolist(),
         "intro_end": round(boundary(5, min(25, duration - 8), True, 8), 3),
         "outro_start": round(boundary(max(5, duration - 45), duration - 20, False, duration - 22), 3),
-        "energy_profile": np.round(rms, 3).tolist(),
+        **cues,
     }
 
 
 async def get_or_queue(video_id: str, download: Callable[[Path], Awaitable[None]]) -> dict:
     cached = await asyncio.to_thread(get_metadata, video_id)
-    if cached:
+    if cached and (cached["cue_in"] is not None or _unavailable.get(video_id)):
         return {"status": "ready", **cached}
     if _unavailable.get(video_id):
         return {"status": "unavailable"}

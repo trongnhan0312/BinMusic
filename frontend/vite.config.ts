@@ -77,6 +77,7 @@ export default defineConfig(({ command }) => {
           cleanupOutdatedCaches: true,
           // Only precache content-hashed /assets/* files & icons (never index.html or version.json)
           globPatterns: ['assets/**/*.{js,css}', 'icons/**/*.png'],
+          globIgnores: ['**/djAnalysis.worker-*.js'],
           navigateFallback: null,
           runtimeCaching: [
             {

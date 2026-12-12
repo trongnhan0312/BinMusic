@@ -11,6 +11,10 @@ export class AudioBlobCache {
   private readonly tracks = new Map<string, CachedAudio>();
   private readonly failures = new Map<string, number>();
 
+  getBlob(source: string): Blob | undefined {
+    return this.tracks.get(source)?.blob;
+  }
+
   get(source: string): string | undefined {
     const entry = this.tracks.get(source);
     if (!entry) return undefined;

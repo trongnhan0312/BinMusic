@@ -3374,6 +3374,11 @@ def _build_word_timings(
     if matches:
         words: List[dict] = []
         clean_tokens: List[str] = []
+        prefix = raw_text[:matches[0].start()].strip()
+        if prefix:
+            first_word_time = max(start_time, _parse_ts_groups(matches[0]) + word_shift)
+            words.append({"id": 0, "text": prefix, "startTime": start_time, "endTime": first_word_time})
+            clean_tokens.append(prefix)
         for idx, m in enumerate(matches):
             w_start = max(start_time, _parse_ts_groups(m) + word_shift)
             c_start = m.end()

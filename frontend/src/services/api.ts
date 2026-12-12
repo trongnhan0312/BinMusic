@@ -1,4 +1,4 @@
-import type { DjMetadata } from '../audio/djAutoMixer';
+import type { DjMetadata } from '../audio/DJAutoMixEngine';
 import { getStoredRecentPlayedIds } from '../utils/listeningHistory';
 import {
   AdminDeviceRecord,

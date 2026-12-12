@@ -181,7 +181,7 @@ export const EntitlementProvider: React.FC<{ children: React.ReactNode }> = ({ c
       hasProAccess: entitlement.hasProAccess,
       isPro: entitlement.isPro,
       hasAds: entitlement.hasAds ?? entitlement.has_ads ?? !entitlement.isPro,
-      maxCrossfadeSeconds: entitlement.limits?.maxCrossfadeSeconds ?? (entitlement.hasProAccess ? 12 : 3),
+      maxCrossfadeSeconds: entitlement.limits?.maxCrossfadeSeconds ?? (entitlement.hasProAccess ? 16 : 3),
       maxQueueLength: entitlement.limits?.maxQueueLength ?? (entitlement.hasProAccess ? null : 25),
       canUseAutoMix: entitlement.limits?.canUseAutoMix ?? entitlement.hasProAccess,
       canUseHighQuality: entitlement.limits?.canUseHighQuality ?? entitlement.hasProAccess,

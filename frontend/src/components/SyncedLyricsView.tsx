@@ -3,7 +3,7 @@ import { ArrowDownCircle, Loader2, Music2, Quote } from 'lucide-react';
 import { fetchTrackLyrics } from '../services/api';
 import { LyricLine, LyricWord, Track, TrackLyrics } from '../types/music';
 
-interface LyricsViewProps {
+interface SyncedLyricsViewProps {
   track: Track;
   currentTime: number;
   isPlaying: boolean;
@@ -15,7 +15,22 @@ interface LyricsViewProps {
   onSeek: (time: number) => void;
 }
 
-const USER_SCROLL_PAUSE_MS = 4000;
+const USER_SCROLL_PAUSE_MS = 3500;
+
+function estimateWordTimes(line: LyricLine, nextTime: number | null | undefined): LyricLine {
+  if (line.time === null || line.words?.length) return line;
+  const start = line.time;
+  const end = Math.max(start + 0.1, line.endTime ?? Math.min(nextTime ?? start + 5, start + 7));
+  const tokens = line.text.trim().split(/\s+/).filter(Boolean);
+  const weight = tokens.reduce((total, token) => total + token.length, 0);
+  let cursor = start;
+  const words = tokens.map((text, id) => {
+    const startTime = cursor;
+    cursor += (end - start) * text.length / weight;
+    return { id, text, startTime, endTime: cursor };
+  });
+  return { ...line, words };
+}
 const ENHANCED_WORD_RE = /<(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?>/g;
 
 function parseWordTs(minStr: string, secStr: string, fracStr?: string): number {
@@ -41,6 +56,12 @@ function normalizeLyricLine(line: LyricLine): LyricLine {
 
   const words: LyricWord[] = [];
   const cleanTokens: string[] = [];
+  const prefix = line.text.slice(0, matches[0].index).trim();
+  if (prefix) {
+    const first = parseWordTs(matches[0][1], matches[0][2], matches[0][3]);
+    words.push({ id: 0, text: prefix, startTime: line.time ?? first, endTime: first });
+    cleanTokens.push(prefix);
+  }
   for (let i = 0; i < matches.length; i++) {
     const m = matches[i];
     const startTime = parseWordTs(m[1], m[2], m[3]);
@@ -60,12 +81,11 @@ function normalizeLyricLine(line: LyricLine): LyricLine {
 }
 
 const SyncedLyricLine = React.memo(({
-  line, index, state, effectiveTime, setLineRef, seekToLine,
+  line, index, state, setLineRef, seekToLine,
 }: {
   line: LyricLine;
   index: number;
   state: 'active' | 'past' | 'upcoming';
-  effectiveTime?: number;
   setLineRef: (index: number, element: HTMLButtonElement | null) => void;
   seekToLine: (time: number | null) => void;
 }) => (
@@ -75,30 +95,20 @@ const SyncedLyricLine = React.memo(({
     className={`apple-lyric-line is-${state}`}
     onClick={() => seekToLine(line.time)}
   >
-    {effectiveTime !== undefined && line.words.length > 0 ? (
+    {state === 'active' && line.words.length > 0 ? (
       <span className="apple-lyric-words">
-        {line.words.map((word, wordIndex) => {
-          const span = Math.max(0.08, word.endTime - word.startTime);
-          const progress = Math.round(Math.max(0, Math.min(1, (effectiveTime - word.startTime) / span)) * 100);
-          const singing = effectiveTime >= word.startTime && effectiveTime < word.endTime;
-          return (
-            <React.Fragment key={word.id}>
-              {wordIndex > 0 ? ' ' : ''}
-              <span
-                className={`apple-word ${singing ? 'is-singing' : ''} ${progress >= 100 ? 'is-done' : ''}`}
-                style={{ ['--word-pct' as string]: `${progress}%` }}
-              >
-                {word.text}
-              </span>
-            </React.Fragment>
-          );
-        })}
+        {line.words.map((word, wordIndex) => (
+          <React.Fragment key={word.id}>
+            {wordIndex > 0 ? ' ' : ''}
+            <span className="apple-word">{word.text}</span>
+          </React.Fragment>
+        ))}
       </span>
     ) : line.text}
   </button>
 ));
 
-export const LyricsView: React.FC<LyricsViewProps> = React.memo(
+export const SyncedLyricsView: React.FC<SyncedLyricsViewProps> = React.memo(
   ({
     track,
     currentTime,
@@ -112,7 +122,18 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
   }) => {
     const [lyrics, setLyrics] = useState<TrackLyrics | null>(null);
     const [isLoading, setIsLoading] = useState(true);
-    const [smoothTime, setSmoothTime] = useState(currentTime);
+    const [activeIndex, setActiveIndex] = useState(-1);
+    const activeIndexRef = useRef(-1);
+    const offsetKey = `binmusic.lyric.offset.${track.videoID}`;
+    const [manualOffset, setManualOffset] = useState(() => {
+      try { return Math.min(15, Math.max(-15, Number(localStorage.getItem(offsetKey)) || 0)); }
+      catch { return 0; }
+    });
+    const adjustOffset = (delta: number) => {
+      const value = Math.min(15, Math.max(-15, manualOffset + delta));
+      setManualOffset(value);
+      try { localStorage.setItem(offsetKey, String(value)); } catch { /* Playback keeps its in-memory offset. */ }
+    };
     const [isUserScrolling, setIsUserScrolling] = useState(false);
 
     const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -139,73 +160,18 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
     const normalizedLines = useMemo(() => {
       if (!lyrics?.lines) return [];
       const lines = lyrics.lines.map(normalizeLyricLine);
-      return lyrics.type === 'synced' || (lyrics.synced ?? lyrics.isSynced)
-        ? lines.filter((line) => line.time !== null).sort((a, b) => a.time! - b.time!)
-        : lines;
+      if (lyrics.type !== 'synced' && !(lyrics.synced ?? lyrics.isSynced)) return lines;
+      const timed = lines.filter(line => line.time !== null).sort((a, b) => a.time! - b.time!);
+      return timed.map((line, index) => estimateWordTimes(line, timed[index + 1]?.time));
     }, [lyrics]);
 
     const resolvedMode: 'synced' | 'plain' | 'none' = useMemo(() => {
       if (!lyrics || normalizedLines.length === 0) return 'none';
       if (lyrics.type === 'none') return 'none';
       const isSyncedFlag = lyrics.synced ?? lyrics.isSynced;
-      if (lyrics.type === 'plain' || !isSyncedFlag) return 'plain';
+      if (lyrics.type === 'plain' || (lyrics.type !== 'synced' && !isSyncedFlag)) return 'plain';
       return 'synced';
     }, [lyrics, normalizedLines.length]);
-
-    useEffect(() => {
-      if (isPlaying && !isAudioLoading) return;
-      const audio = getAudioElement();
-      setSmoothTime(audio && Number.isFinite(audio.currentTime) ? audio.currentTime : currentTime);
-    }, [currentTime, getAudioElement, isPlaying, isAudioLoading, track.videoID]);
-
-    useEffect(() => {
-      if (!isActivePage || resolvedMode !== 'synced' || !isPlaying || isAudioLoading) return;
-      let rafId: number | null = null;
-      let lastDeck: HTMLAudioElement | null = null;
-      let lastAudioTime = -1;
-      let lastAudioTickPerfTime = 0;
-      const tick = (now: number) => {
-        if (document.hidden) {
-          rafId = null;
-          return;
-        }
-        const deck = getAudioElement();
-        if (deck && Number.isFinite(deck.currentTime)) {
-          const sampled = deck.currentTime;
-          const canAdvance = !deck.paused && !deck.ended && !deck.seeking && deck.readyState >= 3;
-          if (deck !== lastDeck || sampled !== lastAudioTime || !canAdvance) {
-            lastDeck = deck;
-            lastAudioTime = sampled;
-            lastAudioTickPerfTime = now;
-          }
-          const elapsed = canAdvance ? Math.min((now - lastAudioTickPerfTime) / 1000, 0.35) : 0;
-          const projected = sampled + elapsed * deck.playbackRate;
-          setSmoothTime(Number.isFinite(deck.duration) ? Math.min(projected, deck.duration) : projected);
-        }
-        rafId = window.requestAnimationFrame(tick);
-      };
-      const startLoop = () => {
-        if (rafId !== null || document.hidden) return;
-        lastDeck = null;
-        rafId = window.requestAnimationFrame(tick);
-      };
-      const stopLoop = () => {
-        if (rafId !== null) {
-          window.cancelAnimationFrame(rafId);
-          rafId = null;
-        }
-      };
-      const onVisChange = () => {
-        if (document.hidden) stopLoop();
-        else startLoop();
-      };
-      document.addEventListener('visibilitychange', onVisChange);
-      startLoop();
-      return () => {
-        stopLoop();
-        document.removeEventListener('visibilitychange', onVisChange);
-      };
-    }, [getAudioElement, isActivePage, resolvedMode, isPlaying, isAudioLoading, track.videoID]);
 
     const queryDuration = Math.round(audioDuration > 0 ? audioDuration : track.duration || 0);
 
@@ -237,19 +203,77 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
     // The deck uses absolute media time even after SponsorBlock seeks past the intro.
     const autoOffset = lyrics?.source === 'LRCLib' && lyricIntroStart > 0
       ? lyricIntroStart : (lyrics?.auto_offset ?? 0);
-    const effectiveTime = smoothTime - autoOffset + 0.12;
-
-    const activeIndex = useMemo(() => {
-      if (resolvedMode !== 'synced') return -1;
+    const appliedOffset = autoOffset + manualOffset;
+    const sampleTime = useCallback((mediaTime: number) => {
+      const time = mediaTime - appliedOffset + 0.12;
       let lo = 0;
       let hi = normalizedLines.length;
       while (lo < hi) {
         const mid = Math.floor((lo + hi) / 2);
-        if (normalizedLines[mid].time! <= effectiveTime) lo = mid + 1;
+        if (normalizedLines[mid].time! <= time) lo = mid + 1;
         else hi = mid;
       }
-      return lo - 1;
-    }, [resolvedMode, normalizedLines, effectiveTime]);
+      const index = lo - 1;
+      if (activeIndexRef.current !== index) {
+        activeIndexRef.current = index;
+        setActiveIndex(index);
+        return;
+      }
+      const elements = lineRefs.current[index]?.querySelectorAll<HTMLElement>('.apple-word');
+      if (!elements?.length) return;
+      normalizedLines[index].words.forEach((word, i) => {
+        const progress = Math.max(0, Math.min(1, (time - word.startTime) / Math.max(0.08, word.endTime - word.startTime)));
+        const element = elements[i];
+        if (!element) return;
+        const pct = `${Math.round(progress * 100)}%`;
+        if (element.style.getPropertyValue('--word-pct') !== pct) element.style.setProperty('--word-pct', pct);
+        element.classList.toggle('is-singing', progress > 0 && progress < 1);
+      });
+    }, [appliedOffset, normalizedLines]);
+
+    useEffect(() => {
+      if (!isActivePage || resolvedMode !== 'synced') return;
+      if (isPlaying && !isAudioLoading) return;
+      sampleTime(getAudioElement()?.currentTime ?? currentTime);
+    }, [activeIndex, currentTime, getAudioElement, isActivePage, isAudioLoading, isPlaying, resolvedMode, sampleTime]);
+
+    useEffect(() => {
+      if (!isActivePage || resolvedMode !== 'synced' || !isPlaying || isAudioLoading) return;
+      let frame = 0;
+      let lastTime = -1;
+      let lastTick = 0;
+      let lastDeck: HTMLAudioElement | null = null;
+      const tick = (now: number) => {
+        if (document.hidden) { frame = 0; return; }
+        const deck = getAudioElement();
+        if (deck) {
+          const time = deck.currentTime;
+          const advancing = !deck.paused && !deck.seeking && !deck.ended && deck.readyState >= 3;
+          if (deck !== lastDeck || time !== lastTime || !advancing) {
+            lastDeck = deck;
+            lastTime = time;
+            lastTick = now;
+          }
+          sampleTime(time + (advancing ? Math.min((now - lastTick) / 1000, 0.35) * deck.playbackRate : 0));
+        }
+        frame = requestAnimationFrame(tick);
+      };
+      const onVisibility = () => {
+        if (document.hidden) {
+          cancelAnimationFrame(frame);
+          frame = 0;
+        } else if (!frame) {
+          lastDeck = null;
+          frame = requestAnimationFrame(tick);
+        }
+      };
+      document.addEventListener('visibilitychange', onVisibility);
+      onVisibility();
+      return () => {
+        cancelAnimationFrame(frame);
+        document.removeEventListener('visibilitychange', onVisibility);
+      };
+    }, [getAudioElement, isActivePage, isAudioLoading, isPlaying, resolvedMode, sampleTime]);
 
     const scrollToLineIndex = useCallback((idx: number) => {
       if (idx < 0) return;
@@ -266,7 +290,7 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
       );
       container.scrollTo({
         top: targetTop,
-        behavior: 'smooth',
+        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
       });
     }, []);
 
@@ -295,9 +319,9 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
     // Smooth vertical auto-scroll centered inside .lyrics-scroll (paused 4s when user manually scrolls)
     useEffect(() => {
       if (!isActivePage || resolvedMode !== 'synced' || activeIndex < 0) return;
-      if (Date.now() < userScrollPauseUntilRef.current) return;
+      if (isUserScrolling || Date.now() < userScrollPauseUntilRef.current) return;
       scrollToLineIndex(activeIndex);
-    }, [isActivePage, resolvedMode, activeIndex, scrollToLineIndex]);
+    }, [isActivePage, isUserScrolling, resolvedMode, activeIndex, scrollToLineIndex]);
 
     const setLineRef = useCallback((index: number, element: HTMLButtonElement | null) => {
       lineRefs.current[index] = element;
@@ -311,8 +335,8 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
         window.clearTimeout(userScrollTimerRef.current);
         userScrollTimerRef.current = null;
       }
-      onSeek(Math.max(0, time + autoOffset));
-    }, [autoOffset, onSeek]);
+      onSeek(Math.max(0, time + appliedOffset));
+    }, [appliedOffset, onSeek]);
 
     if (isLoading) {
       return (
@@ -364,10 +388,15 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
 
     return (
       <div className="lyrics-stage-wrap">
+        <div className="lyric-offset-controls" role="group" aria-label="Lệch nhịp lyric">
+          <button type="button" aria-label="Lời sớm hơn 0,5 giây" onClick={() => adjustOffset(-0.5)}>−0.5s</button>
+          <output aria-live="polite">{manualOffset > 0 ? '+' : ''}{manualOffset.toFixed(1)}s</output>
+          <button type="button" aria-label="Lời muộn hơn 0,5 giây" onClick={() => adjustOffset(0.5)}>+0.5s</button>
+        </div>
         <div
           ref={scrollContainerRef}
           className="lyrics-scroll apple-lyrics-scroll"
-          onTouchStart={pauseAutoScrollForUser}
+          onTouchMove={pauseAutoScrollForUser}
           onWheel={pauseAutoScrollForUser}
         >
           <div className="lyrics-list apple-lyrics-list">
@@ -377,7 +406,6 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(
                 index={index}
                 line={line}
                 state={index === activeIndex ? 'active' : index < activeIndex ? 'past' : 'upcoming'}
-                effectiveTime={index === activeIndex ? effectiveTime : undefined}
                 setLineRef={setLineRef}
                 seekToLine={seekToLine}
               />

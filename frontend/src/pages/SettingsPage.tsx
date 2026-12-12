@@ -23,11 +23,7 @@ import {
 import { useEntitlement } from '../context/EntitlementContext';
 import { useOffline } from '../context/OfflineContext';
 import { usePlayer } from '../context/PlayerContext';
-import {
-  MAX_CROSSFADE_SECONDS,
-  MIN_CROSSFADE_SECONDS,
-  TransitionMode,
-} from '../store/playerStore';
+import { AutoMixControls } from '../components/AutoMixControls';
 import {
   clearBackendCache,
   getApiBaseUrl,
@@ -67,11 +63,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const {
     qualityMode,
     setQualityMode,
-    transitionMode,
-    crossfadeSeconds,
     sponsorBlockEnabled,
-    setTransitionMode,
-    setCrossfadeSeconds,
     setSponsorBlockEnabled,
   } = usePlayer();
   const { deviceId, entitlement, isPro, openUpgradeModal, resetToFree, applyEntitlement } = useEntitlement();
@@ -487,73 +479,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <Sliders size={16} className="accent-text shrink-0" />
                   <span>Chuyển tiếp bài hát</span>
                 </div>
-                <div
-                  className="segmented-control"
-                  style={{ gridTemplateColumns: 'repeat(3, 1fr)', marginBottom: 10 }}
-                >
-                  {(
-                    [
-                      { key: 'off', label: 'Tắt' },
-                      { key: 'automix', label: 'AutoMix' },
-                      { key: 'crossfade', label: 'Đan xen' },
-                    ] as Array<{ key: TransitionMode; label: string }>
-                  ).map((opt) => (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      className={`segmented-btn ${transitionMode === opt.key ? 'is-active' : ''}`}
-                      onClick={() => {
-                        setTransitionMode(opt.key);
-                        if (opt.key === 'automix') {
-                          if (isPro) {
-                            onShowToast('Đã bật AutoMix — Chuyển tiếp thông minh kiểu DJ');
-                          }
-                        } else if (opt.key === 'crossfade') {
-                          onShowToast(`Đã bật Đan xen (${crossfadeSeconds} giây)`);
-                        } else {
-                          onShowToast('Đã tắt chuyển tiếp bài hát');
-                        }
-                      }}
-                    >
-                      {opt.key === 'automix' && !isPro ? 'AutoMix (Pro)' : opt.label}
-                    </button>
-                  ))}
-                </div>
-
-                <p
-                  className="settings-footnote"
-                  style={{ marginBottom: transitionMode === 'crossfade' ? 12 : 0 }}
-                >
-                  {transitionMode === 'automix'
-                    ? 'AutoMix: Chuyển tiếp thông minh kiểu DJ — tự nhận diện outro cuối bài và khớp nhẹ nhịp.'
-                    : transitionMode === 'crossfade'
-                      ? 'Đan xen (Crossfade): Giảm dần âm lượng bài đang phát và tăng dần bài kế tiếp mượt mà.'
-                      : 'Phát hết bài hiện tại rồi mới chuyển sang bài tiếp theo.'}
-                </p>
-
-                {transitionMode === 'crossfade' && (
-                  <div className="crossfade-slider-wrap">
-                    <div className="crossfade-slider-head">
-                      <span>Thời gian đan xen {!isPro ? '(Free tối đa 3s)' : ''}</span>
-                      <strong className="accent-text">{crossfadeSeconds} giây</strong>
-                    </div>
-                    <input
-                      type="range"
-                      className="bin-range-slider"
-                      min={MIN_CROSSFADE_SECONDS}
-                      max={MAX_CROSSFADE_SECONDS}
-                      step={1}
-                      value={crossfadeSeconds}
-                      onChange={(e) => setCrossfadeSeconds(Number(e.target.value))}
-                      aria-label="Thời gian đan xen từ 1 đến 12 giây"
-                    />
-                    <div className="crossfade-slider-scale">
-                      <span>{MIN_CROSSFADE_SECONDS}s</span>
-                      <span>6s</span>
-                      <span>{MAX_CROSSFADE_SECONDS}s</span>
-                    </div>
-                  </div>
-                )}
+                <AutoMixControls />
               </div>
 
               <div className="settings-row-divider" />
