@@ -1118,7 +1118,32 @@ export async function fetchRadioTracks(
   return data.tracks ?? [];
 }
 
-const CLIENT_LYRICS_CACHE_KEY = 'binmusic_lyrics_cache_v2';
+export async function fetchUpNext(
+  seed: Track, continuation: string | null, excludeIds: string[],
+  allowLong: boolean, signal: AbortSignal,
+): Promise<{ tracks: Track[]; continuation: string | null }> {
+  await ensureFreshYouTubeOAuth();
+  const params = new URLSearchParams({
+    video_id: seed.videoID, limit: '20', exclude_ids: excludeIds.slice(0, 50).join(','),
+    allow_long: String(allowLong),
+  });
+  if (continuation) params.set('continuation', continuation);
+  return fetchJson(`/queue/up-next?${params}`, { signal, cache: 'no-store' });
+}
+
+export function getLyricOffset(videoId: string, signal: AbortSignal) {
+  return fetchJson<{ offset_sec: number | null }>(
+    `/lyrics/${encodeURIComponent(videoId)}/offset`, { signal, cache: 'no-store' },
+  );
+}
+
+export function saveLyricOffset(videoId: string, offset: number) {
+  return fetchJson<{ offset_sec: number }>(`/lyrics/${encodeURIComponent(videoId)}/offset`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ offset_sec: offset }),
+  });
+}
+
+const CLIENT_LYRICS_CACHE_KEY = 'binmusic_lyrics_cache_v3';
 const CLIENT_LYRICS_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const CLIENT_LYRICS_MAX = 60;
 const _clientLyricsCache = new Map<string, { lyrics: TrackLyrics | null; expiresAt: number }>();

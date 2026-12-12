@@ -117,6 +117,12 @@ class PersistentSQLiteCache:
                 )
                 """
             )
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS lyric_user_offsets (
+                    owner TEXT NOT NULL, video_id TEXT NOT NULL, offset_sec REAL NOT NULL,
+                    PRIMARY KEY (owner, video_id)
+                )
+            """)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_lyrics_video_id ON lyrics_cache(video_id)"
             )
@@ -230,6 +236,24 @@ class PersistentSQLiteCache:
                 conn.commit()
             except Exception as exc:
                 logger.debug("SQLite set_lyrics error: %s", exc)
+
+    def get_lyric_offset(self, owner: str, video_id: str) -> Optional[float]:
+        with self._lock:
+            row = self._get_conn().execute(
+                "SELECT offset_sec FROM lyric_user_offsets WHERE owner = ? AND video_id = ?",
+                (owner, video_id),
+            ).fetchone()
+        return row[0] if row else None
+
+    def set_lyric_offset(self, owner: str, video_id: str, offset_sec: float) -> None:
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                conn.execute("""
+                    INSERT INTO lyric_user_offsets (owner, video_id, offset_sec)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(owner, video_id) DO UPDATE SET offset_sec = excluded.offset_sec
+                """, (owner, video_id, offset_sec))
 
     def get_track_metadata(self, video_id: str) -> Optional[dict]:
         if not video_id:

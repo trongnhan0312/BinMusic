@@ -56,7 +56,7 @@ SPONSORBLOCK_CACHE_TTL = 24 * 60 * 60  # 24 hours in RAM
 RADIO_CACHE_TTL = 30 * 60  # 30 minutes in RAM
 COLLECTIONS_CACHE_TTL = 60 * 60  # 60 minutes in RAM
 COLLECTION_DETAIL_TTL = 30 * 60  # 30 minutes in RAM
-LYRICS_CACHE_VERSION = "v5"
+LYRICS_CACHE_VERSION = "v6"
 _stream_cache: Dict[str, Tuple[dict, float]] = {}
 _home_cache: Dict[str, Tuple[dict, float]] = {}
 _HOME_CACHE_MAX_ENTRIES = 100
@@ -1067,7 +1067,7 @@ def _is_duplicate_core(candidate: str, reference: str) -> bool:
     return False
 
 
-def _collect_radio_items(node: Any, panel: List[dict], secondary: List[dict], seen: Set[str]) -> None:
+def _collect_radio_items(node: Any, panel: List[dict], secondary: List[dict], seen: Set[str], include_music_metadata: bool = False) -> None:
     if isinstance(node, dict):
         if any(
             k in node
@@ -1092,6 +1092,11 @@ def _collect_radio_items(node: Any, panel: List[dict], secondary: List[dict], se
                             or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
                         }
                     )
+                    if include_music_metadata:
+                        watch = (renderer.get("navigationEndpoint") or {}).get("watchEndpoint") or {}
+                        config = (watch.get("watchEndpointMusicSupportedConfigs") or {}).get("watchEndpointMusicConfig") or {}
+                        target[-1]["music_type"] = config.get("musicVideoType")
+                        target[-1]["category_id"] = renderer.get("categoryId")
                 return
 
         lockup = node.get("lockupViewModel")
@@ -1126,10 +1131,10 @@ def _collect_radio_items(node: Any, panel: List[dict], secondary: List[dict], se
             return
 
         for val in node.values():
-            _collect_radio_items(val, panel, secondary, seen)
+            _collect_radio_items(val, panel, secondary, seen, include_music_metadata)
     elif isinstance(node, list):
         for elem in node:
-            _collect_radio_items(elem, panel, secondary, seen)
+            _collect_radio_items(elem, panel, secondary, seen, include_music_metadata)
 
 
 _RADIO_NOISE_RE = re.compile(
@@ -1288,6 +1293,88 @@ async def fetch_radio_tracks(
 
     diversified = _diversify_artists(filtered, max_consecutive=2)
     return diversified[:limit]
+
+
+_UP_NEXT_CACHE: TTLCache[dict] = TTLCache(max_entries=300)
+_UP_NEXT_NON_MUSIC = re.compile(
+    r"\b(?:highlights?|reaction|trailer|gameplay|bản tin|thời sự|review phim|tóm tắt phim|podcast)\b",
+    re.IGNORECASE,
+)
+_UP_NEXT_MUSIC_TYPES = {"MUSIC_VIDEO_TYPE_ATV", "MUSIC_VIDEO_TYPE_OMV", "MUSIC_VIDEO_TYPE_UGC"}
+
+
+def _radio_panel(node: Any) -> Optional[dict]:
+    if isinstance(node, dict):
+        for key in ("playlistPanelRenderer", "playlistPanelContinuation", "appendContinuationItemsAction"):
+            panel = node.get(key)
+            if isinstance(panel, dict):
+                return panel
+        for value in node.values():
+            if (panel := _radio_panel(value)) is not None:
+                return panel
+    elif isinstance(node, list):
+        for item in node:
+            if (panel := _radio_panel(item)) is not None:
+                return panel
+    return None
+
+
+async def fetch_up_next(
+    video_id: str, continuation: Optional[str], exclude_ids: List[str], limit: int,
+    allow_long: bool = False, cookie_header: Optional[str] = None, oauth_token: Optional[str] = None,
+) -> dict:
+    excluded = {*exclude_ids, video_id}
+    cursor = continuation
+    seen_cursors = {cursor}
+    tracks = []
+    for _ in range(3):
+        key = hashlib.sha256(json.dumps([video_id, cursor, allow_long, cookie_header, oauth_token]).encode()).hexdigest()
+        page = _UP_NEXT_CACHE.get(key)
+        if page is None:
+            body = {"continuation": cursor} if cursor else {
+                "videoId": video_id, "playlistId": f"RDAMVM{video_id}", "params": "wAEB", "isAudioOnly": not allow_long,
+            }
+            async def load_page() -> dict:
+                args = ("https://music.youtube.com/youtubei/v1/next?prettyPrint=false",
+                        "https://music.youtube.com", "WEB_REMIX", "1.20250602.01.00", body)
+                try:
+                    data = await post_innertube(*args, cookie_header=cookie_header, oauth_token=oauth_token)
+                except httpx.HTTPStatusError as exc:
+                    if not (cookie_header or oauth_token) or exc.response.status_code not in (401, 403):
+                        raise
+                    data = await post_innertube(*args)
+                panel = _radio_panel(data) or data
+                items: List[dict] = []
+                _collect_radio_items(panel, items, [], set(), include_music_metadata=True)
+                result = {"items": items, "continuation": _extract_continuation_token(panel)}
+                _UP_NEXT_CACHE.set(key, result, RADIO_CACHE_TTL)
+                return result
+
+            page = await _radio_sf.do(f"up-next:{key}", load_page)
+        candidates = sorted(page["items"], key=lambda item: item.get("music_type") != "MUSIC_VIDEO_TYPE_ATV")
+        for item in candidates:
+            vid = item["videoID"]
+            if vid in excluded:
+                continue
+            kind = item.get("music_type")
+            category = str(item.get("category_id") or "")
+            duration = item["duration"]
+            is_music = kind in _UP_NEXT_MUSIC_TYPES or category == "10"
+            if not allow_long and (not 0 < duration <= 900 or (kind and not is_music)
+                                   or (category and category != "10")
+                                   or (not is_music and (_UP_NEXT_NON_MUSIC.search(item["title"])
+                                                         or item["channelName"] == "YouTube"))):
+                continue
+            excluded.add(vid)
+            tracks.append({key: value for key, value in item.items() if key not in ("music_type", "category_id")})
+        cursor = page["continuation"]
+        if not cursor or cursor in seen_cursors:
+            cursor = None
+            break
+        if len(tracks) >= limit:
+            break
+        seen_cursors.add(cursor)
+    return {"tracks": tracks[:limit], "continuation": cursor}
 
 
 # ---------------------------------------------------------------------------
@@ -3270,9 +3357,7 @@ def _strip_diacritics(text: str) -> str:
     )
 
 
-def _is_mashup_or_long_mix(title: str, duration: float) -> bool:
-    if duration and duration > 480:
-        return True
+def _is_mashup_or_nonstop(title: str) -> bool:
     ascii_title = _strip_diacritics(title)
     return bool(_MASHUP_NONSTOP_RE.search(ascii_title))
 
@@ -3511,12 +3596,17 @@ async def _fetch_youtube_manual_captions(video_id: str) -> Tuple[Optional[List[d
     manual.sort(key=_lang_rank)
     chosen = manual[0]
     base_url = str(chosen["baseUrl"])
+    parsed_url = urlparse(base_url)
+    if (parsed_url.scheme != "https" or parsed_url.hostname not in ("www.youtube.com", "youtube.com", "music.youtube.com")
+            or parsed_url.path != "/api/timedtext"):
+        return None, yt_duration
     sep = "&" if "?" in base_url else "?"
     caption_url = f"{base_url}{sep}fmt=json3"
 
     client = _get_yt_http_client()
     try:
-        resp = await client.get(caption_url, headers={"User-Agent": _USER_AGENT}, timeout=6.0)
+        resp = await client.get(caption_url, headers={"User-Agent": _USER_AGENT},
+                                timeout=6.0, follow_redirects=False)
         if resp.status_code != 200:
             return None, yt_duration
         payload = resp.json()
@@ -3524,7 +3614,7 @@ async def _fetch_youtube_manual_captions(video_id: str) -> Tuple[Optional[List[d
         return None, yt_duration
 
     events = payload.get("events") or []
-    raw_entries: List[Tuple[float, float, str]] = []
+    raw_entries: List[Tuple[float, float, str, List[Tuple[float, str]]]] = []
     for ev in events:
         if not isinstance(ev, dict) or "tStartMs" not in ev:
             continue
@@ -3536,16 +3626,35 @@ async def _fetch_youtube_manual_captions(video_id: str) -> Tuple[Optional[List[d
         start_s = float(ev["tStartMs"]) / 1000.0
         dur_ms = float(ev.get("dDurationMs") or 3000)
         end_s = start_s + max(0.6, min(dur_ms / 1000.0, 10.0))
-        raw_entries.append((start_s, end_s, text))
+        word_cues = []
+        for seg in segs:
+            if not isinstance(seg, dict) or not str(seg.get("utf8") or "").strip():
+                continue
+            offset_ms = seg.get("tOffsetMs")
+            if offset_ms is None and word_cues:
+                word_cues = []
+                break
+            if not isinstance(offset_ms, (type(None), int, float)):
+                continue
+            word_cues.append((start_s + max(0.0, (offset_ms or 0) / 1000), str(seg["utf8"]).strip()))
+        raw_entries.append((start_s, end_s, text, word_cues))
 
     if len(raw_entries) < 3:
         return None, yt_duration
 
     out: List[dict] = []
-    for idx, (start_s, end_s, text) in enumerate(raw_entries):
+    for idx, (start_s, end_s, text, word_cues) in enumerate(raw_entries):
         next_start = raw_entries[idx + 1][0] if idx + 1 < len(raw_entries) else end_s
         clamped_end = max(start_s + 0.5, min(end_s, next_start))
         clean_text, words = _build_word_timings(text, start_s, clamped_end)
+        if len(word_cues) > 1 and all(
+            left[0] < right[0] < clamped_end for left, right in zip(word_cues, word_cues[1:])
+        ):
+            words = [
+                {"id": word_index, "text": word, "startTime": time,
+                 "endTime": word_cues[word_index + 1][0] if word_index + 1 < len(word_cues) else clamped_end}
+                for word_index, (time, word) in enumerate(word_cues)
+            ]
         out.append(
             {
                 "id": idx,
@@ -3563,11 +3672,11 @@ async def fetch_lyrics(
     artist: str = "",
     duration: float = 0.0,
     video_id: Optional[str] = None,
-    effective_start: float = 0.0,
 ) -> dict:
     clean_vid = validate_video_id(video_id)
     if clean_vid and not title.strip():
-        metadata = (await search_youtube(clean_vid))[0]
+        matches = await search_youtube(clean_vid)
+        metadata = next((track for track in matches if track.get("videoID") == clean_vid), {})
         title = metadata.get("title") or title
         artist = artist or metadata.get("channelName") or ""
         duration = duration or float(metadata.get("duration") or 0)
@@ -3590,6 +3699,8 @@ async def fetch_lyrics(
 
         payload = await _fetch_lyrics_uncached(title, artist, duration, clean_vid)
         payload.setdefault("auto_offset", 0.0)
+        payload.setdefault("offset_sec", 0.0)
+        payload.setdefault("suggested_offset_sec", 0.0)
         payload.setdefault("lrc_duration", None)
         ttl = LYRICS_PERSISTENT_TTL if payload.get("type") != "none" else LYRICS_MISS_TTL
         _lyrics_cache.set(cache_key, payload, min(ttl, LYRICS_CACHE_TTL))
@@ -3599,21 +3710,7 @@ async def fetch_lyrics(
     payload = _lyrics_cache.get(cache_key)
     if payload is None:
         payload = await _lyrics_sf.do(cache_key, resolve)
-    if effective_start > 0 and payload.get("type") == "synced" and payload.get("source") == "LRCLib":
-        return {**payload, "auto_offset": -effective_start}
     return payload
-
-
-def _compute_auto_lyric_offset(duration: float, lrc_duration: float, intro_end: float, first_line: float) -> float:
-    if duration <= 0 or lrc_duration <= 0:
-        return 0.0
-    difference = duration - lrc_duration
-    if not 1.5 <= difference <= 22.0:
-        return 0.0
-    if intro_end > 0:
-        return intro_end
-    # Keep early vocals from being pushed past 35 seconds by the duration estimate.
-    return round(min(difference, 35.0 - first_line) if first_line < 35 else difference, 2)
 
 
 async def _fetch_lyrics_uncached(
@@ -3622,7 +3719,7 @@ async def _fetch_lyrics_uncached(
     duration: float,
     video_id: Optional[str],
 ) -> dict:
-    if _is_mashup_or_long_mix(title, duration):
+    if _is_mashup_or_nonstop(title):
         return {
             "type": "none", "synced": False, "isSynced": False, "lines": [], "source": "BinMusic",
             "reason": "Không hỗ trợ lời bài hát cho bản Mix/Nonstop",
@@ -3638,6 +3735,7 @@ async def _fetch_lyrics_uncached(
     if cleaned_title and cleaned_artist:
         queries.append({"track_name": cleaned_title})
     plain_hit = None
+    delayed = None
     for params in queries:
         try:
             response = await client.get(
@@ -3674,28 +3772,38 @@ async def _fetch_lyrics_uncached(
         if candidates and plain_hit is None:
             plain_hit = candidates[0][-1]
         for wrong_version, difference, _, _, lrc_duration, hit in candidates:
-            if wrong_version or (duration > 0 and difference > 25) or not isinstance(hit.get("syncedLyrics"), str):
+            delta = duration - lrc_duration
+            if (wrong_version or duration <= 0 or lrc_duration <= 0
+                    or not (difference <= 3 or 4 <= delta <= 25)
+                    or not isinstance(hit.get("syncedLyrics"), str)):
                 continue
             synced = hit["syncedLyrics"]
             lines = _parse_lrc(synced)
             if not lines:
                 continue
-            intro_end = 0.0
-            if video_id and 1.5 <= duration - lrc_duration <= 22.0:
-                sponsor = await fetch_sponsorblock_segments(video_id)
-                intro_end = max((
-                    segment["end"] for segment in sponsor["segments"]
-                    if segment.get("category") == "music_offtopic"
-                    and 0 <= segment["start"] <= 0.5 and segment["end"] <= duration
-                ), default=0.0)
-            return {
+            offset = round(delta, 1) if delta >= 4 else 0.0
+            result = {
                 "type": "synced", "synced": True, "isSynced": True, "lines": lines,
-                "source": "LRCLib", "isRemix": is_remix,
-                "synced_lyrics": synced,
+                "source": "LRCLib", "isRemix": is_remix, "synced_lyrics": synced,
                 "plain_lyrics": hit.get("plainLyrics") or "\n".join(line["text"] for line in lines),
-                "auto_offset": _compute_auto_lyric_offset(duration, lrc_duration, intro_end, lines[0]["time"]),
-                "lrc_duration": lrc_duration or None,
+                "auto_offset": offset, "offset_sec": 0.0,
+                "suggested_offset_sec": offset, "lrc_duration": lrc_duration,
             }
+            if difference <= 3:
+                return result
+            if delayed is None or offset < delayed["suggested_offset_sec"]:
+                delayed = result
+
+    if video_id:
+        yt_captions, yt_duration = await _fetch_youtube_manual_captions(video_id)
+        if yt_captions and (duration <= 0 or yt_duration <= 0 or abs(duration - yt_duration) <= 3):
+            return {
+                "type": "synced", "synced": True, "isSynced": True, "lines": yt_captions,
+                "source": "YouTube Transcript", "isRemix": is_remix, "lrc_duration": yt_duration or None,
+            }
+
+    if delayed:
+        return delayed
 
     if plain_hit:
         plain_lines = _strip_lrc_to_plain_lines(plain_hit.get("plainLyrics") or plain_hit.get("syncedLyrics") or "")
@@ -3706,20 +3814,6 @@ async def _fetch_lyrics_uncached(
                 "plain": plain_text, "plainLyrics": plain_text, "plain_lyrics": plain_text,
                 "source": "LRCLib", "isRemix": is_remix,
                 "note": "Lời bài hát này chưa hỗ trợ chạy theo nhịp",
-            }
-
-    # Captions already use the video's timeline and need no LRCLib offset.
-    if video_id:
-        yt_captions, yt_duration = await _fetch_youtube_manual_captions(video_id)
-        if _is_mashup_or_long_mix(title, duration or yt_duration):
-            return {
-                "type": "none", "synced": False, "isSynced": False, "lines": [], "source": "BinMusic",
-                "reason": "Không hỗ trợ lời bài hát cho bản Mix/Nonstop",
-            }
-        if yt_captions:
-            return {
-                "type": "synced", "synced": True, "isSynced": True, "lines": yt_captions,
-                "source": "YouTube Transcript", "isRemix": is_remix,
             }
 
     return {

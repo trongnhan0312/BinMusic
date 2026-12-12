@@ -1768,6 +1768,8 @@ export function setStoredAudioQualityMode(mode: AudioQualityMode): void {
 
 export interface PersistedPlaybackState {
   lastQueue: Track[];
+  radioSeed?: Track;
+  radioContinuation?: string | null;
   lastIndex: number;
   lastPosition: number;
   wasPlayingBeforeSuspend: boolean;
@@ -1805,6 +1807,8 @@ export function savePersistedPlaybackState(state: PersistedPlaybackState): void 
     }
     const payload: PersistedPlaybackState = {
       lastQueue: savedQueue,
+      radioSeed: state.radioSeed,
+      radioContinuation: state.radioContinuation,
       lastIndex: savedIndex,
       lastPosition: Number.isFinite(state.lastPosition) && state.lastPosition >= 0 ? state.lastPosition : 0,
       wasPlayingBeforeSuspend: Boolean(state.wasPlayingBeforeSuspend),
@@ -1832,6 +1836,8 @@ export function loadPersistedPlaybackState(): PersistedPlaybackState | null {
     }
     return {
       lastQueue: parsed.lastQueue,
+      radioSeed: parsed.radioSeed,
+      radioContinuation: typeof parsed.radioContinuation === 'string' ? parsed.radioContinuation : null,
       lastIndex: parsed.lastIndex,
       lastPosition:
         typeof parsed.lastPosition === 'number' && Number.isFinite(parsed.lastPosition) && parsed.lastPosition >= 0

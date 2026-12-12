@@ -182,6 +182,18 @@ async def _refresh_session(request: Request, store, account: dict) -> dict:
     return current
 
 
+async def get_youtube_access_token(request: Request, store) -> str | None:
+    account = await get_google_session(request, store)
+    if not account:
+        return None
+    try:
+        if account["expires_at"] <= time.time() + 60:
+            account = await _refresh_session(request, store, account)
+        return account["access_token"]
+    except (HTTPException, httpx.HTTPError, ValueError):
+        return None
+
+
 def _activity_video_ids(items: list[dict]) -> list[str]:
     ids = []
     for item in items:

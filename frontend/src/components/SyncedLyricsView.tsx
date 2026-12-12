@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDownCircle, Loader2, Music2, Quote } from 'lucide-react';
+import { changeLyricOffset, readLyricOffset, syncLyricOffset } from '../utils/lyricOffset';
 import { fetchTrackLyrics } from '../services/api';
 import { LyricLine, LyricWord, Track, TrackLyrics } from '../types/music';
 
@@ -10,8 +11,7 @@ interface SyncedLyricsViewProps {
   isActivePage: boolean;
   isAudioLoading?: boolean;
   audioDuration?: number;
-  lyricIntroStart: number;
-  getAudioElement: () => HTMLAudioElement | null;
+  getAccuratePlaybackTimeSec: (offset?: number, requirePlaying?: boolean, videoId?: string) => number | null;
   onSeek: (time: number) => void;
 }
 
@@ -116,33 +116,48 @@ export const SyncedLyricsView: React.FC<SyncedLyricsViewProps> = React.memo(
     isActivePage,
     isAudioLoading = false,
     audioDuration = 0,
-    lyricIntroStart,
-    getAudioElement,
+    getAccuratePlaybackTimeSec,
     onSeek,
   }) => {
     const [lyrics, setLyrics] = useState<TrackLyrics | null>(null);
     const [isLoading, setIsLoading] = useState(true);
     const [activeIndex, setActiveIndex] = useState(-1);
     const activeIndexRef = useRef(-1);
-    const offsetKey = `binmusic.lyric.offset.${track.videoID}`;
-    const [manualOffset, setManualOffset] = useState(() => {
-      try { return Math.min(15, Math.max(-15, Number(localStorage.getItem(offsetKey)) || 0)); }
-      catch { return 0; }
-    });
-    const adjustOffset = (delta: number) => {
-      const value = Math.min(15, Math.max(-15, manualOffset + delta));
+    const [manualOffset, setManualOffset] = useState(() => readLyricOffset(track.videoID).value);
+    const manualOffsetRef = useRef(manualOffset);
+    const [showOffsets, setShowOffsets] = useState(false);
+
+    useEffect(() => {
+      if (!isActivePage) return;
+      const controller = new AbortController();
+      const sync = () => {
+        void syncLyricOffset(track.videoID, controller.signal).then(value => {
+          if (value !== null && !controller.signal.aborted) {
+            manualOffsetRef.current = value;
+            setManualOffset(value);
+          }
+        }).catch(() => {});
+      };
+      sync();
+      window.addEventListener('online', sync);
+      return () => {
+        controller.abort();
+        window.removeEventListener('online', sync);
+      };
+    }, [isActivePage, track.videoID]);
+
+    const adjustOffset = (delta: number | null) => {
+      const value = changeLyricOffset(track.videoID, delta === null ? 0 : manualOffsetRef.current + delta);
+      manualOffsetRef.current = value;
       setManualOffset(value);
-      try { localStorage.setItem(offsetKey, String(value)); } catch { /* Playback keeps its in-memory offset. */ }
     };
     const [isUserScrolling, setIsUserScrolling] = useState(false);
 
     const scrollContainerRef = useRef<HTMLDivElement | null>(null);
     const lineRefs = useRef<Record<number, HTMLButtonElement | null>>({});
-    const userScrollPauseUntilRef = useRef<number>(0);
     const userScrollTimerRef = useRef<number | null>(null);
     useEffect(() => {
       setIsUserScrolling(false);
-      userScrollPauseUntilRef.current = 0;
       if (userScrollTimerRef.current !== null) {
         window.clearTimeout(userScrollTimerRef.current);
         userScrollTimerRef.current = null;
@@ -173,12 +188,11 @@ export const SyncedLyricsView: React.FC<SyncedLyricsViewProps> = React.memo(
       return 'synced';
     }, [lyrics, normalizedLines.length]);
 
-    const queryDuration = Math.round(audioDuration > 0 ? audioDuration : track.duration || 0);
+    const queryDuration = Math.round((audioDuration > 0 ? audioDuration : track.duration || 0) * 10) / 10;
 
     useEffect(() => {
       let active = true;
       const controller = new AbortController();
-      userScrollPauseUntilRef.current = 0;
       setIsLoading(true);
       setLyrics(null);
       const timerId = window.setTimeout(() => {
@@ -200,12 +214,9 @@ export const SyncedLyricsView: React.FC<SyncedLyricsViewProps> = React.memo(
       };
     }, [track.videoID, track.title, track.channelName, queryDuration]);
 
-    // The deck uses absolute media time even after SponsorBlock seeks past the intro.
-    const autoOffset = lyrics?.source === 'LRCLib' && lyricIntroStart > 0
-      ? lyricIntroStart : (lyrics?.auto_offset ?? 0);
-    const appliedOffset = autoOffset + manualOffset;
-    const sampleTime = useCallback((mediaTime: number) => {
-      const time = mediaTime - appliedOffset + 0.12;
+    const autoOffset = lyrics?.suggested_offset_sec ?? lyrics?.auto_offset ?? 0;
+    const sampleTime = useCallback((heardTime: number) => {
+      const time = heardTime - autoOffset;
       let lo = 0;
       let hi = normalizedLines.length;
       while (lo < hi) {
@@ -229,33 +240,22 @@ export const SyncedLyricsView: React.FC<SyncedLyricsViewProps> = React.memo(
         if (element.style.getPropertyValue('--word-pct') !== pct) element.style.setProperty('--word-pct', pct);
         element.classList.toggle('is-singing', progress > 0 && progress < 1);
       });
-    }, [appliedOffset, normalizedLines]);
+    }, [autoOffset, normalizedLines]);
 
     useEffect(() => {
-      if (!isActivePage || resolvedMode !== 'synced') return;
-      if (isPlaying && !isAudioLoading) return;
-      sampleTime(getAudioElement()?.currentTime ?? currentTime);
-    }, [activeIndex, currentTime, getAudioElement, isActivePage, isAudioLoading, isPlaying, resolvedMode, sampleTime]);
+      if (!isActivePage || resolvedMode !== 'synced' || isAudioLoading || isPlaying) return;
+      const time = getAccuratePlaybackTimeSec(manualOffset, false, track.videoID);
+      if (time !== null) sampleTime(time);
+    }, [activeIndex, currentTime, getAccuratePlaybackTimeSec, isActivePage, isAudioLoading, isPlaying,
+        manualOffset, resolvedMode, sampleTime, track.videoID]);
 
     useEffect(() => {
       if (!isActivePage || resolvedMode !== 'synced' || !isPlaying || isAudioLoading) return;
       let frame = 0;
-      let lastTime = -1;
-      let lastTick = 0;
-      let lastDeck: HTMLAudioElement | null = null;
-      const tick = (now: number) => {
+      const tick = () => {
         if (document.hidden) { frame = 0; return; }
-        const deck = getAudioElement();
-        if (deck) {
-          const time = deck.currentTime;
-          const advancing = !deck.paused && !deck.seeking && !deck.ended && deck.readyState >= 3;
-          if (deck !== lastDeck || time !== lastTime || !advancing) {
-            lastDeck = deck;
-            lastTime = time;
-            lastTick = now;
-          }
-          sampleTime(time + (advancing ? Math.min((now - lastTick) / 1000, 0.35) * deck.playbackRate : 0));
-        }
+        const time = getAccuratePlaybackTimeSec(manualOffset, true, track.videoID);
+        if (time !== null) sampleTime(time);
         frame = requestAnimationFrame(tick);
       };
       const onVisibility = () => {
@@ -263,7 +263,6 @@ export const SyncedLyricsView: React.FC<SyncedLyricsViewProps> = React.memo(
           cancelAnimationFrame(frame);
           frame = 0;
         } else if (!frame) {
-          lastDeck = null;
           frame = requestAnimationFrame(tick);
         }
       };
@@ -273,7 +272,7 @@ export const SyncedLyricsView: React.FC<SyncedLyricsViewProps> = React.memo(
         cancelAnimationFrame(frame);
         document.removeEventListener('visibilitychange', onVisibility);
       };
-    }, [getAudioElement, isActivePage, isAudioLoading, isPlaying, resolvedMode, sampleTime]);
+    }, [getAccuratePlaybackTimeSec, isActivePage, isAudioLoading, isPlaying, manualOffset, resolvedMode, sampleTime, track.videoID]);
 
     const scrollToLineIndex = useCallback((idx: number) => {
       if (idx < 0) return;
@@ -295,7 +294,6 @@ export const SyncedLyricsView: React.FC<SyncedLyricsViewProps> = React.memo(
     }, []);
 
     const pauseAutoScrollForUser = useCallback(() => {
-      userScrollPauseUntilRef.current = Date.now() + USER_SCROLL_PAUSE_MS;
       setIsUserScrolling(true);
       if (userScrollTimerRef.current !== null) {
         window.clearTimeout(userScrollTimerRef.current);
@@ -307,7 +305,6 @@ export const SyncedLyricsView: React.FC<SyncedLyricsViewProps> = React.memo(
     }, []);
 
     const resumeAutoScrollNow = useCallback(() => {
-      userScrollPauseUntilRef.current = 0;
       setIsUserScrolling(false);
       if (userScrollTimerRef.current !== null) {
         window.clearTimeout(userScrollTimerRef.current);
@@ -316,10 +313,10 @@ export const SyncedLyricsView: React.FC<SyncedLyricsViewProps> = React.memo(
       scrollToLineIndex(activeIndex);
     }, [activeIndex, scrollToLineIndex]);
 
-    // Smooth vertical auto-scroll centered inside .lyrics-scroll (paused 4s when user manually scrolls)
+    // Smooth vertical auto-scroll centered inside .lyrics-scroll (paused while the user reads ahead)
     useEffect(() => {
       if (!isActivePage || resolvedMode !== 'synced' || activeIndex < 0) return;
-      if (isUserScrolling || Date.now() < userScrollPauseUntilRef.current) return;
+      if (isUserScrolling) return;
       scrollToLineIndex(activeIndex);
     }, [isActivePage, isUserScrolling, resolvedMode, activeIndex, scrollToLineIndex]);
 
@@ -329,14 +326,13 @@ export const SyncedLyricsView: React.FC<SyncedLyricsViewProps> = React.memo(
 
     const seekToLine = useCallback((time: number | null) => {
       if (time === null) return;
-      userScrollPauseUntilRef.current = 0;
       setIsUserScrolling(false);
       if (userScrollTimerRef.current !== null) {
         window.clearTimeout(userScrollTimerRef.current);
         userScrollTimerRef.current = null;
       }
-      onSeek(Math.max(0, time + appliedOffset));
-    }, [appliedOffset, onSeek]);
+      onSeek(Math.max(0, time + autoOffset - manualOffset));
+    }, [autoOffset, manualOffset, onSeek]);
 
     if (isLoading) {
       return (
@@ -389,13 +385,21 @@ export const SyncedLyricsView: React.FC<SyncedLyricsViewProps> = React.memo(
     return (
       <div className="lyrics-stage-wrap">
         <div className="lyric-offset-controls" role="group" aria-label="Lệch nhịp lyric">
-          <button type="button" aria-label="Lời sớm hơn 0,5 giây" onClick={() => adjustOffset(-0.5)}>−0.5s</button>
-          <output aria-live="polite">{manualOffset > 0 ? '+' : ''}{manualOffset.toFixed(1)}s</output>
-          <button type="button" aria-label="Lời muộn hơn 0,5 giây" onClick={() => adjustOffset(0.5)}>+0.5s</button>
+          <button type="button" aria-expanded={showOffsets} onClick={() => setShowOffsets(open => !open)}>
+            Độ lệch lời <output aria-live="polite">{manualOffset > 0 ? '+' : ''}{manualOffset.toFixed(1)}s</output>
+          </button>
+          {showOffsets && <div className="lyric-offset-steps">
+            <button type="button" aria-label="Lời muộn hơn 0,5 giây" onClick={() => adjustOffset(-0.5)}>−0.5s</button>
+            <button type="button" aria-label="Lời muộn hơn 0,1 giây" onClick={() => adjustOffset(-0.1)}>−0.1s</button>
+            <button type="button" aria-label="Đặt lại độ lệch lời" onClick={() => adjustOffset(null)}>0.0s</button>
+            <button type="button" aria-label="Lời sớm hơn 0,1 giây" onClick={() => adjustOffset(0.1)}>+0.1s</button>
+            <button type="button" aria-label="Lời sớm hơn 0,5 giây" onClick={() => adjustOffset(0.5)}>+0.5s</button>
+          </div>}
         </div>
         <div
           ref={scrollContainerRef}
           className="lyrics-scroll apple-lyrics-scroll"
+          onClick={() => setShowOffsets(true)}
           onTouchMove={pauseAutoScrollForUser}
           onWheel={pauseAutoScrollForUser}
         >

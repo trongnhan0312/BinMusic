@@ -509,7 +509,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     )}
                   </div>
                   <div className="settings-modern-row-sub">
-                    SponsorBlock · cắt intro nói chuyện &amp; nối trước outro
+                    SponsorBlock · bỏ qua intro/outro được đánh dấu, tùy chọn khi dùng AutoMix
                   </div>
                 </div>
                 <button

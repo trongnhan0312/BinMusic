@@ -79,6 +79,7 @@ try:
         fetch_initial_home,
         fetch_lyrics,
         fetch_radio_tracks,
+        fetch_up_next,
         fetch_remote_playlist_tracks,
         fetch_search_suggestions,
         fetch_sponsorblock_segments,
@@ -137,6 +138,7 @@ except ImportError:
         fetch_initial_home,
         fetch_lyrics,
         fetch_radio_tracks,
+        fetch_up_next,
         fetch_remote_playlist_tracks,
         fetch_search_suggestions,
         fetch_sponsorblock_segments,
@@ -2433,6 +2435,32 @@ async def api_stream_resolve(
     }
 
 
+@protected_router.get("/queue/up-next")
+async def api_up_next(
+    request: Request, response: Response,
+    video_id: str = Query(...),
+    continuation: Optional[str] = Query(None, max_length=4096),
+    exclude_ids: str = Query("", max_length=599),
+    limit: int = Query(20, ge=1, le=20),
+    allow_long: bool = Query(False),
+    x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
+) -> dict:
+    clean_vid = validate_video_id(video_id)
+    if not clean_vid:
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    excluded = [vid for item in exclude_ids.split(",")[:50] if (vid := validate_video_id(item))]
+    token = (request.headers.get("x-youtube-tv-access-token") or request.cookies.get("tv_access_token")
+             or _extract_bearer_or_oauth(request.headers.get("authorization"), request.headers.get("x-youtube-oauth")))
+    if not token:
+        token = await google_oauth.get_youtube_access_token(request, licensing_store)
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await fetch_up_next(clean_vid, continuation, excluded, limit, allow_long, x_youtube_cookie, token)
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.info("YouTube Music up-next unavailable: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="YouTube Music Radio is unavailable") from exc
+
+
 @protected_router.get("/radio/{video_id}")
 async def api_radio_by_id(
     video_id: str,
@@ -2499,7 +2527,7 @@ async def api_lyrics(
     effective_start: float = Query(0.0, ge=0, le=86400),
     v: Optional[str] = Query(None),
 ) -> dict:
-    result = await fetch_lyrics(title=title, artist=artist, duration=duration, video_id=v, effective_start=effective_start)
+    result = await fetch_lyrics(title=title, artist=artist, duration=duration, video_id=v)
     return {"lyrics": result}
 
 
@@ -2513,8 +2541,44 @@ async def api_lyrics_by_video(
 ) -> dict:
     if not validate_video_id(video_id):
         raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
-    result = await fetch_lyrics(title=title, artist=artist, duration=duration, video_id=video_id, effective_start=effective_start)
+    result = await fetch_lyrics(title=title, artist=artist, duration=duration, video_id=video_id)
     return {"lyrics": result}
+
+
+class LyricOffsetPayload(BaseModel):
+    offset_sec: float = Field(ge=-15.0, le=15.0, allow_inf_nan=False)
+
+
+async def _lyric_offset_owner(request: Request) -> str:
+    account = await google_oauth.get_google_session(request, licensing_store)
+    if account:
+        return f"account:{normalize_email(account['email'])}"
+    device = _resolve_request_device_id(request)
+    if not device:
+        raise HTTPException(status_code=400, detail="Device ID required")
+    return f"device:{device}"
+
+
+@protected_router.get("/lyrics/{video_id}/offset")
+async def api_lyric_offset(request: Request, response: Response, video_id: str) -> dict:
+    clean_vid = validate_video_id(video_id)
+    if not clean_vid:
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    owner = await _lyric_offset_owner(request)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"offset_sec": await asyncio.to_thread(persistent_cache.get_lyric_offset, owner, clean_vid)}
+
+
+@protected_router.put("/lyrics/{video_id}/offset")
+async def api_save_lyric_offset(request: Request, response: Response, video_id: str, payload: LyricOffsetPayload) -> dict:
+    clean_vid = validate_video_id(video_id)
+    if not clean_vid:
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    owner = await _lyric_offset_owner(request)
+    offset = round(payload.offset_sec, 1)
+    await asyncio.to_thread(persistent_cache.set_lyric_offset, owner, clean_vid, offset)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"offset_sec": offset}
 
 
 @protected_router.get("/sponsorblock/{video_id}")

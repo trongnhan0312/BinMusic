@@ -110,6 +110,7 @@ export interface TrackLyrics {
   plain?: string;
   plainLyrics?: string;
   auto_offset?: number;
+  suggested_offset_sec?: number;
   lrc_duration?: number | null;
   synced?: boolean;
   isSynced: boolean;

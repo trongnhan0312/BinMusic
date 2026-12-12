@@ -152,10 +152,10 @@ const FullPlayerLyricsSection: React.FC<{
   isPlaying: boolean;
   isActivePage: boolean;
   isAudioLoading: boolean;
-  getAudioElement: () => HTMLAudioElement | null;
+  getAccuratePlaybackTimeSec: (offset?: number, requirePlaying?: boolean, videoId?: string) => number | null;
   onSeek: (seconds: number) => void;
-}> = React.memo(({ track, isPlaying, isActivePage, isAudioLoading, getAudioElement, onSeek }) => {
-  const { currentTime, lyricIntroStart, mediaDuration } = usePlayerProgress();
+}> = React.memo(({ track, isPlaying, isActivePage, isAudioLoading, getAccuratePlaybackTimeSec, onSeek }) => {
+  const { currentTime, mediaDuration } = usePlayerProgress();
   return (
     <SyncedLyricsView
       key={track.videoID}
@@ -165,8 +165,7 @@ const FullPlayerLyricsSection: React.FC<{
       isActivePage={isActivePage}
       isAudioLoading={isAudioLoading}
       audioDuration={mediaDuration}
-      lyricIntroStart={lyricIntroStart}
-      getAudioElement={getAudioElement}
+      getAccuratePlaybackTimeSec={getAccuratePlaybackTimeSec}
       onSeek={onSeek}
     />
   );
@@ -211,6 +210,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
     cancelSleepTimer,
     showAirPlayPicker,
     getAudioElement,
+    getAccuratePlaybackTimeSec,
     getAnalyserNode,
   } = usePlayer();
 
@@ -721,10 +721,12 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
 
   const repeatLabel =
     repeatMode === 'off' ? 'Tắt lặp' : repeatMode === 'all' ? 'Lặp tất' : 'Lặp 1';
-  const transitionLabel = djTransitionLabel || (transitionMode === 'off' ? 'Tắt mix'
+  const transitionLabel = transitionMode === 'off' ? 'Tắt mix'
     : transitionMode === 'crossfade' ? 'Crossfade'
     : transitionMode === 'filter' ? 'Filter Sweep'
-    : transitionMode === 'beatmatch' ? 'Beatmatch' : 'AutoMix DJ');
+    : transitionMode === 'beatmatch' ? 'Beatmatch' : 'AutoMix DJ';
+  const mixStatus = transitionMode === 'beatmatch' && (djTransitionLabel === 'Crossfade' || djTransitionLabel === 'DJ Echo')
+    ? `Dự phòng · ${djTransitionLabel}` : djTransitionLabel;
 
   const formatSpeed = (rate: number) => `${Number.isInteger(rate) ? rate.toFixed(0) : rate}x`;
   const activeCoverUrl = isPlayingAd && currentAd ? currentAd.cover : thumbUrl;
@@ -771,7 +773,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
               {isPlayingAd ? 'QUẢNG CÁO' : centerPage === 1 ? 'LỜI BÀI HÁT' : 'ĐANG PHÁT'}
             </span>
             {isBuffering && <span className="fp-status-pill">Đang đệm mạng...</span>}
-            {!isBuffering && djTransitionLabel && <span className="fp-status-pill fp-dj-sync">{djTransitionLabel}</span>}
+            {!isBuffering && mixStatus && <span className="fp-status-pill fp-dj-sync">{mixStatus}</span>}
             {!isBuffering && sleepTimerRemaining !== null && (
               <span className="fp-status-pill">Tắt sau {formatTime(sleepTimerRemaining)}</span>
             )}
@@ -870,7 +872,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
                 isPlaying={isPlaying}
                 isActivePage={isOpen && centerPage === 1 && !isPlayingAd}
                 isAudioLoading={isLoading || isBuffering}
-                getAudioElement={getAudioElement}
+                getAccuratePlaybackTimeSec={getAccuratePlaybackTimeSec}
                 onSeek={seek}
               />
             </div>
