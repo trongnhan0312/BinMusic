@@ -1,5 +1,3 @@
-import type { TransitionMode } from '../store/playerStore';
-
 export interface DjMetadata {
   bpm: number;
   first_beat: number;
@@ -46,7 +44,7 @@ export function planDjTransition(
   end: number,
   incomingStart: number,
   playbackRate: number,
-  mode: Exclude<TransitionMode, 'off'>,
+  mode: 'automix' | 'crossfade',
   requestedSeconds: number,
 ): DjTransition {
   const cueOut = Math.min(end, outgoing?.cue_out || end);
@@ -70,9 +68,9 @@ export function planDjTransition(
   const inEnergy = meanEnergy(incoming?.energy_profile ?? [], incomingAt, incomingAt + 6);
   const energyChange = outEnergy > 0 && inEnergy > 0 && Math.min(outEnergy, inEnergy) < 0.55 * Math.max(outEnergy, inEnergy);
   const match = outBpm > 0 && inBpm > 0 && Math.abs(inBpm / outBpm - 1) <= 0.070001 &&
-    (mode === 'beatmatch' || !energyChange);
+    !energyChange;
 
-  if (match && mode !== 'filter' && incoming?.downbeats.includes(incomingAt)) {
+  if (match && incoming?.downbeats.includes(incomingAt)) {
     // Keep complete bars inside the chosen duration and the playable outro.
     const maxBars = Math.min(16, Math.floor(seconds * playbackRate / bar));
     const bars = maxBars >= 16 ? 16 : maxBars >= 8 ? 8 : maxBars;
@@ -91,7 +89,7 @@ export function planDjTransition(
       };
     }
   }
-  if (mode !== 'filter' && (!outBpm || !inBpm)) return fallback;
+  if (!outBpm || !inBpm) return fallback;
   return { ...fallback, kind: 'filter', incomingAt, echoDelay: period / playbackRate };
 }
 

@@ -47,7 +47,6 @@ import {
   detectNetworkQuality,
   formatAudioErrorMessage,
   getNetworkConnection,
-  isDjTransitionMode,
   getPersistentAudioDecks,
   getStoredAudioQuality,
   getStoredAudioQualityMode,
@@ -261,9 +260,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [crossfadeSeconds, setCrossfadeSecondsState] = useState<number>(() =>
     getStoredCrossfadeSeconds()
   );
-  const [sponsorBlockEnabled, setSponsorBlockEnabledState] = useState<boolean>(() =>
+  const [sponsorBlockPreference, setSponsorBlockPreference] = useState<boolean>(() =>
     getStoredSponsorBlockEnabled()
   );
+  const sponsorBlockEnabled = canUseAutoMix && (transitionMode === 'automix' || sponsorBlockPreference);
   const [isPlayingAd, setIsPlayingAd] = useState(false);
   const [currentAd, setCurrentAd] = useState<AudioAd | null>(null);
   const [songsSinceLastAd, setSongsSinceLastAdState] = useState<number>(() =>
@@ -304,7 +304,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Strictly enforce FREE-tier limits whenever entitlement loads or downgrades (e.g. upon logout)
   useEffect(() => {
     if (!canUseAutoMix) {
-      if (isDjTransitionMode(transitionModeRef.current)) {
+      if (transitionModeRef.current === 'automix') {
         transitionModeRef.current = 'off';
         setTransitionModeState('off');
       }
@@ -315,20 +315,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           reason: 'free-tier-downgrade',
         });
       }
-      if (sponsorBlockEnabledRef.current) {
-        sponsorBlockEnabledRef.current = false;
-        setSponsorBlockEnabledState(false);
-        setStoredSponsorBlockEnabled(false);
-        sponsorOutroAtRef.current = null;
-        activeSponsorRawRef.current = [];
-        activeSponsorTimelineRef.current = null;
-        nextDeckSponsorRawRef.current = [];
-        nextDeckSponsorTimelineRef.current = null;
-        skippedSegmentIdsRef.current.clear();
-      }
     } else {
       const preferredMode = getStoredTransitionMode();
-      if (isDjTransitionMode(preferredMode) && transitionModeRef.current === 'off') {
+      if (preferredMode === 'automix' && transitionModeRef.current === 'off') {
         transitionModeRef.current = preferredMode;
         setTransitionModeState(preferredMode);
       }
@@ -514,19 +503,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         );
         return;
       }
-      sponsorBlockEnabledRef.current = enabled;
-      setSponsorBlockEnabledState(enabled);
+      if (transitionMode === 'automix') return;
+      setSponsorBlockPreference(enabled);
       setStoredSponsorBlockEnabled(enabled);
-      if (!enabled) {
-        sponsorOutroAtRef.current = null;
-        activeSponsorRawRef.current = [];
-        activeSponsorTimelineRef.current = null;
-        nextDeckSponsorRawRef.current = [];
-        nextDeckSponsorTimelineRef.current = null;
-        skippedSegmentIdsRef.current.clear();
-      }
     },
-    [openUpgradeModal]
+    [openUpgradeModal, transitionMode]
   );
 
   // Persistent Dual-Deck HTMLAudioElements (deckA <-> deckB) for zero-stutter AutoMix/Crossfade handoff
@@ -725,9 +706,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const setTransitionMode = useCallback(
     (mode: TransitionMode) => {
-      if (isDjTransitionMode(mode) && !canUseAutoMixRef.current) {
+      if (mode === 'automix' && !canUseAutoMixRef.current) {
         openUpgradeModal(
-          'AutoMix DJ thông minh là tính năng BinMusic Pro. Nâng cấp Pro hoặc nhập License Key để mở khóa (bản Free hỗ trợ Đan xen tối đa 3 giây).'
+          'AutoMix DJ thông minh là tính năng BinMusic Pro. Nâng cấp Pro hoặc nhập License Key để mở khóa.'
         );
         return;
       }
@@ -736,6 +717,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       stopAndResetNextDeck();
       applyOutputGain(1);
       transitionModeRef.current = mode;
+      sponsorBlockEnabledRef.current = canUseAutoMixRef.current && (mode === 'automix' || sponsorBlockPreference);
       setTransitionModeState(mode);
       const needsWebAudio = canUseAutoMixRef.current && mode !== 'off';
       webAudioEngine.setAutoMixEnabled(needsWebAudio);
@@ -764,29 +746,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       }
     },
-    [applyOutputGain, openUpgradeModal, stopAndResetNextDeck]
+    [applyOutputGain, openUpgradeModal, sponsorBlockPreference, stopAndResetNextDeck]
   );
 
-  const setCrossfadeSeconds = useCallback(
-    (seconds: number) => {
-      const limit = maxCrossfadeRef.current;
-      const requested = clampCrossfadeSeconds(seconds);
-      if (requested > limit) {
-        openUpgradeModal(
-          `Bản Free hỗ trợ Đan xen tối đa ${limit} giây. Nâng cấp BinMusic Pro để mở khóa Đan xen 4–16 giây & AutoMix DJ.`
-        );
-        const capped = Math.min(requested, limit);
-        crossfadeSecondsRef.current = capped;
-        setCrossfadeSecondsState(capped);
-        setStoredCrossfadeSeconds(capped);
-        return;
-      }
-      crossfadeSecondsRef.current = requested;
-      setCrossfadeSecondsState(requested);
-      setStoredCrossfadeSeconds(requested);
-    },
-    [openUpgradeModal]
-  );
+  const setCrossfadeSeconds = useCallback((seconds: number) => {
+    if (!canUseAutoMixRef.current) return;
+    const requested = Math.min(clampCrossfadeSeconds(seconds), maxCrossfadeRef.current);
+    crossfadeSecondsRef.current = requested;
+    setCrossfadeSecondsState(requested);
+    setStoredCrossfadeSeconds(requested);
+  }, []);
 
   if (!deckARef.current) {
     const persistentDecks = getPersistentAudioDecks();
@@ -1194,6 +1163,86 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
     return session.pending;
   }, [persistPlaybackSnapshot]);
+
+  const loadActiveSponsorTimeline = useCallback((track: Track, reqId: number, allowIntroSeek: boolean) => {
+    if (sponsorBlockEnabledRef.current && canUseAutoMixRef.current && /^[A-Za-z0-9_-]{11}$/.test(track.videoID)) {
+      const sponsorController = new AbortController();
+      activeSponsorAbortRef.current = sponsorController;
+      fetchSponsorBlockSegments(track.videoID, sponsorController.signal)
+        .then((sb) => {
+          if (
+            playRequestIdRef.current !== reqId ||
+            sponsorController.signal.aborted ||
+            !sponsorBlockEnabledRef.current ||
+            !canUseAutoMixRef.current
+          ) {
+            return;
+          }
+          activeSponsorRawRef.current = sb.segments || [];
+          const curAudio = audioRef.current;
+          const rawAudioDur =
+            curAudio && Number.isFinite(curAudio.duration) && curAudio.duration > 0
+              ? curAudio.duration
+              : 0;
+          const knownDur =
+            authoritativeDurationRef.current > 1
+              ? authoritativeDurationRef.current
+              : rawAudioDur > 0
+                ? rawAudioDur
+                : track.duration || 0;
+          const timeline = computeSponsorTimeline(sb.segments, knownDur);
+          activeSponsorTimelineRef.current = timeline;
+
+          if (timeline.hasOutroCut && timeline.effectiveEnd > 15) {
+            sponsorOutroAtRef.current = timeline.effectiveEnd;
+          } else if (sb.outroStartAt && sb.outroStartAt > 20) {
+            sponsorOutroAtRef.current = sb.outroStartAt;
+          }
+
+          const startSeekTo = timeline.effectiveStart > 0 ? timeline.effectiveStart : 0;
+          // Guard against late SponsorBlock intro seeks: ONLY seek if activeDeck.currentTime < 1.5s
+          // so slow API responses never cause a 2s-5s stutter/jump!
+          if (
+            !sponsorIntroSkippedRef.current &&
+            startSeekTo > 0 &&
+            allowIntroSeek &&
+            !isCrossfadingRef.current
+          ) {
+            sponsorIntroSkippedRef.current = true;
+            if (curAudio && curAudio.readyState >= 1) {
+              if (curAudio.currentTime < 1.5 && curAudio.currentTime < startSeekTo - 0.5) {
+                try {
+                  curAudio.currentTime = startSeekTo;
+                  savedTimeRef.current = startSeekTo;
+                  setCurrentTime(startSeekTo);
+                } catch {
+                  pendingSeekRef.current = startSeekTo;
+                }
+              }
+            } else if (!curAudio || curAudio.currentTime < 1.5) {
+              pendingSeekRef.current = startSeekTo;
+            }
+          }
+        })
+        .catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!sponsorBlockEnabled) {
+      activeSponsorAbortRef.current?.abort();
+      activeSponsorAbortRef.current = null;
+      sponsorOutroAtRef.current = null;
+      activeSponsorRawRef.current = [];
+      activeSponsorTimelineRef.current = null;
+      nextDeckSponsorRawRef.current = [];
+      nextDeckSponsorTimelineRef.current = null;
+      skippedSegmentIdsRef.current.clear();
+    } else if (currentTrack && !activeSponsorAbortRef.current &&
+               !isSwitchingTrackRef.current && !isPlayingAdRef.current) {
+      loadActiveSponsorTimeline(currentTrack, playRequestIdRef.current, true);
+    }
+  }, [currentTrack, loadActiveSponsorTimeline, sponsorBlockEnabled]);
 
   const playTrackAt = useCallback(
     (
@@ -1664,68 +1713,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           startProxy();
         }
 
-        // Non-blocking SponsorBlock lookup AFTER stream load is dispatched (Pro-only, aborted on next skip)
-        if (sponsorBlockEnabledRef.current && canUseAutoMixRef.current && track?.videoID) {
-          const sponsorController = new AbortController();
-          activeSponsorAbortRef.current = sponsorController;
-          fetchSponsorBlockSegments(track.videoID, sponsorController.signal)
-            .then((sb) => {
-              if (
-                playRequestIdRef.current !== reqId ||
-                sponsorController.signal.aborted ||
-                !sponsorBlockEnabledRef.current ||
-                !canUseAutoMixRef.current
-              ) {
-                return;
-              }
-              activeSponsorRawRef.current = sb.segments || [];
-              const curAudio = audioRef.current;
-              const rawAudioDur =
-                curAudio && Number.isFinite(curAudio.duration) && curAudio.duration > 0
-                  ? curAudio.duration
-                  : 0;
-              const knownDur =
-                authoritativeDurationRef.current > 1
-                  ? authoritativeDurationRef.current
-                  : rawAudioDur > 0
-                    ? rawAudioDur
-                    : track.duration || 0;
-              const timeline = computeSponsorTimeline(sb.segments, knownDur);
-              activeSponsorTimelineRef.current = timeline;
-
-              if (timeline.hasOutroCut && timeline.effectiveEnd > 15) {
-                sponsorOutroAtRef.current = timeline.effectiveEnd;
-              } else if (sb.outroStartAt && sb.outroStartAt > 20) {
-                sponsorOutroAtRef.current = sb.outroStartAt;
-              }
-
-              const startSeekTo = timeline.effectiveStart > 0 ? timeline.effectiveStart : 0;
-              // Guard against late SponsorBlock intro seeks: ONLY seek if activeDeck.currentTime < 1.5s
-              // so slow API responses never cause a 2s-5s stutter/jump!
-              if (
-                !sponsorIntroSkippedRef.current &&
-                startSeekTo > 0 &&
-                resumeSeconds <= 0 &&
-                !isCrossfadingRef.current
-              ) {
-                sponsorIntroSkippedRef.current = true;
-                if (curAudio && curAudio.readyState >= 1) {
-                  if (curAudio.currentTime < 1.5 && curAudio.currentTime < startSeekTo - 0.5) {
-                    try {
-                      curAudio.currentTime = startSeekTo;
-                      savedTimeRef.current = startSeekTo;
-                      setCurrentTime(startSeekTo);
-                    } catch {
-                      pendingSeekRef.current = startSeekTo;
-                    }
-                  }
-                } else if (!curAudio || curAudio.currentTime < 1.5) {
-                  pendingSeekRef.current = startSeekTo;
-                }
-              }
-            })
-            .catch(() => {});
-        }
+        loadActiveSponsorTimeline(track, reqId, resumeSeconds <= 0);
 
         extendAutoplayIfNeeded(activeQueue, idx);
       };
@@ -1751,6 +1739,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       clearSkipDebounceTimer,
       clearStallAndRetryTimers,
       extendAutoplayIfNeeded,
+      loadActiveSponsorTimeline,
       persistPlaybackSnapshot,
       syncMediaSessionMetadata,
       syncMediaSessionPlaybackState,
@@ -2776,7 +2765,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               webAudioEngine.prepareDjFilters(inDeck, djPlan);
               const capturedIdx = curIdx;
               const capturedQueue = curQueue;
-              const capturedAutoMix = isDjTransitionMode(mode);
 
               const completeDeckPromotion = () => {
                 cancelFadeRaf();
@@ -2940,7 +2928,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                     outDeck,
                     inDeck,
                     actualFadeMs / 1000,
-                    capturedAutoMix,
+                    true,
                     shiftedPlan,
                   );
                   if (scheduled) {
@@ -3718,7 +3706,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const preloadEnd = Math.min(sponsorOutroAtRef.current ?? duration, cueOut || duration);
   const prepareAutoMixNow = duration > 0 && preloadEnd - currentTime <= Math.max(25, crossfadeSeconds * playbackRate + 1);
   useEffect(() => {
-    if (isDjTransitionMode(transitionMode) && !prepareAutoMixNow) return;
+    if (transitionMode === 'automix' && !prepareAutoMixNow) return;
     if (!readyToPrepare || transitionMode === 'off' || currentIndex === null ||
         isSwitchingTrackRef.current || isCrossfadingRef.current || nextDeckStartedRef.current) return;
 
@@ -3751,7 +3739,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         try {
           const metadata = djMetadataRef.current.get(track.videoID);
           const cueIn = Math.max(timeline.effectiveStart, metadata?.cue_in ?? 0);
-          const intro = isDjTransitionMode(transitionMode) && metadata
+          const intro = transitionMode === 'automix' && metadata
             ? metadata.downbeats.find(time => time >= Math.max(cueIn, metadata.intro_end || metadata.first_beat))
             : undefined;
           deck.currentTime = intro ?? cueIn;

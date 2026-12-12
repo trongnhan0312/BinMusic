@@ -327,7 +327,7 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
             <div className="upgrade-benefit-item">
               <Check size={15} className="accent-text shrink-0" />
               <span>
-                <strong>AutoMix DJ</strong> &amp; <strong>Đan xen 1–12 giây</strong> (Free tối đa 3s)
+                <strong>AutoMix</strong> · Thời lượng chuyển bài 4–16 giây
               </span>
             </div>
             <div className="upgrade-benefit-item">

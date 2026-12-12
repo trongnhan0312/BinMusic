@@ -721,12 +721,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
 
   const repeatLabel =
     repeatMode === 'off' ? 'Tắt lặp' : repeatMode === 'all' ? 'Lặp tất' : 'Lặp 1';
-  const transitionLabel = transitionMode === 'off' ? 'Tắt mix'
-    : transitionMode === 'crossfade' ? 'Crossfade'
-    : transitionMode === 'filter' ? 'Filter Sweep'
-    : transitionMode === 'beatmatch' ? 'Beatmatch' : 'AutoMix DJ';
-  const mixStatus = transitionMode === 'beatmatch' && (djTransitionLabel === 'Crossfade' || djTransitionLabel === 'DJ Echo')
-    ? `Dự phòng · ${djTransitionLabel}` : djTransitionLabel;
+  const transitionLabel = transitionMode === 'automix' ? 'AutoMix' : 'Tắt mix';
 
   const formatSpeed = (rate: number) => `${Number.isInteger(rate) ? rate.toFixed(0) : rate}x`;
   const activeCoverUrl = isPlayingAd && currentAd ? currentAd.cover : thumbUrl;
@@ -773,7 +768,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
               {isPlayingAd ? 'QUẢNG CÁO' : centerPage === 1 ? 'LỜI BÀI HÁT' : 'ĐANG PHÁT'}
             </span>
             {isBuffering && <span className="fp-status-pill">Đang đệm mạng...</span>}
-            {!isBuffering && mixStatus && <span className="fp-status-pill fp-dj-sync">{mixStatus}</span>}
+            {!isBuffering && djTransitionLabel && <span className="fp-status-pill fp-dj-sync">Đang chuyển bài</span>}
             {!isBuffering && sleepTimerRemaining !== null && (
               <span className="fp-status-pill">Tắt sau {formatTime(sleepTimerRemaining)}</span>
             )}

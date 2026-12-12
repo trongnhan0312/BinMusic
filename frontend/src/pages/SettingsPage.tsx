@@ -63,10 +63,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const {
     qualityMode,
     setQualityMode,
+    transitionMode,
     sponsorBlockEnabled,
     setSponsorBlockEnabled,
   } = usePlayer();
-  const { deviceId, entitlement, isPro, openUpgradeModal, resetToFree, applyEntitlement } = useEntitlement();
+  const { deviceId, entitlement, isPro, canUseAutoMix, openUpgradeModal, resetToFree, applyEntitlement } = useEntitlement();
 
   const [showLoginModal, setShowLoginModal] = useState(false);
   const [showAccountSheet, setShowAccountSheet] = useState(false);
@@ -492,7 +493,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
                   >
                     <span>Bỏ qua đoạn không có nhạc</span>
-                    {!isPro && (
+                    {!canUseAutoMix && (
                       <span
                         style={{
                           fontSize: 10,
@@ -509,16 +510,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     )}
                   </div>
                   <div className="settings-modern-row-sub">
-                    SponsorBlock · bỏ qua intro/outro được đánh dấu, tùy chọn khi dùng AutoMix
+                    {canUseAutoMix && transitionMode === 'automix'
+                      ? 'Tự động bật cùng AutoMix'
+                      : 'SponsorBlock · bỏ qua các đoạn ngoài nhạc đã được đánh dấu'}
                   </div>
                 </div>
                 <button
                   type="button"
                   role="switch"
-                  aria-checked={isPro && sponsorBlockEnabled}
-                  className={`bin-toggle-switch ${isPro && sponsorBlockEnabled ? 'is-on' : ''}`}
+                  aria-label="Bỏ qua đoạn không có nhạc"
+                  aria-checked={canUseAutoMix && sponsorBlockEnabled}
+                  disabled={canUseAutoMix && transitionMode === 'automix'}
+                  className={`bin-toggle-switch ${canUseAutoMix && sponsorBlockEnabled ? 'is-on' : ''}`}
                   onClick={() => {
-                    if (!isPro) {
+                    if (!canUseAutoMix) {
                       setSponsorBlockEnabled(true);
                       return;
                     }

@@ -1982,19 +1982,7 @@ export function prefetchUpcomingQueueTracks(
   }
 }
 
-export type TransitionMode = 'automix' | 'beatmatch' | 'filter' | 'crossfade' | 'off';
-
-export const TRANSITION_MODES: ReadonlyArray<{ key: TransitionMode; label: string }> = [
-  { key: 'automix', label: 'Tự động thông minh (DJ Pro)' },
-  { key: 'beatmatch', label: 'Beatmatch & Bass Swap' },
-  { key: 'filter', label: 'Filter Sweep' },
-  { key: 'crossfade', label: 'Crossfade mượt' },
-  { key: 'off', label: 'Tắt' },
-];
-
-export function isDjTransitionMode(mode: TransitionMode): mode is 'automix' | 'beatmatch' | 'filter' {
-  return mode === 'automix' || mode === 'beatmatch' || mode === 'filter';
-}
+export type TransitionMode = 'automix' | 'off';
 
 const TRANSITION_MODE_KEY = 'binmusic_transition_mode';
 const CROSSFADE_STORAGE_KEY = 'binmusic_crossfade_seconds';
@@ -2010,8 +1998,8 @@ export function clampCrossfadeSeconds(seconds: number): number {
 export function getStoredTransitionMode(): TransitionMode {
   try {
     const raw = localStorage.getItem(TRANSITION_MODE_KEY)?.trim().toLowerCase();
-    const mode = TRANSITION_MODES.find(option => option.key === raw);
-    if (mode) return mode.key;
+    // Previous transition presets migrate to the automatic mode.
+    if (raw === 'off') return 'off';
   } catch {
     // ignore storage errors
   }
