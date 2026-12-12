@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDownCircle, Loader2, Music2, Quote } from 'lucide-react';
+import { ArrowDownCircle, ChevronDown, Loader2, Music2, Quote, Timer } from 'lucide-react';
 import { changeLyricOffset, readLyricOffset, syncLyricOffset } from '../utils/lyricOffset';
 import { fetchTrackLyrics } from '../services/api';
 import { LyricLine, LyricWord, Track, TrackLyrics } from '../types/music';
@@ -357,7 +357,7 @@ export const SyncedLyricsView: React.FC<SyncedLyricsViewProps> = React.memo(
         lyrics.note || 'Lời bài hát này chưa hỗ trợ chạy theo nhịp';
 
       return (
-        <div className="lyrics-scroll">
+        <div className="lyrics-scroll apple-lyrics-scroll">
           <div className="lyrics-list" style={{ gap: 14, paddingTop: 18 }}>
             <div className="lyrics-note-pill">
               <Music2 size={12} className="accent-text" />
@@ -385,8 +385,16 @@ export const SyncedLyricsView: React.FC<SyncedLyricsViewProps> = React.memo(
     return (
       <div className="lyrics-stage-wrap">
         <div className="lyric-offset-controls" role="group" aria-label="Lệch nhịp lyric">
-          <button type="button" aria-expanded={showOffsets} onClick={() => setShowOffsets(open => !open)}>
-            Độ lệch lời <output aria-live="polite">{manualOffset > 0 ? '+' : ''}{manualOffset.toFixed(1)}s</output>
+          <button
+            type="button"
+            className="lyric-offset-trigger"
+            aria-expanded={showOffsets}
+            onClick={() => setShowOffsets(open => !open)}
+          >
+            <Timer size={14} aria-hidden="true" />
+            <span>Độ lệch lời</span>
+            <output aria-live="polite">{manualOffset > 0 ? '+' : ''}{manualOffset.toFixed(1)}s</output>
+            <ChevronDown size={12} aria-hidden="true" />
           </button>
           {showOffsets && <div className="lyric-offset-steps">
             <button type="button" aria-label="Lời muộn hơn 0,5 giây" onClick={() => adjustOffset(-0.5)}>−0.5s</button>

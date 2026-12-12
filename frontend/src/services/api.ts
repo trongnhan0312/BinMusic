@@ -1125,7 +1125,7 @@ export async function fetchUpNext(
   await ensureFreshYouTubeOAuth();
   const params = new URLSearchParams({
     video_id: seed.videoID, limit: '20', exclude_ids: excludeIds.slice(0, 50).join(','),
-    allow_long: String(allowLong),
+    allow_long: String(allowLong), title: seed.title.slice(0, 240), artist: seed.channelName.slice(0, 180),
   });
   if (continuation) params.set('continuation', continuation);
   return fetchJson(`/queue/up-next?${params}`, { signal, cache: 'no-store' });

@@ -6,7 +6,7 @@ import json
 import re
 import time
 import unicodedata
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Awaitable, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -1209,45 +1209,29 @@ async def _fetch_raw_radio_candidates(
 
     async def _load() -> List[dict]:
         candidates: List[dict] = []
-        # Priority 1: YouTube Music Radio (WEB_REMIX + RDAMVM{video_id})
-        for playlist_prefix in ("RDAMVM", "RD"):
+        seen = {video_id}
+        sources = (
+            ("https://music.youtube.com", "WEB_REMIX", "1.20250602.01.00", "RDAMVM"),
+            ("https://music.youtube.com", "WEB_REMIX", "1.20250602.01.00", "RD"),
+            ("https://www.youtube.com", "WEB", "2.20250602.01.00", "RD"),
+        )
+        for origin, client, version, prefix in sources:
+            body = {"videoId": video_id, "playlistId": f"{prefix}{video_id}"}
+            if client == "WEB_REMIX":
+                body["isAudioOnly"] = True
             try:
-                music_json = await post_innertube(
-                    "https://music.youtube.com/youtubei/v1/next?prettyPrint=false",
-                    "https://music.youtube.com",
-                    "WEB_REMIX",
-                    "1.20250602.01.00",
-                    {
-                        "videoId": video_id,
-                        "playlistId": f"{playlist_prefix}{video_id}",
-                        "isAudioOnly": True,
-                    },
+                data = await asyncio.wait_for(post_innertube(
+                    f"{origin}/youtubei/v1/next?prettyPrint=false", origin, client, version, body,
                     cookie_header=cookie_header,
-                )
-                panel, secondary = [], []
-                _collect_radio_items(music_json, panel, secondary, set())
-                candidates = panel + secondary
-                if candidates:
-                    break
-            except Exception:
-                candidates = []
-
-        # Priority 2: YouTube Web Mix fallback (RD{video_id})
-        if not candidates:
-            try:
-                web_json = await post_innertube(
-                    "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
-                    "https://www.youtube.com",
-                    "WEB",
-                    "2.20250602.01.00",
-                    {"videoId": video_id, "playlistId": f"RD{video_id}"},
-                    cookie_header=cookie_header,
-                )
-                panel, secondary = [], []
-                _collect_radio_items(web_json, panel, secondary, set())
-                candidates = panel + secondary
-            except Exception:
-                candidates = []
+                ), timeout=2)
+            except (httpx.HTTPError, ValueError, TimeoutError):
+                continue
+            panel: List[dict] = []
+            secondary: List[dict] = []
+            _collect_radio_items(data, panel, secondary, seen)
+            candidates.extend(panel + secondary)
+            if len(candidates) >= 8:
+                break
 
         if candidates:
             _radio_cache.set(cache_key, candidates, RADIO_CACHE_TTL)
@@ -1322,11 +1306,33 @@ def _radio_panel(node: Any) -> Optional[dict]:
 async def fetch_up_next(
     video_id: str, continuation: Optional[str], exclude_ids: List[str], limit: int,
     allow_long: bool = False, cookie_header: Optional[str] = None, oauth_token: Optional[str] = None,
+    seed_title: str = "", seed_artist: str = "",
 ) -> dict:
     excluded = {*exclude_ids, video_id}
     cursor = continuation
     seen_cursors = {cursor}
     tracks = []
+    seed_name = _clean_radio_title(seed_title)
+
+    def add_candidates(items: List[dict]) -> None:
+        for item in sorted(items, key=lambda track: track.get("music_type") != "MUSIC_VIDEO_TYPE_ATV"):
+            vid = item["videoID"]
+            if vid in excluded or (seed_name and _clean_radio_title(item["title"]) == seed_name):
+                continue
+            kind = item.get("music_type")
+            category = str(item.get("category_id") or "")
+            duration = item.get("duration") or 0
+            is_music = kind in _UP_NEXT_MUSIC_TYPES or category == "10"
+            if not allow_long and (duration > 900 or (duration <= 0 and kind != "MUSIC_VIDEO_TYPE_ATV")
+                                   or (kind and not is_music) or (category and category != "10")
+                                   or (not is_music and (_UP_NEXT_NON_MUSIC.search(item["title"])
+                                                         or item["channelName"] == "YouTube"))):
+                continue
+            excluded.add(vid)
+            tracks.append({key: value for key, value in item.items() if key not in ("music_type", "category_id")})
+            if len(tracks) >= limit:
+                break
+
     for _ in range(3):
         key = hashlib.sha256(json.dumps([video_id, cursor, allow_long, cookie_header, oauth_token]).encode()).hexdigest()
         page = _UP_NEXT_CACHE.get(key)
@@ -1350,23 +1356,12 @@ async def fetch_up_next(
                 _UP_NEXT_CACHE.set(key, result, RADIO_CACHE_TTL)
                 return result
 
-            page = await _radio_sf.do(f"up-next:{key}", load_page)
-        candidates = sorted(page["items"], key=lambda item: item.get("music_type") != "MUSIC_VIDEO_TYPE_ATV")
-        for item in candidates:
-            vid = item["videoID"]
-            if vid in excluded:
-                continue
-            kind = item.get("music_type")
-            category = str(item.get("category_id") or "")
-            duration = item["duration"]
-            is_music = kind in _UP_NEXT_MUSIC_TYPES or category == "10"
-            if not allow_long and (not 0 < duration <= 900 or (kind and not is_music)
-                                   or (category and category != "10")
-                                   or (not is_music and (_UP_NEXT_NON_MUSIC.search(item["title"])
-                                                         or item["channelName"] == "YouTube"))):
-                continue
-            excluded.add(vid)
-            tracks.append({key: value for key, value in item.items() if key not in ("music_type", "category_id")})
+            try:
+                page = await asyncio.wait_for(_radio_sf.do(f"up-next:{key}", load_page), timeout=5)
+            except (httpx.HTTPError, ValueError, TimeoutError):
+                cursor = None
+                break
+        add_candidates(page["items"])
         cursor = page["continuation"]
         if not cursor or cursor in seen_cursors:
             cursor = None
@@ -1374,6 +1369,25 @@ async def fetch_up_next(
         if len(tracks) >= limit:
             break
         seen_cursors.add(cursor)
+    if len(tracks) < min(8, limit):
+        async def bounded(source: Awaitable[List[dict]]) -> List[dict]:
+            try:
+                return await asyncio.wait_for(source, timeout=5)
+            except (httpx.HTTPError, ValueError, TimeoutError):
+                return []
+
+        alternate = bounded(fetch_radio_tracks(
+            video_id, seed_title=seed_title, cookie_header=cookie_header,
+            limit=40, exclude_ids=list(excluded), seed_duration=900 if allow_long else 0,
+        ))
+        artist = _clean_lyrics_artist(seed_artist)
+        if artist and artist.lower() != "youtube":
+            related, artist_tracks = await asyncio.gather(alternate, bounded(search_youtube(f"{artist} official audio")))
+            add_candidates(related)
+            if len(tracks) < limit:
+                add_candidates(artist_tracks)
+        else:
+            add_candidates(await alternate)
     return {"tracks": tracks[:limit], "continuation": cursor}
 
 

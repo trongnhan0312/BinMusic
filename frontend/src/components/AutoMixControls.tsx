@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react';
 import { useEntitlement } from '../context/EntitlementContext';
 import { usePlayer } from '../context/PlayerContext';
 import { MIN_CROSSFADE_SECONDS, MAX_CROSSFADE_SECONDS } from '../store/playerStore';
@@ -9,6 +10,7 @@ export function AutoMixControls() {
   const maxSeconds = canUseAutoMix ? maxCrossfadeSeconds : MAX_CROSSFADE_SECONDS;
   const minSeconds = Math.min(MIN_CROSSFADE_SECONDS, maxSeconds);
   const seconds = Math.max(minSeconds, Math.min(crossfadeSeconds, maxSeconds));
+  const progress = maxSeconds > minSeconds ? (seconds - minSeconds) / (maxSeconds - minSeconds) : 0;
 
   return (
     <div className="dj-controls">
@@ -24,6 +26,7 @@ export function AutoMixControls() {
         <span>Thời lượng chuyển <strong>{seconds} giây</strong></span>
         <input className="bin-range-slider" type="range" min={minSeconds} max={maxSeconds}
           aria-label="Thời lượng AutoMix" value={seconds} step={1}
+          style={{ '--dj-duration-fill': `${progress * 100}%` } as CSSProperties}
           disabled={!canUseAutoMix || minSeconds === maxSeconds}
           onChange={event => setCrossfadeSeconds(Number(event.target.value))} />
       </label>

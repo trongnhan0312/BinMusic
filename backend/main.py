@@ -2442,6 +2442,8 @@ async def api_up_next(
     continuation: Optional[str] = Query(None, max_length=4096),
     exclude_ids: str = Query("", max_length=599),
     limit: int = Query(20, ge=1, le=20),
+    title: str = Query("", max_length=240),
+    artist: str = Query("", max_length=180),
     allow_long: bool = Query(False),
     x_youtube_cookie: Optional[str] = Header(None, alias="X-YouTube-Cookie"),
 ) -> dict:
@@ -2455,7 +2457,8 @@ async def api_up_next(
         token = await google_oauth.get_youtube_access_token(request, licensing_store)
     response.headers["Cache-Control"] = "private, no-store"
     try:
-        return await fetch_up_next(clean_vid, continuation, excluded, limit, allow_long, x_youtube_cookie, token)
+        return await fetch_up_next(clean_vid, continuation, excluded, limit, allow_long, x_youtube_cookie, token,
+                                   seed_title=title, seed_artist=artist)
     except (httpx.HTTPError, ValueError) as exc:
         logger.info("YouTube Music up-next unavailable: %s", type(exc).__name__)
         raise HTTPException(status_code=502, detail="YouTube Music Radio is unavailable") from exc

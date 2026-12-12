@@ -571,7 +571,66 @@ html, body, #root { background: var(--bg); }
 .fp-utility-row-4 { gap: 6px; grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .fp-util-anchor > .fp-util-btn { width: 100%; }
 .fp-util-btn { border: 1px solid var(--lg-border); background: rgb(255 255 255 / 0.055); border-radius: 16px; }
-.fp-dj-menu { width: min(260px, 72vw); padding: 9px; left: auto; right: -45px; transform: none; }
+.full-player-shell {
+  --fp-control-ink: color-mix(in srgb, rgb(var(--fp-track-color)), white 76%);
+  --fp-control-border: color-mix(in srgb, var(--fp-control-ink) 29%, transparent);
+  --fp-control-glass: linear-gradient(145deg, rgb(var(--fp-track-color) / 0.26), transparent 85%), rgb(13 17 22 / 0.88);
+}
+.fp-dj-menu {
+  width: min(260px, 72vw);
+  padding: 12px;
+  left: auto;
+  right: -45px;
+  transform: none;
+  background: var(--fp-control-glass);
+  border-color: var(--fp-control-border);
+  color: var(--fp-control-ink);
+  box-shadow: var(--lg-shadow-surface);
+}
+.fp-dj-menu .dj-duration strong { color: var(--fp-control-ink); }
+.fp-dj-menu .dj-duration input {
+  margin: 0;
+  height: 24px;
+  appearance: none;
+  background: transparent;
+  accent-color: var(--fp-control-ink);
+  --dj-duration-rail: linear-gradient(to right,
+    var(--fp-control-ink) var(--dj-duration-fill), rgb(255 255 255 / 0.17) var(--dj-duration-fill));
+}
+.fp-dj-menu .dj-duration input::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--dj-duration-rail);
+}
+.fp-dj-menu .dj-duration input::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--dj-duration-rail);
+}
+.fp-dj-menu .dj-duration input::-webkit-slider-thumb {
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  margin-top: -4.5px;
+  border-radius: 50%;
+  background: var(--fp-control-ink);
+}
+.fp-dj-menu .dj-duration input::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--fp-control-ink);
+}
+.fp-dj-menu .bin-toggle-switch.is-on {
+  background: color-mix(in srgb, rgb(var(--fp-track-color)), white 30%);
+  border-color: var(--fp-control-border);
+}
+.fp-pill-btn[aria-expanded="true"] {
+  color: var(--fp-control-ink);
+  background: rgb(var(--fp-track-color) / 0.35);
+  border-color: var(--fp-control-border);
+}
 .dj-toggle-row {
   display: flex;
   justify-content: space-between;
@@ -583,24 +642,74 @@ html, body, #root { background: var(--bg); }
 .dj-duration { display: grid; gap: 5px; padding: 11px 4px 2px; font-size: 0.75rem; }
 .dj-duration span { display: flex; justify-content: space-between; gap: 6px; }
 .dj-duration strong { color: var(--accent); }
+.fp-page-lyrics .apple-lyrics-scroll {
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--fp-control-ink) 45%, transparent) transparent;
+}
+.fp-page-lyrics .apple-lyrics-scroll::-webkit-scrollbar { width: 5px; }
+.fp-page-lyrics .apple-lyrics-scroll::-webkit-scrollbar-track { background: transparent; }
+.fp-page-lyrics .apple-lyrics-scroll::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--fp-control-ink) 45%, transparent);
+  border-radius: 999px;
+}
 .lyric-offset-controls {
-  position: absolute;
+  position: relative;
   z-index: 4;
-  inset: 3px 6px auto auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding-inline: 3px;
-  min-height: 34px;
+  align-self: flex-end;
+  max-width: 100%;
+  margin: 3px 8px 0;
+  color: var(--fp-control-ink);
   font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
-  border-radius: 999px;
-  background: rgb(13 20 18 / 0.84);
-  border: 1px solid var(--lg-border);
 }
-.lyric-offset-controls button { border-radius: 999px; padding: 7px 8px; color: #f1fff8; }
-.lyric-offset-controls button:active { background: var(--lg-active-bg); }
-.lyric-offset-controls output { color: var(--text-muted); min-width: 3.2em; text-align: center; }
+.lyric-offset-trigger {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: rgb(255 255 255 / 0.055);
+  color: inherit;
+}
+.lyric-offset-trigger:is(:hover, [aria-expanded="true"]) {
+  background: rgb(var(--fp-track-color) / 0.25);
+  border-color: var(--fp-control-border);
+}
+.lyric-offset-trigger output {
+  padding-inline-start: 7px;
+  border-inline-start: 1px solid var(--fp-control-border);
+  font-weight: 680;
+}
+.lyric-offset-trigger[aria-expanded="true"] svg:last-child { transform: rotate(180deg); }
+.lyric-offset-steps {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  display: flex;
+  gap: 3px;
+  width: max-content;
+  padding: 4px;
+  border-radius: 15px;
+  border: 1px solid var(--fp-control-border);
+  background: var(--fp-control-glass);
+  box-shadow: var(--lg-shadow-surface);
+}
+.lyric-offset-steps button {
+  min-height: 34px;
+  padding: 5px 7px;
+  border-radius: 10px;
+  color: inherit;
+}
+.lyric-offset-steps button:is(:hover, :active) { background: rgb(var(--fp-track-color) / 0.26); }
+.fp-page-lyrics .apple-lyrics-list { padding-top: 22px; }
+.fp-page-lyrics .lyrics-resume-btn {
+  background: var(--fp-control-glass);
+  border-color: var(--fp-control-border);
+  color: var(--fp-control-ink);
+}
 .apple-lyric-line { overflow-wrap: anywhere; padding-inline: 7px 16px; }
 .apple-lyric-line.is-active { transform: scale(1.04); }
 .apple-lyric-line:is(.is-past, .is-upcoming):not(:focus-visible):not(:hover) { opacity: 0.38; filter: blur(0.6px); }
@@ -611,6 +720,9 @@ html, body, #root { background: var(--bg); }
 @media (prefers-reduced-transparency: reduce) {
   :root { --lg-blur-bar: none; --lg-blur-surface: none; }
   .fp-transport.lg-surface-floating { background: var(--lg-solid-bg, #141d19); }
+  .full-player-shell {
+    --fp-control-glass: color-mix(in srgb, rgb(var(--fp-track-color)) 22%, #11161c);
+  }
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -667,7 +779,3 @@ html, body, #root { background: var(--bg); }
     border-radius: 5px;
   }
 }
-
-.lyric-offset-controls { flex-direction: column; align-items: flex-end; max-width: calc(100% - 12px); }
-.lyric-offset-controls output { margin-inline-start: 4px; }
-.lyric-offset-steps { display: flex; flex-wrap: wrap; justify-content: flex-end; padding-block-end: 2px; }

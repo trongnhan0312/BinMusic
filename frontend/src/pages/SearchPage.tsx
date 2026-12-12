@@ -540,7 +540,7 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
       cancelPendingVoiceRestore();
     }
     setPickedItems(recordPickedTrack(track));
-    playSingleTrackWithRadio(track);
+    playSingleTrackWithRadio(track, results);
   };
 
   const trimmedQuery = query.trim();
