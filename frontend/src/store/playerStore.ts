@@ -1988,7 +1988,7 @@ const TRANSITION_MODE_KEY = 'binmusic_transition_mode';
 const CROSSFADE_STORAGE_KEY = 'binmusic_crossfade_seconds';
 
 export const MIN_CROSSFADE_SECONDS = 4;
-export const MAX_CROSSFADE_SECONDS = 16;
+export const MAX_CROSSFADE_SECONDS = 25;
 
 export function clampCrossfadeSeconds(seconds: number): number {
   const rounded = Math.round(Number(seconds) || 6);

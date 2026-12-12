@@ -8,7 +8,7 @@ import React, {
   useState,
 } from 'react';
 import { analyzeDeckAudio } from '../audio/analyzeDeckAudio';
-import { DjMetadata, applyDjTempo, planDjTransition, preservePitch } from '../audio/DJAutoMixEngine';
+import { DjMetadata, applyDjTempo, getDjCueIn, getDjMixGains, planDjTransition, preservePitch } from '../audio/DJAutoMixEngine';
 import { AD_FREQUENCY_SONGS, AD_SKIP_FREQUENCY, AudioAd, pickRandomAudioAd } from '../config/ads';
 import {
   abortPendingPrefetches,
@@ -2749,7 +2749,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             const sponsorStart = isSponsorProActive
               ? nextDeckSponsorTimelineRef.current?.effectiveStart ?? 0 : 0;
             const rate = rateRef.current;
-            const nearCue = Math.min(effectiveEnd, outMetadata?.cue_out || effectiveEnd) - t <= Math.max(24, cfSec * rate + 1);
+            const nearCue = Math.min(effectiveEnd, outMetadata?.cue_out || effectiveEnd) - t <= Math.max(24, (cfSec + 5) * rate);
             const plan = nearCue
               ? planDjTransition(outMetadata, inMetadata, effectiveEnd, sponsorStart, rate, mode, cfSec)
               : null;
@@ -2789,8 +2789,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 cancelFadeRaf();
                 djTempoTickRef.current = null;
                 setDjTransitionLabel(null);
-                // The delayed signal can decay after the dry outgoing deck is paused.
-                if (djPlan.kind !== 'filter') webAudioEngine.resetDjFilters(outDeck);
                 webAudioEngine.resetDjFilters(inDeck);
                 const oldDeck = audioRef.current;
                 const newDeck = nextDeckRef.current;
@@ -2809,6 +2807,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                     try {
                       if (audioRef.current !== oldDeck) {
                         oldDeck.pause();
+                        webAudioEngine.resetDjFilters(oldDeck);
                       }
                     } catch {
                       // ignore
@@ -2973,13 +2972,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 }
 
                 // Equal-power fading is also available through native HTML audio volume.
+                inDeck.playbackRate = rateRef.current;
                 setDjTransitionLabel('Crossfade');
                 const runFadeFrame = (now: number) => {
                   if (!nextDeckStartedRef.current || !nextDeckRef.current || !audioRef.current) return;
                   const elapsed = now - nextDeckFadeStartAtRef.current;
                   const progress = Math.max(0, Math.min(1, elapsed / actualFadeMs));
-                  applyDeckGain('active', Math.cos(progress * Math.PI * 0.5));
-                  applyDeckGain('next', Math.sin(progress * Math.PI * 0.5));
+                  const seconds = actualFadeMs / 1000;
+                  const [outGain, inGain] = getDjMixGains(elapsed / 1000, seconds, seconds / 2, false);
+                  applyDeckGain('active', outGain);
+                  applyDeckGain('next', inGain);
                   if (progress >= 1) {
                     completeDeckPromotion();
                     return;
@@ -3723,7 +3725,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const cueOut = djCurrentId ? djMetadataRef.current.get(djCurrentId)?.cue_out : undefined;
   const preloadEnd = Math.min(sponsorOutroAtRef.current ?? duration, cueOut || duration);
-  const prepareAutoMixNow = duration > 0 && preloadEnd - currentTime <= Math.max(25, crossfadeSeconds * playbackRate + 1);
+  const prepareAutoMixNow = duration > 0 && preloadEnd - currentTime <= Math.max(25, (crossfadeSeconds + 8) * playbackRate);
   useEffect(() => {
     if (transitionMode === 'automix' && !prepareAutoMixNow) return;
     if (!readyToPrepare || transitionMode === 'off' || currentIndex === null ||
@@ -3757,11 +3759,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (deck.readyState >= 1) {
         try {
           const metadata = djMetadataRef.current.get(track.videoID);
-          const cueIn = Math.max(timeline.effectiveStart, metadata?.cue_in ?? 0);
-          const intro = transitionMode === 'automix' && metadata
-            ? metadata.downbeats.find(time => time >= Math.max(cueIn, metadata.intro_end || metadata.first_beat))
-            : undefined;
-          deck.currentTime = intro ?? cueIn;
+          deck.currentTime = getDjCueIn(metadata, timeline.effectiveStart);
         } catch {
           // Safari can reject seeking before the stream exposes a seekable range.
         }
