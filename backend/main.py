@@ -6,6 +6,7 @@ import logging
 import mimetypes
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -151,9 +152,9 @@ except ImportError:
     )
 
 try:
-    from backend.services import google_oauth, youtube_diagnostics
+    from backend.services import dj_analyzer, google_oauth, youtube_diagnostics
 except ImportError:
-    from services import google_oauth, youtube_diagnostics
+    from services import dj_analyzer, google_oauth, youtube_diagnostics
 
 
 logger = logging.getLogger("binmusic.api")
@@ -284,6 +285,7 @@ async def verify_admin(
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     licensing_store.init_db()
+    await asyncio.to_thread(dj_analyzer.init_db)
     http_client = httpx.AsyncClient(
         http2=True,
         timeout=httpx.Timeout(5.0, connect=2.0),
@@ -327,6 +329,7 @@ async def lifespan(application: FastAPI):
     try:
         yield
     finally:
+        await dj_analyzer.shutdown()
         for task in (warmup_task, flush_task, cleanup_task):
             task.cancel()
         for t in (warmup_task, flush_task, cleanup_task):
@@ -2106,6 +2109,50 @@ async def _resolve_stream_for_proxy(
     except Exception as exc:
         logger.warning("Audio resolution failed for %s: %s", video_id, type(exc).__name__)
         raise HTTPException(status_code=502, detail="Cannot resolve audio stream") from exc
+
+
+@protected_router.get("/dj/analyze/{video_id}")
+async def api_dj_analysis(request: Request, video_id: str, quality: str = "high") -> Response:
+    video_id = validate_video_id(video_id)
+    if not video_id:
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    device_id = _resolve_request_device_id(request)
+    if not device_id:
+        raise HTTPException(status_code=403, detail="AutoMix requires BinMusic Pro")
+    entitlement = await licensing_store.get_entitlement_async(
+        device_id, user_email=await _resolve_request_account_email(request),
+    )
+    if not entitlement["limits"]["canUseAutoMix"]:
+        raise HTTPException(status_code=403, detail="AutoMix requires BinMusic Pro")
+
+    async def download(path: Path) -> None:
+        cached = get_cached_audio_path(video_id, quality=quality)
+        if cached and cached.stat().st_size <= dj_analyzer.MAX_ANALYSIS_BYTES:
+            await asyncio.to_thread(shutil.copyfile, cached, path)
+            return
+
+        client = request.app.state.http_client
+        info = await _resolve_stream_for_proxy(client, video_id, quality)
+        if ((info.get("duration") or 0) > dj_analyzer.MAX_ANALYSIS_SECONDS
+                or (info.get("filesize") or 0) > dj_analyzer.MAX_ANALYSIS_BYTES):
+            raise dj_analyzer.AnalysisUnavailable("Track exceeds the analysis budget")
+        source, _ = await _open_audio_cdn(client, video_id, quality, info, {"Accept-Encoding": "identity"})
+        try:
+            if source.status_code != 200:
+                raise dj_analyzer.AnalysisUnavailable("Cannot read a complete audio file")
+            size = 0
+            with path.open("wb") as file:
+                async for chunk in source.aiter_bytes(chunk_size=64 * 1024):
+                    size += len(chunk)
+                    if size > dj_analyzer.MAX_ANALYSIS_BYTES:
+                        raise dj_analyzer.AnalysisUnavailable("Track exceeds the analysis byte limit")
+                    file.write(chunk)
+        finally:
+            await _close_audio_cdn(source)
+
+    data = await dj_analyzer.get_or_queue(video_id, lambda path: asyncio.wait_for(download(path), timeout=120))
+    return JSONResponse(data, status_code=202 if data["status"] == "pending" else 200,
+                        headers={"Cache-Control": "private, no-store"})
 
 
 @protected_router.api_route("/stream", methods=["GET", "HEAD"])

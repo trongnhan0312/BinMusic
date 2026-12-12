@@ -5,6 +5,7 @@ import {
   prefetchBatchDirectStreams,
 } from '../services/api';
 import { AudioQuality, AudioQualityMode, Track } from '../types/music';
+import { DjDeck, DjTransition, prepareDjDeck, resetDjDeck, scheduleDjMix } from '../audio/djAutoMixer';
 
 export const AUDIO_QUALITY_KEY = 'binmusic_audio_quality';
 export const AUDIO_QUALITY_MODE_KEY = 'binmusic_audio_quality_mode';
@@ -301,7 +302,7 @@ export function unlockPersistentAudioDecks(activeDeck?: HTMLAudioElement | null)
 // Deck -> MediaElementAudioSource -> Highpass BiquadFilter -> Gain -> Compressor -> Analyser -> Destination
 // ---------------------------------------------------------------------------
 
-interface DeckAudioChain {
+interface DeckAudioChain extends DjDeck {
   source: MediaElementAudioSourceNode;
   highpass: BiquadFilterNode;
   gain: GainNode;
@@ -1013,11 +1014,43 @@ class WebAudioAutoMixEngine {
         const gain = ctx.createGain();
         gain.gain.setValueAtTime(initialGain, ctx.currentTime);
 
+        const low = ctx.createBiquadFilter();
+        low.type = 'lowshelf';
+        low.frequency.value = 130;
+        const mid = ctx.createBiquadFilter();
+        mid.type = 'peaking';
+        mid.frequency.value = 1000;
+        mid.Q.value = 0.65;
+        const high = ctx.createBiquadFilter();
+        high.type = 'highshelf';
+        high.frequency.value = 6000;
         source.connect(highpass);
-        highpass.connect(gain);
+        highpass.connect(low);
+        low.connect(mid);
+        mid.connect(high);
+        high.connect(gain);
         gain.connect(compressor);
 
-        this.chains.set(deck, { source, highpass, gain });
+        const echoSend = ctx.createGain();
+        echoSend.gain.value = 0;
+        const echoWet = ctx.createGain();
+        echoWet.gain.value = 0;
+        const echoDelay = ctx.createDelay(1);
+        const echoFilter = ctx.createBiquadFilter();
+        echoFilter.type = 'bandpass';
+        echoFilter.frequency.value = 1400;
+        echoFilter.Q.value = 0.55;
+        const feedback = ctx.createGain();
+        feedback.gain.value = 0.26;
+        gain.connect(echoSend);
+        echoSend.connect(echoDelay);
+        echoDelay.connect(echoFilter);
+        echoFilter.connect(feedback);
+        feedback.connect(echoDelay);
+        echoFilter.connect(echoWet);
+        echoWet.connect(compressor);
+
+        this.chains.set(deck, { source, highpass, gain, low, mid, high, echoSend, echoWet, echoDelay });
         if (outputGain) deck.volume = 1;
       };
 
@@ -1251,6 +1284,16 @@ class WebAudioAutoMixEngine {
     }
   }
 
+  resetDjFilters(deck: HTMLAudioElement | null): void {
+    const chain = deck && this.chains.get(deck);
+    if (chain && this.ctx) resetDjDeck(chain, this.ctx.currentTime);
+  }
+
+  prepareDjFilters(deck: HTMLAudioElement, plan: DjTransition): void {
+    const chain = this.chains.get(deck);
+    if (chain && this.ctx) prepareDjDeck(chain, plan, this.ctx.currentTime);
+  }
+
   /**
    * Apple Music / Club DJ Hardware AutoMix:
    * - 128-point Smoothstep Equal-Power curve (cos/sin) via setValueCurveAtTime (constant perceived loudness)
@@ -1262,7 +1305,8 @@ class WebAudioAutoMixEngine {
     outDeck: HTMLAudioElement,
     inDeck: HTMLAudioElement,
     durationSec: number,
-    withBassSwap: boolean
+    withBassSwap: boolean,
+    djPlan?: DjTransition,
   ): boolean {
     if (!this.ctx) return false;
     const outChain = this.chains.get(outDeck);
@@ -1272,6 +1316,10 @@ class WebAudioAutoMixEngine {
       void this.resumeContext();
       const now = this.ctx.currentTime;
       const dur = Math.max(0.6, durationSec);
+      if (djPlan) {
+        scheduleDjMix(outChain, inChain, djPlan, now, dur);
+        return true;
+      }
       const POINTS = 128;
       const outCurve = new Float32Array(POINTS);
       const inCurve = new Float32Array(POINTS);

@@ -1,3 +1,4 @@
+import type { DjMetadata } from '../audio/djAutoMixer';
 import { getStoredRecentPlayedIds } from '../utils/listeningHistory';
 import {
   AdminDeviceRecord,
@@ -233,6 +234,13 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(message);
   }
   return res.json() as Promise<T>;
+}
+
+export function fetchDjAnalysis(videoId: string, quality: AudioQuality, signal: AbortSignal) {
+  return fetchJson<({ status: 'ready' } & DjMetadata) | { status: 'pending' | 'unavailable' }>(
+    `/dj/analyze/${encodeURIComponent(videoId)}?quality=${quality}`,
+    { signal, cache: 'no-store' },
+  );
 }
 
 export function getAudioStreamProxyUrl(

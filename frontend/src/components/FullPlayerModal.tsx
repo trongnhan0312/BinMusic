@@ -181,6 +181,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
     qualityMode,
     audioQuality,
     transitionMode,
+    djTransitionLabel,
     crossfadeSeconds,
     isPlayingAd,
     currentAd,
@@ -758,6 +759,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
               {isPlayingAd ? 'QUẢNG CÁO' : centerPage === 1 ? 'LỜI BÀI HÁT' : 'ĐANG PHÁT'}
             </span>
             {isBuffering && <span className="fp-status-pill">Đang đệm mạng...</span>}
+            {!isBuffering && djTransitionLabel && <span className="fp-status-pill fp-dj-sync">{djTransitionLabel}</span>}
             {!isBuffering && sleepTimerRemaining !== null && (
               <span className="fp-status-pill">Tắt sau {formatTime(sleepTimerRemaining)}</span>
             )}

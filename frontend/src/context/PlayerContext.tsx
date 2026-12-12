@@ -7,9 +7,11 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { DjMetadata, applyDjTempo, planDjTransition, preservePitch } from '../audio/djAutoMixer';
 import { AD_FREQUENCY_SONGS, AD_SKIP_FREQUENCY, AudioAd, pickRandomAudioAd } from '../config/ads';
 import {
   abortPendingPrefetches,
+  fetchDjAnalysis,
   fetchRadioTracks,
   fetchSponsorBlockSegments,
   getAudioPlaybackUrl,
@@ -117,6 +119,7 @@ interface PlayerContextValue {
   qualityMode: AudioQualityMode;
   audioQuality: AudioQuality;
   transitionMode: TransitionMode;
+  djTransitionLabel: string | null;
   crossfadeSeconds: number;
   sponsorBlockEnabled: boolean;
   isPlayingAd: boolean;
@@ -514,7 +517,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const nextDeckStartedRef = useRef(false);
   const nextDeckFadeDurationRef = useRef(0);
   const nextDeckFadeStartAtRef = useRef(0);
-  const nextDeckTempoNudgeRef = useRef(1);
+  const djMetadataRef = useRef(new Map<string, DjMetadata>());
+  const djTempoTickRef = useRef<(() => void) | null>(null);
+  const completeMixRef = useRef<(() => void) | null>(null);
+  const [djTransitionLabel, setDjTransitionLabel] = useState<string | null>(null);
   const outroEnergyAvgRef = useRef(0);
   const outroEnergySamplesRef = useRef(0);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -531,13 +537,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const nextDeckFadeRafRef = useRef<number | null>(null);
   const nextDeckLockScreenTimerRef = useRef<number | null>(null);
   const outroSilenceStreakRef = useRef(0);
-  const tempoEaseUntilRef = useRef(0);
   const iosVolumeLockedRef = useRef<boolean>(isIOSHardwareVolumeLocked());
 
   transitionModeRef.current = transitionMode;
   crossfadeSecondsRef.current = crossfadeSeconds;
 
   const cancelFadeRaf = useCallback(() => {
+    completeMixRef.current = null;
     if (nextDeckFadeRafRef.current !== null) {
       window.cancelAnimationFrame(nextDeckFadeRafRef.current);
       nextDeckFadeRafRef.current = null;
@@ -584,7 +590,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     nextDeckVideoIdRef.current = null;
     nextDeckFadeDurationRef.current = 0;
     nextDeckFadeStartAtRef.current = 0;
-    nextDeckTempoNudgeRef.current = 1;
+    djTempoTickRef.current = null;
+    setDjTransitionLabel(null);
+    webAudioEngine.resetDjFilters(audioRef.current);
+    webAudioEngine.resetDjFilters(nextDeckRef.current);
+    if (audioRef.current) audioRef.current.playbackRate = rateRef.current;
     outroEnergyAvgRef.current = 0;
     outroEnergySamplesRef.current = 0;
     outroSilenceStreakRef.current = 0;
@@ -2732,19 +2742,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const upcomingTrack =
           curIdx !== null && curIdx + 1 < curQueue.length ? curQueue[curIdx + 1] : null;
 
-        // Smoothly ease DJ playbackRate back to user's target playbackRate over first 3s of incoming track
-        if (tempoEaseUntilRef.current > 0) {
-          const nowMs = Date.now();
-          if (nowMs >= tempoEaseUntilRef.current) {
-            tempoEaseUntilRef.current = 0;
-            audio.playbackRate = rateRef.current;
-          } else {
-            const leftRatio = (tempoEaseUntilRef.current - nowMs) / 3000;
-            const startNudge = nextDeckTempoNudgeRef.current;
-            const blended = rateRef.current * (1 + (startNudge - 1) * leftRatio);
-            audio.playbackRate = Math.max(0.95, Math.min(1.05, blended));
-          }
-        }
+        djTempoTickRef.current?.();
 
         // Pause AutoMix/Crossfade at the ad boundary so music never overlaps the ad voiceover
         const nextTransitionIsAd =
@@ -2774,7 +2772,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             let shouldStartBlend = false;
             let blendDuration = Math.max(4, Math.min(8, cfSec));
 
-            if (mode === 'automix') {
+            const outMetadata = curIdx === null ? undefined : djMetadataRef.current.get(curQueue[curIdx].videoID);
+            const inMetadata = djMetadataRef.current.get(upcomingTrack.videoID);
+            const safeIncomingStart = isSponsorProActive
+              ? nextDeckSponsorTimelineRef.current?.effectiveStart ?? 0 : 0;
+            const plannedMix = mode === 'automix' && outMetadata && inMetadata && remaining <= 46
+              ? planDjTransition(outMetadata, inMetadata, effectiveEnd, safeIncomingStart, rateRef.current)
+              : null;
+            const djPlan = plannedMix && t <= plannedMix.startAt + 1.2 ? plannedMix : null;
+            if (djPlan) {
+              shouldStartBlend = t >= djPlan.startAt - 0.045;
+              blendDuration = djPlan.seconds;
+            } else if (mode === 'automix') {
               // Smart Tail Trim: analyze RMS amplitude over the last 12 seconds to detect quiet/silent outro
               if (remaining <= 12) {
                 const liveRms = webAudioEngine.getCurrentRMS();
@@ -2838,20 +2847,25 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               isCrossfadingRef.current = true;
               webAudioEngine.setCrossfading(true);
               nextDeckStartedRef.current = true;
-              const fadeMs = Math.max(1200, Math.min(blendDuration, Math.max(1.2, remaining - 0.1)) * 1000);
+              const fadeMs = Math.max(1200, Math.min(blendDuration, Math.max(1.2, (remaining - 0.1) / rateRef.current)) * 1000);
               nextDeckFadeDurationRef.current = fadeMs / 1000;
               nextDeckFadeStartAtRef.current = performance.now();
               const outDeck = audioRef.current!;
               const inDeck = nextDeckRef.current;
-              // Keep pitch-accurate 1.0x playbackRate like Apple Music (no artificial vocal speed wobble)
-              const djNudge = 1.0;
-              nextDeckTempoNudgeRef.current = djNudge;
+              preservePitch(outDeck);
+              preservePitch(inDeck);
+              const rateRatio = djPlan?.rateRatio ?? 1;
+              if (djPlan) webAudioEngine.prepareDjFilters(inDeck, djPlan);
               const capturedIdx = curIdx;
               const capturedQueue = curQueue;
               const capturedAutoMix = mode === 'automix';
 
               const completeDeckPromotion = () => {
                 cancelFadeRaf();
+                djTempoTickRef.current = null;
+                setDjTransitionLabel(null);
+                webAudioEngine.resetDjFilters(outDeck);
+                webAudioEngine.resetDjFilters(inDeck);
                 const oldDeck = audioRef.current;
                 const newDeck = nextDeckRef.current;
                 const nextIdx =
@@ -2923,11 +2937,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   applyDeckHighPass('active', 20);
                   applyDeckGain('next', 0);
                   applyDeckHighPass('next', 20);
-                  if (capturedAutoMix) {
-                    tempoEaseUntilRef.current = Date.now() + 3000;
-                  } else {
-                    newDeck.playbackRate = rateRef.current;
-                  }
+                  newDeck.playbackRate = rateRef.current;
+                  oldDeck.playbackRate = rateRef.current;
 
                   playRequestIdRef.current += 1;
                   errorGuardRef.current.reset();
@@ -2971,19 +2982,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 handleTrackFinish();
               };
 
-              const targetStart =
-                isSponsorProActive && nextDeckSponsorTimelineRef.current
-                  ? nextDeckSponsorTimelineRef.current.effectiveStart
-                  : 0;
+              const targetStart = djPlan
+                ? djPlan.incomingAt + (djPlan.bpm === null ? 0 : Math.max(0, t - djPlan.startAt) * rateRatio)
+                : safeIncomingStart;
 
               try {
-                if (!nextDeckPreSeekedRef.current && Math.abs(inDeck.currentTime - targetStart) > 0.35) {
+                if ((djPlan || !nextDeckPreSeekedRef.current) && Math.abs(inDeck.currentTime - targetStart) > (djPlan ? 0.045 : 0.35)) {
                   inDeck.currentTime = targetStart;
                 }
                 applyDeckGain('next', 0);
                 applyDeckHighPass('next', 20);
                 inDeck.muted = false;
-                inDeck.playbackRate = rateRef.current * djNudge;
+                inDeck.playbackRate = rateRef.current * rateRatio;
                 void inDeck.play().catch(() => {});
               } catch {
                 // fallback if deck play blocked
@@ -2997,18 +3007,46 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 if (!nextDeckStartedRef.current || nextDeckRef.current !== inDeck || audioRef.current !== outDeck) {
                   return;
                 }
-                const liveRemaining = Math.max(0.8, effectiveEnd - (outDeck.currentTime || t) - 0.1);
+                const fastestOutgoingRate = rateRef.current * Math.max(1, 1 / rateRatio);
+                const liveRemaining = Math.max(0.8, (effectiveEnd - (outDeck.currentTime || t) - 0.1) / fastestOutgoingRate);
                 const actualFadeMs = Math.max(1000, Math.min(fadeMs, liveRemaining * 1000));
                 nextDeckFadeStartAtRef.current = performance.now();
+                completeMixRef.current = completeDeckPromotion;
 
                 if (webAudioEngine.isAttached()) {
+                  const shiftedPlan = djPlan ? {
+                    ...djPlan,
+                    swapAt: djPlan.swapAt - Math.max(0, outDeck.currentTime - djPlan.startAt) / rateRef.current,
+                  } : undefined;
+                  if (djPlan?.bpm != null) {
+                    const expected = djPlan.incomingAt + Math.max(0, outDeck.currentTime - djPlan.startAt) * rateRatio;
+                    if (Math.abs(expected - inDeck.currentTime) > 0.08 && Math.abs(expected - inDeck.currentTime) < 0.7) {
+                      try { inDeck.currentTime = expected; } catch { /* Keep playing if the range cannot be sought. */ }
+                    }
+                  }
                   const scheduled = webAudioEngine.scheduleHardwareAutoMixCurve(
                     outDeck,
                     inDeck,
                     actualFadeMs / 1000,
-                    capturedAutoMix
+                    capturedAutoMix,
+                    shiftedPlan,
                   );
                   if (scheduled) {
+                    if (djPlan) {
+                      setDjTransitionLabel(djPlan.bpm === null ? 'DJ Echo' : `DJ Sync · ${Math.round(djPlan.bpm)} BPM`);
+                      const tickTempo = () => {
+                        if (djPlan.bpm === null) return;
+                        const progress = Math.min(1, (performance.now() - nextDeckFadeStartAtRef.current) / actualFadeMs);
+                        applyDjTempo(outDeck, inDeck, djPlan, progress, rateRef.current);
+                      };
+                      djTempoTickRef.current = tickTempo;
+                      const animateTempo = () => {
+                        if (djTempoTickRef.current !== tickTempo) return;
+                        tickTempo();
+                        nextDeckFadeRafRef.current = window.requestAnimationFrame(animateTempo);
+                      };
+                      if (djPlan.bpm !== null) nextDeckFadeRafRef.current = window.requestAnimationFrame(animateTempo);
+                    }
                     nextDeckLockScreenTimerRef.current = window.setTimeout(() => {
                       nextDeckLockScreenTimerRef.current = null;
                       completeDeckPromotion();
@@ -3043,8 +3081,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   inDeck.readyState >= 3 &&
                   inDeck.currentTime > targetStart + 0.05;
                 const timedOut = performance.now() - waitStartedAt >= 2000;
-                if (isEmittingAudio || timedOut) {
+                if (isEmittingAudio) {
                   startHardwareOrRafFade();
+                } else if (timedOut) {
+                  stopAndResetNextDeck();
+                  applyDeckGain('active', 1);
                 } else {
                   nextDeckLockScreenTimerRef.current = window.setTimeout(waitForDeckBAudioReady, 40);
                 }
@@ -3341,6 +3382,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const onEnded = () => {
       if (audioRef.current !== audio || !audio.ended || isSwitchingTrackRef.current ||
           skipDebounceTimerRef.current !== null) return;
+      if (completeMixRef.current) {
+        completeMixRef.current();
+        return;
+      }
       isBufferingRef.current = false;
       setIsBuffering(false);
       setIsLoading(false);
@@ -3717,7 +3762,43 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return () => controller.abort();
   }, [audioBlobCache, audioQuality, currentIndex, extendAutoplayIfNeeded, queue, readyToPrepare]);
 
+  const djCurrentId = currentTrack?.videoID;
+  const djNextId = currentIndex === null ? undefined : queue[currentIndex + 1]?.videoID;
   useEffect(() => {
+    if (transitionMode !== 'automix' || !canUseAutoMix) return;
+    const controller = new AbortController();
+    const ids = [...new Set([djCurrentId, djNextId].filter((id): id is string =>
+      Boolean(id && /^[A-Za-z0-9_-]{11}$/.test(id)),
+    ))];
+    let timer: number | undefined;
+    const load = async (pending: string[]) => {
+      const retry: string[] = [];
+      await Promise.all(pending.map(async (id) => {
+        try {
+          const result = await fetchDjAnalysis(id, audioQuality, controller.signal);
+          if (controller.signal.aborted) return;
+          if (result.status === 'pending') retry.push(id);
+          if (result.status === 'ready') {
+            const entries = djMetadataRef.current;
+            entries.set(id, result);
+            if (entries.size > 20) entries.delete(entries.keys().next().value!);
+          }
+        } catch {
+          // Keep the ordinary AutoMix transition when analysis is unavailable.
+        }
+      }));
+      if (retry.length && !controller.signal.aborted) timer = window.setTimeout(() => void load(retry), 5000);
+    };
+    void load(ids.filter(id => !djMetadataRef.current.has(id)));
+    return () => {
+      controller.abort();
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [audioQuality, canUseAutoMix, djCurrentId, djNextId, transitionMode]);
+
+  const prepareAutoMixNow = !(duration > 0) || (sponsorOutroAtRef.current ?? duration) - currentTime <= 45;
+  useEffect(() => {
+    if (transitionMode === 'automix' && !prepareAutoMixNow) return;
     if (!readyToPrepare || transitionMode === 'off' || currentIndex === null ||
         isSwitchingTrackRef.current || isCrossfadingRef.current || nextDeckStartedRef.current) return;
 
@@ -3748,7 +3829,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       nextDeckSponsorTimelineRef.current = timeline;
       if (deck.readyState >= 1) {
         try {
-          deck.currentTime = timeline.effectiveStart;
+          const metadata = djMetadataRef.current.get(track.videoID);
+          const intro = transitionMode === 'automix' && metadata
+            ? metadata.downbeats.find(time => time >= Math.max(timeline.effectiveStart, metadata.intro_end || metadata.first_beat))
+            : undefined;
+          deck.currentTime = intro ?? timeline.effectiveStart;
           nextDeckPreSeekedRef.current = true;
         } catch {
           // Safari can reject seeking before the stream exposes a seekable range.
@@ -3766,7 +3851,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }).catch(() => {});
     }
   }, [applyDeckGain, audioQuality, currentIndex, isShuffle, queue, readyToPrepare,
-    repeatMode, stopAndResetNextDeck, transitionMode]);
+    prepareAutoMixNow, repeatMode, stopAndResetNextDeck, transitionMode]);
 
   // Real-time lightweight presence heartbeat (every 25s + instant update on play/track change + offline sendBeacon)
   const liveTrackTitleRef = useRef<string | null>(null);
@@ -3832,6 +3917,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       qualityMode,
       audioQuality,
       transitionMode,
+      djTransitionLabel,
       crossfadeSeconds,
       sponsorBlockEnabled: canUseAutoMix && sponsorBlockEnabled,
       isPlayingAd,
@@ -3889,6 +3975,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       qualityMode,
       audioQuality,
       transitionMode,
+      djTransitionLabel,
       crossfadeSeconds,
       canUseAutoMix,
       sponsorBlockEnabled,

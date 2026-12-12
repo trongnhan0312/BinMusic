@@ -5,3 +5,6 @@ httpx[http2]>=0.27.0
 python-dotenv>=1.0.1
 qrcode>=8.0
 ytmusicapi>=1.9.0
+librosa>=0.11,<1
+soundfile>=0.13,<1
+numpy>=1.26,<3

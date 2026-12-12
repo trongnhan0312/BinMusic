@@ -369,6 +369,14 @@ html, body, #root { background: var(--bg); }
   pointer-events: none;
 }
 .fp-header-kicker { padding-top: 4px; }
+.fp-dj-sync {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgb(52 226 165 / 0.14);
+  box-shadow: 0 0 10px rgb(52 226 165 / 0.20);
+  color: #c9ffe6;
+  white-space: nowrap;
+}
 .fp-artwork { border-radius: clamp(15px, 4vw, 25px); box-shadow: 0 24px 52px #000a, 0 0 0 1px #d6ffe236; }
 .fp-seek-section { contain: layout paint; }
 .fp-seek-fill { height: 100%; }
