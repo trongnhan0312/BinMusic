@@ -141,7 +141,6 @@ const FullPlayerSeekSection: React.FC<{
 
       <div className="fp-time-row">
         <span>{formatTime(displayedTime)}</span>
-        <PlayerVolumeControl />
         <span>{effDuration > 0 ? formatTime(effDuration) : '--:--'}</span>
       </div>
     </div>
@@ -930,62 +929,65 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
 
         {/* Transport Controls: Prev / -15s / Play-Pause / +15s / Next */}
         <div className="fp-transport lg-surface-floating">
-          <button
-            type="button"
-            className="fp-transport-btn"
-            onClick={previousTrack}
-            disabled={isPlayingAd}
-            aria-label="Bài trước"
-          >
-            <SkipBack size={20} fill="currentColor" />
-          </button>
+          <div className="fp-transport-buttons">
+            <button
+              type="button"
+              className="fp-transport-btn"
+              onClick={previousTrack}
+              disabled={isPlayingAd}
+              aria-label="Bài trước"
+            >
+              <SkipBack size={20} fill="currentColor" />
+            </button>
 
-          <button
-            type="button"
-            className="fp-transport-btn fp-skip15-btn"
-            onClick={() => seek((getAudioElement()?.currentTime ?? 0) - 15)}
-            disabled={isPlayingAd || effDuration <= 0}
-            aria-label="Lùi 15 giây"
-          >
-            <RotateCcw size={19} />
-            <span className="fp-skip15-num">15</span>
-          </button>
+            <button
+              type="button"
+              className="fp-transport-btn fp-skip15-btn"
+              onClick={() => seek((getAudioElement()?.currentTime ?? 0) - 15)}
+              disabled={isPlayingAd || effDuration <= 0}
+              aria-label="Lùi 15 giây"
+            >
+              <RotateCcw size={19} />
+              <span className="fp-skip15-num">15</span>
+            </button>
 
-          <button
-            type="button"
-            className="fp-play-circle"
-            onClick={togglePlayPause}
-            aria-label={isPlayingAd ? (isPlaying ? 'Tạm dừng quảng cáo' : 'Tiếp tục quảng cáo') : isPlaying ? 'Tạm dừng' : 'Phát'}
-          >
-            {isLoading || isBuffering ? (
-              <Loader2 size={22} className="spin" />
-            ) : isPlaying ? (
-              <Pause size={22} fill="currentColor" />
-            ) : (
-              <Play size={22} fill="currentColor" style={{ marginLeft: 2 }} />
-            )}
-          </button>
+            <button
+              type="button"
+              className="fp-play-circle"
+              onClick={togglePlayPause}
+              aria-label={isPlayingAd ? (isPlaying ? 'Tạm dừng quảng cáo' : 'Tiếp tục quảng cáo') : isPlaying ? 'Tạm dừng' : 'Phát'}
+            >
+              {isLoading || isBuffering ? (
+                <Loader2 size={22} className="spin" />
+              ) : isPlaying ? (
+                <Pause size={22} fill="currentColor" />
+              ) : (
+                <Play size={22} fill="currentColor" style={{ marginLeft: 2 }} />
+              )}
+            </button>
 
-          <button
-            type="button"
-            className="fp-transport-btn fp-skip15-btn"
-            onClick={() => seek((getAudioElement()?.currentTime ?? 0) + 15)}
-            disabled={isPlayingAd || effDuration <= 0}
-            aria-label="Tua tới 15 giây"
-          >
-            <RotateCw size={19} />
-            <span className="fp-skip15-num">15</span>
-          </button>
+            <button
+              type="button"
+              className="fp-transport-btn fp-skip15-btn"
+              onClick={() => seek((getAudioElement()?.currentTime ?? 0) + 15)}
+              disabled={isPlayingAd || effDuration <= 0}
+              aria-label="Tua tới 15 giây"
+            >
+              <RotateCw size={19} />
+              <span className="fp-skip15-num">15</span>
+            </button>
 
-          <button
-            type="button"
-            className="fp-transport-btn"
-            onClick={() => nextTrack(true)}
-            disabled={isPlayingAd}
-            aria-label="Bài tiếp theo"
-          >
-            <SkipForward size={20} fill="currentColor" />
-          </button>
+            <button
+              type="button"
+              className="fp-transport-btn"
+              onClick={() => nextTrack(true)}
+              disabled={isPlayingAd}
+              aria-label="Bài tiếp theo"
+            >
+              <SkipForward size={20} fill="currentColor" />
+            </button>
+          </div>
+          <PlayerVolumeControl />
         </div>
 
         {/* Secondary Single-Line Pills (4 columns): Shuffle, Repeat, Crossfade Mix & Quality */}

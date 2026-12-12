@@ -1977,7 +1977,7 @@ button:disabled {
 }
 
 /* Transport Controls */
-.fp-transport {
+.fp-transport-buttons {
   display: flex;
   align-items: center;
   justify-content: space-between;

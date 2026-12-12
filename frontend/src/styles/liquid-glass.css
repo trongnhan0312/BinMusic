@@ -617,3 +617,58 @@ html, body, #root { background: var(--bg); }
   :root { --lg-blur-bar: none; --lg-blur-surface: none; }
   .fp-transport.lg-surface-floating { background: var(--lg-solid-bg, #141d19); }
 }
+
+@media (hover: hover) and (pointer: fine) {
+  .fp-transport:has(.player-volume) { border-radius: 28px; }
+  .fp-transport .player-volume {
+    --volume-tint: color-mix(in srgb, rgb(var(--fp-track-color)), white 65%);
+    display: flex;
+    gap: 10px;
+    width: min(72%, 190px);
+    margin: 0 auto 3px;
+    padding: 2px 6px;
+    border-top: 1px solid rgb(255 255 255 / 0.13);
+    color: var(--volume-tint);
+  }
+  .fp-transport .player-volume svg { flex: none; }
+  .fp-transport .player-volume input {
+    appearance: none;
+    -webkit-appearance: none;
+    flex: 1;
+    min-width: 0;
+    height: 24px;
+    background: transparent;
+    --volume-rail: linear-gradient(to right, var(--volume-tint) var(--volume-fill),
+      rgb(255 255 255 / 0.18) var(--volume-fill));
+  }
+  .fp-transport .player-volume input::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--volume-rail);
+  }
+  .fp-transport .player-volume input::-moz-range-track {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--volume-rail);
+  }
+  .fp-transport .player-volume input::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 11px;
+    height: 11px;
+    margin-top: -3.5px;
+    border-radius: 50%;
+    background: var(--volume-tint);
+  }
+  .fp-transport .player-volume input::-moz-range-thumb {
+    width: 11px;
+    height: 11px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--volume-tint);
+  }
+  .fp-transport .player-volume input:focus-visible {
+    outline: 1px solid var(--volume-tint);
+    outline-offset: 2px;
+    border-radius: 5px;
+  }
+}

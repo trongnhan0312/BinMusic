@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react';
 import { Volume2, VolumeX } from 'lucide-react';
 import { usePlayerVolume } from '../context/PlayerContext';
 import { isIOSHardwareVolumeLocked } from '../store/playerStore';
@@ -13,6 +14,7 @@ export function PlayerVolumeControl() {
       <Icon size={16} aria-hidden="true" />
       <input
         type="range"
+        style={{ '--volume-fill': `${percent}%` } as CSSProperties}
         aria-label="Âm lượng"
         aria-valuetext={`${percent}%`}
         min={0}
