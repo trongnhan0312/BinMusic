@@ -43,8 +43,10 @@ MAX_CONCURRENT_STREAMS = max(1, int(os.getenv("MAX_CONCURRENT_STREAMS", "10")))
 YTDLP_CACHE_DIR = Path(os.path.join(tempfile.gettempdir(), "binmusic_ytdlp_cache"))
 INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
 
-HEAD_CACHE_BYTES = 524288  # 512 KB
-HEAD_CACHE_MAX_ENTRIES = 40  # ~20 MB RAM LRU (used only for proxy fallback)
+PREWARM_HEAD_BYTES = 262144  # 256 KB
+HEAD_CACHE_BYTES = PREWARM_HEAD_BYTES
+HEAD_CACHE_MAX_ENTRIES = 30  # ~7.5 MB RAM LRU
+HEAD_CACHE_TTL_SECONDS = 15 * 60  # 15 minutes
 AUDIO_DISK_CACHE_DIR = Path(os.path.join(tempfile.gettempdir(), "binmusic_audio_cache"))
 MAX_DISK_CACHE_FILE_BYTES = 15 * 1024 * 1024
 MAX_DISK_CACHE_DURATION_SECONDS = 900
@@ -125,7 +127,8 @@ _INNERTUBE_PROFILES = [
 
 _stream_cache: TTLCache[dict] = TTLCache(max_entries=STREAM_CACHE_MAX_ENTRIES)
 _stream_singleflight = SingleFlight()
-_head_cache: "OrderedDict[str, bytes]" = OrderedDict()
+_prewarm_singleflight = SingleFlight()
+_head_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 _disk_downloads: Dict[str, asyncio.Task] = {}
 _thread_local = threading.local()
 _stream_semaphore = asyncio.Semaphore(MAX_CONCURRENT_STREAMS)
@@ -160,26 +163,184 @@ def _get_fallback_http_client() -> httpx.AsyncClient:
 
 
 # ---------------------------------------------------------------------------
-# Head Cache (first 512 KB in RAM) & Full-Track Disk Cache (250 MB LRU)
+# Head Cache (first 256 KB in RAM, LRU max 30 entries, TTL 15 min)
 # ---------------------------------------------------------------------------
 
-def get_head_cache(video_id: str, quality: str = "high") -> Optional[bytes]:
+def get_head_cache_entry(video_id: str, quality: str = "high") -> Optional[Dict[str, Any]]:
     key = make_cache_key(video_id, quality)
-    data = _head_cache.get(key)
-    if data is not None:
-        _head_cache.move_to_end(key)
-    return data
+    entry = _head_cache.get(key)
+    if entry is None:
+        return None
+    if float(entry.get("expires_at") or 0) <= time.time():
+        _head_cache.pop(key, None)
+        return None
+    _head_cache.move_to_end(key)
+    return entry
 
 
-def store_head_cache(video_id: str, data: bytes, quality: str = "high") -> None:
+def get_head_cache(video_id: str, quality: str = "high") -> Optional[bytes]:
+    entry = get_head_cache_entry(video_id, quality=quality)
+    if entry is None:
+        return None
+    data = entry.get("data")
+    return data if isinstance(data, bytes) and len(data) > 0 else None
+
+
+def store_head_cache(
+    video_id: str,
+    data: bytes,
+    quality: str = "high",
+    total_size: Optional[int] = None,
+    content_type: str = "audio/mp4",
+) -> None:
     if not data:
         return
     key = make_cache_key(video_id, quality)
     clipped = data[:HEAD_CACHE_BYTES]
-    _head_cache[key] = clipped
+    now = time.time()
+    _head_cache[key] = {
+        "data": clipped,
+        "total_size": int(total_size) if total_size and int(total_size) > 0 else None,
+        "content_type": content_type or "audio/mp4",
+        "expires_at": now + HEAD_CACHE_TTL_SECONDS,
+    }
     _head_cache.move_to_end(key)
+    expired_keys = [k for k, v in _head_cache.items() if float(v.get("expires_at") or 0) <= now]
+    for ek in expired_keys:
+        _head_cache.pop(ek, None)
     while len(_head_cache) > HEAD_CACHE_MAX_ENTRIES:
         _head_cache.popitem(last=False)
+
+
+def _parse_total_from_content_range(header_val: Optional[str]) -> Optional[int]:
+    if not header_val or "/" not in header_val:
+        return None
+    total_part = header_val.rsplit("/", 1)[-1].strip()
+    if total_part.isdigit():
+        val = int(total_part)
+        return val if val > 0 else None
+    return None
+
+
+async def prewarm_track_head_async(
+    video_id: str,
+    http_client: Optional[httpx.AsyncClient] = None,
+    quality: str = "high",
+) -> Dict[str, Any]:
+    """
+    Resolves stream URL (3h RAM cache) and pre-fetches the first 256KB (Range: bytes=0-262143)
+    into the 30-entry / 15-min TTL RAM LRU cache so iOS CarPlay skip gets 0ms TTFB.
+    """
+    q = normalize_quality(quality)
+    cache_key = make_cache_key(video_id, q)
+    client = http_client or _get_fallback_http_client()
+
+    existing_head = get_head_cache_entry(video_id, quality=q)
+    existing_stream = _stream_cache.get(cache_key)
+    if existing_head is not None and existing_stream is not None:
+        return {
+            "video_id": video_id,
+            "status": "cached",
+            "bytes": len(existing_head["data"]),
+            "total_size": existing_head.get("total_size"),
+        }
+
+    async def _do_prewarm() -> Dict[str, Any]:
+        info = await resolve_audio_info_async(
+            video_id,
+            force_refresh=False,
+            http_client=client,
+            quality=q,
+        )
+        head_hit = get_head_cache_entry(video_id, quality=q)
+        if head_hit is not None:
+            return {
+                "video_id": video_id,
+                "status": "cached",
+                "bytes": len(head_hit["data"]),
+                "total_size": head_hit.get("total_size"),
+            }
+
+        async def _fetch_256kb(cur_info: dict) -> httpx.Response:
+            headers = dict(cur_info.get("http_headers") or {})
+            headers["Range"] = f"bytes=0-{PREWARM_HEAD_BYTES - 1}"
+            return await client.get(
+                cur_info["stream_url"],
+                headers=headers,
+                timeout=httpx.Timeout(connect=3.0, read=6.0, write=5.0, pool=3.0),
+            )
+
+        resp = await _fetch_256kb(info)
+        if resp.status_code in (403, 410):
+            rejected = info.get("stream_url")
+            invalidate_audio_cache(video_id, quality=q)
+            info = await resolve_audio_info_async(
+                video_id,
+                force_refresh=True,
+                http_client=client,
+                quality=q,
+                rejected_url=rejected,
+            )
+            resp = await _fetch_256kb(info)
+
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Prewarm upstream HTTP {resp.status_code}")
+
+        raw_bytes = resp.content[:PREWARM_HEAD_BYTES]
+        total_size = (
+            _parse_total_from_content_range(resp.headers.get("Content-Range"))
+            or info.get("filesize")
+        )
+        if not total_size and resp.status_code == 200:
+            cl = resp.headers.get("Content-Length")
+            if cl and cl.isdigit():
+                total_size = int(cl)
+        if total_size:
+            update_cached_filesize(video_id, int(total_size), quality=q)
+
+        ct = info.get("content_type") or resp.headers.get("Content-Type") or "audio/mp4"
+        if "mp4" in ct or "m4a" in ct:
+            ct = "audio/mp4"
+
+        if raw_bytes:
+            store_head_cache(
+                video_id,
+                raw_bytes,
+                quality=q,
+                total_size=total_size,
+                content_type=ct,
+            )
+        return {
+            "video_id": video_id,
+            "status": "prewarmed",
+            "bytes": len(raw_bytes),
+            "total_size": total_size,
+        }
+
+    return await _prewarm_singleflight.do(f"prewarm:{cache_key}", _do_prewarm)
+
+
+async def prewarm_tracks_batch_async(
+    video_ids: List[str],
+    http_client: Optional[httpx.AsyncClient] = None,
+    quality: str = "high",
+) -> List[Dict[str, Any]]:
+    """Concurrently prewarms up to 3 upcoming tracks (URL + first 256KB in RAM) via asyncio.gather."""
+    q = normalize_quality(quality)
+    client = http_client or _get_fallback_http_client()
+    targets = video_ids[:3]
+    if not targets:
+        return []
+
+    async def _safe_one(vid: str) -> Dict[str, Any]:
+        try:
+            return await prewarm_track_head_async(vid, http_client=client, quality=q)
+        except Exception as exc:
+            logger.debug("Prewarm failed for video_id=%s (%s): %s", vid, q, exc)
+            return {"video_id": vid, "status": "error", "error": str(exc)}
+
+    results = await asyncio.gather(*(_safe_one(vid) for vid in targets))
+    return list(results)
 
 
 def cleanup_temp_audio_files() -> None:
@@ -202,10 +363,10 @@ def schedule_disk_cache_download(
     http_client: Optional[httpx.AsyncClient] = None,
     quality: str = "high",
 ) -> Optional[asyncio.Task]:
-    """Lightweight URL-only RAM prefetch (never downloads or writes audio files to Mac mini disk)."""
+    """Lightweight background RAM prewarm (URL + first 256KB in RAM, never writes to disk)."""
     q = normalize_quality(quality)
     cache_key = make_cache_key(video_id, q)
-    if _stream_cache.get(cache_key) is not None:
+    if _stream_cache.get(cache_key) is not None and get_head_cache_entry(video_id, quality=q) is not None:
         return None
     existing = _disk_downloads.get(cache_key)
     if existing is not None and not existing.done():
@@ -215,16 +376,15 @@ def schedule_disk_cache_download(
 
     async def _runner() -> None:
         try:
-            await resolve_audio_info_async(
+            await prewarm_track_head_async(
                 video_id,
-                force_refresh=False,
                 http_client=client,
                 quality=q,
             )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.debug("Background URL prefetch failed for video_id=%s (%s): %s", video_id, q, exc)
+            logger.debug("Background prewarm failed for video_id=%s (%s): %s", video_id, q, exc)
         finally:
             if _disk_downloads.get(cache_key) is task:
                 _disk_downloads.pop(cache_key, None)
@@ -309,30 +469,41 @@ def _compute_cache_expiry(stream_url: str) -> float:
     return expiry
 
 
+def _persist_cache_sqlite_sync(video_id: str, key: str, payload: dict, expiry: float) -> None:
+    try:
+        persistent_cache.set_stream_cache(
+            cache_key=key,
+            raw_video_id=video_id,
+            url=payload["stream_url"],
+            mime_type=str(payload.get("mimeType") or payload.get("content_type") or "audio/mp4"),
+            payload=payload,
+            expires_at=expiry,
+        )
+        if payload.get("title"):
+            persistent_cache.set_track_metadata(
+                video_id,
+                {
+                    "videoID": video_id,
+                    "title": payload.get("title") or "",
+                    "channelName": payload.get("channelName") or "YouTube",
+                    "duration": float(payload.get("duration") or 0),
+                    "thumbnailURL": payload.get("thumbnailURL") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                },
+            )
+    except Exception as exc:
+        logger.debug("Background SQLite stream cache persist failed for %s: %s", video_id, exc)
+
+
 def _store_cache(video_id: str, payload: dict, quality: str = "high") -> None:
     key = make_cache_key(video_id, quality)
     expiry = _compute_cache_expiry(payload["stream_url"])
     ttl_seconds = max(0.0, expiry - time.time())
     _stream_cache.set(key, payload, ttl_seconds)
-    persistent_cache.set_stream_cache(
-        cache_key=key,
-        raw_video_id=video_id,
-        url=payload["stream_url"],
-        mime_type=str(payload.get("mimeType") or payload.get("content_type") or "audio/mp4"),
-        payload=payload,
-        expires_at=expiry,
-    )
-    if payload.get("title"):
-        persistent_cache.set_track_metadata(
-            video_id,
-            {
-                "videoID": video_id,
-                "title": payload.get("title") or "",
-                "channelName": payload.get("channelName") or "YouTube",
-                "duration": float(payload.get("duration") or 0),
-                "thumbnailURL": payload.get("thumbnailURL") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
-            },
-        )
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(asyncio.to_thread(_persist_cache_sqlite_sync, video_id, key, dict(payload), expiry))
+    except RuntimeError:
+        _persist_cache_sqlite_sync(video_id, key, payload, expiry)
 
 
 def update_cached_filesize(video_id: str, filesize: int, quality: str = "high") -> None:
@@ -694,17 +865,18 @@ async def resolve_audio_info_async(
             _head_cache.pop(cache_key, None)
             await asyncio.to_thread(persistent_cache.delete_stream_cache, cache_key)
 
+        # Priority 1: Fast parallel InnerTube extractor (~150-300ms, 2.5s timeout, audio/mp4 itag=140 priority)
         try:
-            async with _ytdlp_semaphore:
-                return await asyncio.wait_for(asyncio.to_thread(_resolve_blocking, video_id, q), timeout=18.0)
-        except (RuntimeError, asyncio.TimeoutError):
-            if force_refresh or rejected_url is not None:
-                raise
             payload = await resolve_via_innertube(video_id, http_client=http_client, quality=q)
-            if not usable(payload):
-                raise
-            await asyncio.to_thread(_store_cache, video_id, payload, q)
-            return payload
+            if usable(payload):
+                _store_cache(video_id, payload, quality=q)
+                return payload
+        except Exception as exc:
+            logger.debug("Fast InnerTube resolve failed for %s (%s): %s", video_id, q, exc)
+
+        # Priority 2: Blocking yt-dlp fallback off the event loop (only when InnerTube fails or returns rejected_url)
+        async with _ytdlp_semaphore:
+            return await asyncio.wait_for(asyncio.to_thread(_resolve_blocking, video_id, q), timeout=18.0)
 
     result = await _stream_singleflight.do(cache_key, _do_resolve)
     if rejected_url is not None and result.get("cached") and result.get("stream_url") == rejected_url:
@@ -728,13 +900,21 @@ def invalidate_audio_cache(video_id: str, quality: Optional[str] = None) -> None
         key = make_cache_key(video_id, quality)
         _stream_cache.delete(key)
         _head_cache.pop(key, None)
-        persistent_cache.delete_stream_cache(cache_key=key)
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(asyncio.to_thread(persistent_cache.delete_stream_cache, key, None))
+        except RuntimeError:
+            persistent_cache.delete_stream_cache(cache_key=key)
         return
     for q in VALID_QUALITIES:
         key = make_cache_key(video_id, q)
         _stream_cache.delete(key)
         _head_cache.pop(key, None)
-    persistent_cache.delete_stream_cache(raw_video_id=video_id)
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(asyncio.to_thread(persistent_cache.delete_stream_cache, None, video_id))
+    except RuntimeError:
+        persistent_cache.delete_stream_cache(raw_video_id=video_id)
 
 
 def clear_all_caches() -> None:

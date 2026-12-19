@@ -23,8 +23,7 @@ import {
   fetchHomeCollections,
   getPickedSearchItems,
   getSearchHistory,
-  prefetchBatchDirectStreams,
-  prefetchTrackStreams,
+  prewarmNextTracks,
   recordPickedTrack,
   removePickedSearchItem,
   removeSearchHistoryItem,
@@ -36,7 +35,6 @@ import {
   markVoiceSessionEnded,
   prepareAudioForVoiceSearch,
   restoreAudioAfterVoice,
-  setPreResolvedStream,
 } from '../store/playerStore';
 import { RemotePlaylist, Track } from '../types/music';
 
@@ -359,25 +357,8 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
       setResults(tracks);
       if (tracks.length > 0) {
         const topIds = tracks.slice(0, 3).map((t) => t.videoID);
-        prefetchTrackStreams(topIds).catch(() => {});
-        // Also warm client-side preResolvedStreams so tapping a search result after voice search
-        // starts playback synchronously (0ms) inside the iOS tap gesture without losing CarPlay audio!
         const activeQuality = getStoredAudioQuality();
-        prefetchBatchDirectStreams(topIds, activeQuality, controller.signal)
-          .then((streams) => {
-            if (controller.signal.aborted) return;
-            for (const [vid, info] of Object.entries(streams)) {
-              const url = info.stream_url || info.url;
-              if (url) {
-                setPreResolvedStream(vid, activeQuality, {
-                  url,
-                  duration: info.duration,
-                  corsOk: Boolean(info.cors_ok),
-                });
-              }
-            }
-          })
-          .catch(() => {});
+        void prewarmNextTracks(topIds, activeQuality, controller.signal);
       }
     } catch (err) {
       if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {

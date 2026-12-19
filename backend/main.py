@@ -47,17 +47,20 @@ try:
         HEAD_CACHE_BYTES,
         LONG_STREAM_CHUNK_BYTES,
         MAX_CONCURRENT_STREAMS,
+        PREWARM_HEAD_BYTES,
         acquire_stream_slot,
         clear_all_caches,
         get_active_stream_count,
         get_cached_audio_path,
         get_cached_stream_count,
         get_head_cache,
+        get_head_cache_entry,
         get_yt_dlp_version,
         invalidate_audio_cache,
         is_long_track,
         make_cache_key,
         normalize_quality,
+        prewarm_tracks_batch_async,
         resolve_audio_info_async,
         schedule_disk_cache_download,
         set_shared_http_client,
@@ -106,17 +109,20 @@ except ImportError:
         HEAD_CACHE_BYTES,
         LONG_STREAM_CHUNK_BYTES,
         MAX_CONCURRENT_STREAMS,
+        PREWARM_HEAD_BYTES,
         acquire_stream_slot,
         clear_all_caches,
         get_active_stream_count,
         get_cached_audio_path,
         get_cached_stream_count,
         get_head_cache,
+        get_head_cache_entry,
         get_yt_dlp_version,
         invalidate_audio_cache,
         is_long_track,
         make_cache_key,
         normalize_quality,
+        prewarm_tracks_batch_async,
         resolve_audio_info_async,
         schedule_disk_cache_download,
         set_shared_http_client,
@@ -402,6 +408,11 @@ _SEARCH_RATE_LIMITED_PREFIXES = (
     "/search",
     "/suggest",
 )
+_STREAM_PLAY_RATE_LIMITED_PREFIXES = (
+    "/stream/audio",
+    "/stream/play",
+    "/stream/prewarm",
+)
 _STREAM_RATE_LIMITED_PREFIXES = (
     "/audio",
     "/stream",
@@ -413,6 +424,7 @@ _STREAM_RATE_LIMITED_PREFIXES = (
     "/recommendations",
 )
 _search_rate_limit_buckets: Dict[str, Deque[float]] = {}
+_stream_play_rate_limit_buckets: Dict[str, Deque[float]] = {}
 _stream_rate_limit_buckets: Dict[str, Deque[float]] = {}
 _strict_rate_limit_buckets: Dict[str, Deque[float]] = {}
 _rate_limit_last_gc = time.monotonic()
@@ -457,6 +469,9 @@ def _classify_rate_limit(path: str) -> Optional[Tuple[int, Dict[str, Deque[float
         return (BILLING_RATE_LIMIT_MAX_REQUESTS, _strict_rate_limit_buckets)
     if normalized.startswith(_SEARCH_RATE_LIMITED_PREFIXES):
         return (SEARCH_RATE_LIMIT_MAX_REQUESTS, _search_rate_limit_buckets)
+    if normalized.startswith(_STREAM_PLAY_RATE_LIMITED_PREFIXES):
+        # iOS AVFoundation fires multiple HTTP 206 Range requests per track + rapid skips/scrubbing
+        return (max(600, RATE_LIMIT_MAX_REQUESTS * 5), _stream_play_rate_limit_buckets)
     if normalized.startswith(_STREAM_RATE_LIMITED_PREFIXES):
         return (RATE_LIMIT_MAX_REQUESTS, _stream_rate_limit_buckets)
     return None
@@ -1858,12 +1873,16 @@ def _audio_response_cache(request: Request, status: int = 200) -> str:
 async def _open_audio_cdn(
     client: httpx.AsyncClient, video_id: str, quality: str, info: dict, headers: dict,
 ) -> Tuple[httpx.Response, dict]:
-    for attempt in range(2):
-        url = info["stream_url"]
-        parsed = urlsplit(url)
+    def _validate_googlevideo_url(candidate_url: str) -> None:
+        parsed = urlsplit(candidate_url)
         host = parsed.hostname or ""
         if parsed.scheme != "https" or not (host == "googlevideo.com" or host.endswith(".googlevideo.com")):
             raise HTTPException(status_code=502, detail="Unexpected audio source")
+
+    upstream: Optional[httpx.Response] = None
+    for attempt in range(2):
+        url = info["stream_url"]
+        _validate_googlevideo_url(url)
         session_headers = httpx.Headers(info.get("http_headers") or {})
         upstream_headers = {
             name: session_headers[name]
@@ -1872,9 +1891,24 @@ async def _open_audio_cdn(
             if name in session_headers
         }
         upstream_headers.update(headers)
-        upstream_request = client.build_request("GET", url, headers=upstream_headers)
         try:
-            upstream = await client.send(upstream_request, stream=True, follow_redirects=False)
+            cur_url = url
+            for _hop in range(4):
+                upstream_request = client.build_request("GET", cur_url, headers=upstream_headers)
+                upstream = await client.send(upstream_request, stream=True, follow_redirects=False)
+                if upstream.status_code in (301, 302, 303, 307, 308):
+                    location = upstream.headers.get("location")
+                    await _close_audio_cdn(upstream)
+                    upstream = None
+                    if not location:
+                        break
+                    next_url = str(httpx.URL(cur_url).join(location))
+                    _validate_googlevideo_url(next_url)
+                    cur_url = next_url
+                    continue
+                break
+        except HTTPException:
+            raise
         except httpx.TimeoutException as exc:
             logger.warning("Audio CDN timeout for %s (attempt %s)", video_id, attempt + 1)
             if attempt:
@@ -1883,15 +1917,19 @@ async def _open_audio_cdn(
             logger.warning("Audio CDN connection failed for %s: %s", video_id, type(exc).__name__)
             raise HTTPException(status_code=502, detail="Audio upstream unavailable") from exc
         else:
-            if upstream.status_code not in (403, 404, 410) or attempt:
+            if upstream is not None and (upstream.status_code not in (403, 404, 410) or attempt):
                 break
-            logger.info("Refreshing audio URL for %s after CDN HTTP %s", video_id, upstream.status_code)
-            await _close_audio_cdn(upstream)
+            if upstream is not None:
+                logger.info("Refreshing audio URL for %s after CDN HTTP %s", video_id, upstream.status_code)
+                await _close_audio_cdn(upstream)
+                upstream = None
         info = await _resolve_stream_for_proxy(client, video_id, quality, rejected_url=url)
 
-    if upstream.status_code not in (200, 206, 416):
-        logger.warning("Audio CDN rejected %s with HTTP %s", video_id, upstream.status_code)
-        await _close_audio_cdn(upstream)
+    if upstream is None or upstream.status_code not in (200, 206, 416):
+        code = upstream.status_code if upstream is not None else "no-response"
+        logger.warning("Audio CDN rejected %s with HTTP %s", video_id, code)
+        if upstream is not None:
+            await _close_audio_cdn(upstream)
         raise HTTPException(status_code=502, detail="Audio upstream rejected the request")
 
     return upstream, info
@@ -2001,29 +2039,184 @@ async def _stream_audio_ranges(
     return StreamingResponse(relay(), status_code=status, headers=headers, background=BackgroundTask(_close_audio_cdn, first))
 
 
-@protected_router.api_route("/stream/audio/{video_id}", methods=["GET", "HEAD"])
+@protected_router.post("/stream/prewarm")
+async def prewarm_audio_streams(request: Request, payload: PrefetchPayload) -> dict:
+    """
+    Pre-warms up to 3 upcoming video_ids concurrently via asyncio.gather:
+    - Resolves audio/mp4 (itag=140) googlevideo.com stream URLs into 3-hour RAM cache.
+    - Fetches the first 256KB (Range: bytes=0-262143) into a 30-entry / 15-min RAM LRU cache
+      so /api/stream/play/{video_id} and /api/stream/audio/{video_id} flush 256KB in 0ms.
+    """
+    raw_list = payload.video_ids or payload.videoIDs
+    valid_ids: List[str] = []
+    for raw in raw_list[:3]:
+        vid = validate_video_id(raw)
+        if vid and vid not in valid_ids:
+            valid_ids.append(vid)
+
+    q = normalize_quality(payload.quality)
+    if not valid_ids:
+        return {"prewarmed": [], "quality": q, "head_bytes": PREWARM_HEAD_BYTES}
+
+    http_client: httpx.AsyncClient = request.app.state.http_client
+    results = await prewarm_tracks_batch_async(
+        valid_ids,
+        http_client=http_client,
+        quality=q,
+    )
+    return {
+        "prewarmed": results,
+        "quality": q,
+        "head_bytes": PREWARM_HEAD_BYTES,
+    }
+
+
+@protected_router.api_route("/stream/play/{video_id}", methods=["GET", "HEAD", "OPTIONS"])
+@protected_router.api_route("/stream/audio/{video_id}", methods=["GET", "HEAD", "OPTIONS"])
 async def stream_audio(
     request: Request, video_id: str, quality: str = "high"
 ) -> Response:
+    if request.method == "OPTIONS":
+        return Response(
+            status_code=204,
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                "Access-Control-Allow-Headers": "Range, Content-Type, Accept, Origin",
+                "Access-Control-Expose-Headers": "Accept-Ranges, Content-Range, Content-Length, Content-Type",
+            },
+        )
+
     video_id = validate_video_id(video_id)
     if not video_id:
         raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
 
-    client: httpx.AsyncClient = request.app.state.http_client
-    info = await _resolve_stream_for_proxy(client, video_id, quality)
-    headers = {"Accept-Encoding": "identity"}
+    q = normalize_quality(quality)
     range_header = request.headers.get("range")
+    if_range = request.headers.get("if-range")
+    has_range, req_start, req_end = _parse_range_header(range_header)
+    head_entry = None if if_range else get_head_cache_entry(video_id, quality=q)
+    head_bytes = head_entry["data"] if head_entry else None
+
+    # 1. Instant <3ms RAM fast-path for iOS AVFoundation Range probes (bytes=0-1, bytes=0-1023, etc.)
+    if (
+        head_bytes
+        and head_entry
+        and head_entry.get("total_size")
+        and int(head_entry["total_size"]) > 0
+        and has_range
+        and req_end is not None
+        and req_start < len(head_bytes)
+        and req_end >= req_start
+        and req_end < len(head_bytes)
+    ):
+        ram_total = int(head_entry["total_size"])
+        clamped_end = min(req_end, ram_total - 1)
+        if clamped_end >= req_start and clamped_end < len(head_bytes):
+            ram_slice = head_bytes[req_start : clamped_end + 1]
+            ram_ct = head_entry.get("content_type") or "audio/mp4"
+            ram_headers = {
+                "Content-Type": ram_ct,
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes {req_start}-{clamped_end}/{ram_total}",
+                "Content-Length": str(len(ram_slice)),
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Expose-Headers": "Accept-Ranges, Content-Range, Content-Length",
+                "Cache-Control": _audio_response_cache(request, 206),
+                "X-Accel-Buffering": "no",
+            }
+            if request.method == "HEAD":
+                return Response(status_code=206, headers=ram_headers, media_type=ram_ct)
+            return Response(content=ram_slice, status_code=206, headers=ram_headers, media_type=ram_ct)
+
+    client: httpx.AsyncClient = request.app.state.http_client
+    info = await _resolve_stream_for_proxy(client, video_id, q)
+    headers = {"Accept-Encoding": "identity"}
     if range_header:
         headers["Range"] = range_header
-        if if_range := request.headers.get("if-range"):
+        if if_range:
             headers["If-Range"] = if_range
 
     if "If-Range" not in headers and is_long_track(info.get("filesize"), info.get("duration") or 0):
-        segmented = await _stream_audio_ranges(request, client, video_id, quality, info, range_header)
+        segmented = await _stream_audio_ranges(request, client, video_id, q, info, range_header)
         if segmented is not None:
             return segmented
 
-    upstream, info = await _open_audio_cdn(client, video_id, quality, info, headers)
+    # 2. 0ms RAM head + parallel upstream tail stitching when starting inside the pre-warmed 256KB head
+    known_total = info.get("filesize") or (head_entry.get("total_size") if head_entry else None)
+    if (
+        head_bytes
+        and known_total
+        and int(known_total) > len(head_bytes)
+        and len(head_bytes) == HEAD_CACHE_BYTES
+        and not if_range
+        and (not has_range or req_start < len(head_bytes))
+    ):
+        total_int = int(known_total)
+        start_pos = req_start if has_range else 0
+        end_pos = min(req_end, total_int - 1) if (has_range and req_end is not None) else (total_int - 1)
+        if end_pos >= len(head_bytes) and start_pos < len(head_bytes):
+            ram_prefix = head_bytes[start_pos:]
+            tail_range = f"bytes={len(head_bytes)}-{end_pos}"
+            final_ct = (head_entry.get("content_type") if head_entry else None) or info.get("content_type") or "audio/mp4"
+            final_status = 206 if has_range else 200
+            stitch_headers = {
+                "Content-Type": final_ct,
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(end_pos - start_pos + 1),
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Expose-Headers": "Accept-Ranges, Content-Range, Content-Length",
+                "Cache-Control": _audio_response_cache(request, final_status),
+                "X-Accel-Buffering": "no",
+            }
+            if has_range:
+                stitch_headers["Content-Range"] = f"bytes {start_pos}-{end_pos}/{total_int}"
+            if request.method == "HEAD":
+                return Response(status_code=final_status, headers=stitch_headers, media_type=final_ct)
+
+            async def _stitched_chunks():
+                tail_hdrs = {"Accept-Encoding": "identity", "Range": tail_range}
+                # Start upstream HTTP/2 tail request in parallel while flushing the 256KB RAM burst!
+                tail_task = asyncio.create_task(_open_audio_cdn(client, video_id, q, info, tail_hdrs))
+                disconnected = False
+                for off in range(0, len(ram_prefix), 64 * 1024):
+                    if await request.is_disconnected():
+                        disconnected = True
+                        break
+                    yield ram_prefix[off : off + 64 * 1024]
+                if disconnected:
+                    tail_task.cancel()
+                    try:
+                        up_tmp, _ = await tail_task
+                        await _close_audio_cdn(up_tmp)
+                    except Exception:
+                        pass
+                    return
+                up_resp = None
+                try:
+                    up_resp, _ = await tail_task
+                    if up_resp.status_code < 400:
+                        async for chunk in up_resp.aiter_bytes(chunk_size=64 * 1024):
+                            if await request.is_disconnected():
+                                break
+                            yield chunk
+                except (httpx.HTTPError, HTTPException) as exc:
+                    logger.debug("Stitched audio tail interrupted for %s: %s", video_id, type(exc).__name__)
+                except asyncio.CancelledError:
+                    tail_task.cancel()
+                    raise
+                finally:
+                    if up_resp is not None:
+                        await _close_audio_cdn(up_resp)
+
+            return StreamingResponse(
+                _stitched_chunks(),
+                status_code=final_status,
+                headers=stitch_headers,
+                media_type=final_ct,
+            )
+
+    upstream, info = await _open_audio_cdn(client, video_id, q, info, headers)
     response_headers = {
         name: upstream.headers[name]
         for name in ("Content-Range", "Content-Length", "Content-Type", "ETag", "Last-Modified")
@@ -2058,6 +2251,18 @@ async def stream_audio(
             response_headers["Content-Range"] = f"bytes {start}-{end}/{total}"
             response_headers["Content-Length"] = str(remaining)
 
+    # Learn exact total filesize from Content-Range / Content-Length for 256KB head cache
+    learned_total: Optional[int] = info.get("filesize")
+    cr_val = response_headers.get("Content-Range") or ""
+    if "/" in cr_val:
+        tot_part = cr_val.rsplit("/", 1)[-1].strip()
+        if tot_part.isdigit():
+            learned_total = int(tot_part)
+            update_cached_filesize(video_id, learned_total, quality=q)
+    elif status == 200 and total_length.isdecimal():
+        learned_total = int(total_length)
+        update_cached_filesize(video_id, learned_total, quality=q)
+
     response_headers.update({
         "Accept-Ranges": "bytes",
         "Access-Control-Allow-Origin": "*",
@@ -2069,9 +2274,18 @@ async def stream_audio(
         await _close_audio_cdn(upstream)
         return Response(status_code=status, headers=response_headers)
 
+    should_capture_head = (
+        head_bytes is None
+        and skip == 0
+        and (not has_range or (req_start == 0 and (req_end is None or req_end + 1 >= HEAD_CACHE_BYTES)))
+    )
+    capture_ct = response_headers.get("Content-Type") or "audio/mp4"
+
     async def chunks():
         offset = skip
         length = remaining
+        head_capture = bytearray() if should_capture_head else None
+        head_flushed = False
         try:
             async for chunk in upstream.aiter_bytes(chunk_size=64 * 1024):
                 if offset >= len(chunk):
@@ -2083,9 +2297,38 @@ async def stream_audio(
                 if length is not None:
                     chunk = chunk[:length]
                     length -= len(chunk)
+                if head_capture is not None and not head_flushed:
+                    rem = HEAD_CACHE_BYTES - len(head_capture)
+                    if rem > 0:
+                        head_capture.extend(chunk[:rem])
+                    if len(head_capture) >= HEAD_CACHE_BYTES:
+                        store_head_cache(
+                            video_id,
+                            bytes(head_capture),
+                            quality=q,
+                            total_size=learned_total,
+                            content_type=capture_ct,
+                        )
+                        head_flushed = True
                 yield chunk
                 if length == 0:
                     break
+            if (
+                head_capture is not None
+                and not head_flushed
+                and len(head_capture) > 0
+                and (
+                    len(head_capture) >= HEAD_CACHE_BYTES
+                    or (learned_total is not None and len(head_capture) >= learned_total)
+                )
+            ):
+                store_head_cache(
+                    video_id,
+                    bytes(head_capture),
+                    quality=q,
+                    total_size=learned_total,
+                    content_type=capture_ct,
+                )
         except httpx.HTTPError as exc:
             logger.debug("Audio stream interrupted for %s: %s", video_id, type(exc).__name__)
         except asyncio.CancelledError:

@@ -16,8 +16,7 @@ import { usePlayer } from '../context/PlayerContext';
 import {
   fetchCollectionDetail,
   fetchRemotePlaylistTracks,
-  prefetchBatchDirectStreams,
-  prefetchTrackStreams,
+  prewarmNextTracks,
 } from '../services/api';
 import { RemotePlaylist, Track } from '../types/music';
 import { getThumbnailFallback } from '../utils/time';
@@ -70,9 +69,13 @@ export const RemotePlaylistPage: React.FC<RemotePlaylistPageProps> = ({
       }
       setTracks(list);
       if (list.length > 0) {
-        const firstThree = list.slice(0, 3).map((t) => t.videoID);
-        prefetchBatchDirectStreams(firstThree).catch(() => {});
-        prefetchTrackStreams(firstThree).catch(() => {});
+        const firstThree = list
+          .slice(0, 3)
+          .map((t) => t.videoID)
+          .filter((id) => Boolean(id && !id.startsWith('dz_track_') && !id.startsWith('sp_')));
+        if (firstThree.length > 0) {
+          void prewarmNextTracks(firstThree);
+        }
       }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Không tải được danh sách.');

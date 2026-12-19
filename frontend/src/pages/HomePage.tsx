@@ -19,7 +19,7 @@ import {
   fetchRemotePlaylistTracks,
   getCachedHomeFeed,
   invalidateClientHomeCache,
-  prefetchBatchDirectStreams,
+  prewarmNextTracks,
   prefetchTrackStreams,
 } from '../services/api';
 import {
@@ -406,7 +406,13 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
           : await fetchRemotePlaylistTracks(playlist);
       if (tracks.length > 0) {
         playPlaylist(tracks, 0, false);
-        prefetchBatchDirectStreams(tracks.slice(1, 4).map((t) => t.videoID)).catch(() => {});
+        const warmIds = tracks
+          .slice(1, 4)
+          .map((t) => t.videoID)
+          .filter((id) => Boolean(id && !id.startsWith('dz_track_') && !id.startsWith('sp_')));
+        if (warmIds.length > 0) {
+          void prewarmNextTracks(warmIds);
+        }
       } else {
         onShowToast('Không tìm thấy bài hát trong danh sách này');
       }
@@ -598,8 +604,8 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                             className={`quick-pick-item lg-card-scroll ${isCurrent ? 'is-current' : ''}`}
                             role="button"
                             tabIndex={0}
-                            onPointerDown={() => {
-                              prefetchTrackStreams([tr.videoID], true).catch(() => {});
+                            onMouseEnter={() => {
+                              prefetchTrackStreams([tr.videoID], false).catch(() => {});
                             }}
                             onClick={() => playSingleTrackWithRadio(tr)}
                             onKeyDown={(e) => {
@@ -692,8 +698,8 @@ export const HomePage: React.FC<HomePageProps> = React.memo(({
                       <div
                         key={item.id}
                         className={`home-card lg-card-scroll ${useWideCard ? 'is-wide' : ''}`}
-                        onPointerDown={() => {
-                          prefetchTrackStreams([tr.videoID], true).catch(() => {});
+                        onMouseEnter={() => {
+                          prefetchTrackStreams([tr.videoID], false).catch(() => {});
                         }}
                         onClick={() => {
                           playSingleTrackWithRadio(tr);

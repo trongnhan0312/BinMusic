@@ -10,7 +10,7 @@ logger = logging.getLogger("binmusic.innertube")
 
 INNERTUBE_PLAYER_URL = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
 INNERTUBE_VISITOR_URL = "https://youtubei.googleapis.com/youtubei/v1/visitor_id?prettyPrint=false"
-INNERTUBE_TIMEOUT_SECONDS = 3.5
+INNERTUBE_TIMEOUT_SECONDS = 2.5
 CORS_PROBE_TIMEOUT_SECONDS = 1.2
 
 _INNERTUBE_PROFILES: List[Dict[str, Any]] = [
@@ -285,7 +285,13 @@ async def resolve_via_innertube(
     Prioritizes audio/mp4 (itag=140 AAC-LC) for Apple CoreAudio hardware decoding.
     """
     client = http_client or _get_http_client()
-    visitor_data = await get_visitor_data(client)
+    visitor_data = (
+        _cached_visitor_data
+        if (_cached_visitor_data and _visitor_data_expiry > time.time())
+        else None
+    )
+    if visitor_data is None:
+        asyncio.create_task(get_visitor_data(client))
 
     tasks = [
         asyncio.create_task(

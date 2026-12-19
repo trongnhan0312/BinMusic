@@ -1,8 +1,7 @@
 import {
-  DirectAudioInfo,
   getAudioCorsProxyUrl,
   getCachedDirectAudioInfo,
-  prefetchBatchDirectStreams,
+  prewarmNextTracks,
 } from '../services/api';
 import { AudioQuality, AudioQualityMode, Track } from '../types/music';
 import { DjDeck, DjTransition, prepareDjDeck, resetDjDeck, scheduleDjMix } from '../audio/DJAutoMixEngine';
@@ -12,9 +11,10 @@ export const AUDIO_QUALITY_MODE_KEY = 'binmusic_audio_quality_mode';
 export const PLAYBACK_STATE_KEY = 'binmusic_last_playback_state';
 export const PRE_RESOLVED_STREAMS_KEY = 'binmusic_preresolved_streams_v1';
 
+export const SKIP_DEBOUNCE_MS = 150;
 export const AUTO_DOWNGRADE_STALL_MS = 3500;
 export const STALL_RECOVERY_DELAY_MS = 5000;
-export const PERSIST_INTERVAL_MS = 3000;
+export const PERSIST_INTERVAL_MS = 10000;
 export const AUDIO_RETRY_DELAY_MS = 400;
 
 // ---------------------------------------------------------------------------
@@ -1951,7 +1951,7 @@ export function prefetchUpcomingQueueTracks(
   signal?: AbortSignal
 ): void {
   const upcomingIds: string[] = [];
-  for (let offset = 1; offset <= 5; offset++) {
+  for (let offset = 1; offset <= 3; offset++) {
     const idx = activeIndex + offset;
     const item = queue[idx];
     if (
@@ -1965,20 +1965,7 @@ export function prefetchUpcomingQueueTracks(
     }
   }
   if (upcomingIds.length > 0) {
-    prefetchBatchDirectStreams(upcomingIds, quality, signal)
-      .then((streams: Record<string, DirectAudioInfo>) => {
-        for (const [vid, info] of Object.entries(streams)) {
-          const url = info.stream_url || info.url;
-          if (url) {
-            setPreResolvedStream(vid, quality, {
-              url,
-              duration: info.duration,
-              corsOk: Boolean(info.cors_ok),
-            });
-          }
-        }
-      })
-      .catch(() => {});
+    void prewarmNextTracks(upcomingIds, quality, signal);
   }
 }
 

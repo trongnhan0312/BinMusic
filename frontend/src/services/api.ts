@@ -271,7 +271,7 @@ export function getAudioPlaybackUrl(
   if (passcode) params.set('passcode', passcode);
   if (options?.cacheBust) params.set('_cb', String(options.cacheBust));
   const query = params.toString();
-  return `${base}/stream/audio/${encodeURIComponent(videoID)}${query ? `?${query}` : ''}`;
+  return `${base}/stream/play/${encodeURIComponent(videoID)}${query ? `?${query}` : ''}`;
 }
 
 export function getAudioCorsProxyUrl(
@@ -567,10 +567,13 @@ export async function prefetchBatchDirectStreams(
 
 const _prefetchedAt = new Map<string, number>();
 const PREFETCH_COOLDOWN_MS = 5 * 60 * 1000;
+const _prewarmedAt = new Map<string, number>();
+const PREWARM_COOLDOWN_MS = 10 * 60 * 1000;
 let _prefetchBatchTimer: number | null = null;
 const _pendingBatchIds = new Set<string>();
 let _pendingBatchQuality: AudioQuality = 'high';
 let _prefetchAbortController: AbortController | null = null;
+let _prewarmAbortController: AbortController | null = null;
 
 export function abortPendingPrefetches(): void {
   if (_prefetchBatchTimer !== null) {
@@ -582,6 +585,60 @@ export function abortPendingPrefetches(): void {
     _prefetchAbortController.abort();
     _prefetchAbortController = null;
   }
+  if (_prewarmAbortController) {
+    _prewarmAbortController.abort();
+    _prewarmAbortController = null;
+  }
+}
+
+/**
+ * Triggers backend POST /api/stream/prewarm for up to 3 upcoming video_ids:
+ * resolves googlevideo.com audio/mp4 URLs (3h RAM cache) and downloads the first 256KB into RAM LRU
+ * so GET /api/stream/play/{video_id} begins playback in 0ms on Apple CarPlay / Lock Screen skips.
+ */
+export async function prewarmNextTracks(
+  videoIDs: string[],
+  quality: AudioQuality = readActiveAudioQuality(),
+  signal?: AbortSignal
+): Promise<void> {
+  const now = Date.now();
+  const toWarm: string[] = [];
+  for (const raw of videoIDs) {
+    const id = (raw || '').trim();
+    if (!id || toWarm.includes(id)) continue;
+    const key = `${id}_${quality}`;
+    const last = _prewarmedAt.get(key);
+    if (last && now - last < PREWARM_COOLDOWN_MS) continue;
+    toWarm.push(id);
+    if (toWarm.length >= 3) break;
+  }
+  if (!toWarm.length || signal?.aborted) return;
+
+  let activeSignal = signal;
+  if (!activeSignal) {
+    _prewarmAbortController?.abort();
+    _prewarmAbortController = new AbortController();
+    activeSignal = _prewarmAbortController.signal;
+  }
+
+  for (const id of toWarm) {
+    _prewarmedAt.set(`${id}_${quality}`, now);
+  }
+
+  try {
+    await fetchJson('/stream/prewarm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ video_ids: toWarm, quality }),
+      signal: activeSignal,
+    });
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError' || activeSignal?.aborted) {
+      for (const id of toWarm) {
+        _prewarmedAt.delete(`${id}_${quality}`);
+      }
+    }
+  }
 }
 
 function _dispatchPrefetch(videoIDs: string[], quality: AudioQuality): Promise<void> {
@@ -589,10 +646,10 @@ function _dispatchPrefetch(videoIDs: string[], quality: AudioQuality): Promise<v
     _prefetchAbortController = new AbortController();
   }
   const { signal } = _prefetchAbortController;
-  return fetchJson('/prefetch', {
+  return fetchJson('/stream/prewarm', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ videoIDs, quality }),
+    body: JSON.stringify({ video_ids: videoIDs.slice(0, 3), quality }),
     signal,
   }).then(() => undefined);
 }

@@ -29,8 +29,15 @@ export const TrackRow: React.FC<TrackRowProps> = React.memo(({
   return (
     <div
       className="track-row lg-card-scroll"
-      onPointerDown={() => {
-        prefetchTrackStreams([track.videoID], true).catch(() => {});
+      onMouseEnter={() => {
+        if (
+          track.videoID &&
+          !track.videoID.startsWith('dz_track_') &&
+          !track.videoID.startsWith('sp_') &&
+          !track.needsResolve
+        ) {
+          prefetchTrackStreams([track.videoID], false).catch(() => {});
+        }
       }}
       onClick={onSelect}
       role="button"

@@ -16,9 +16,8 @@ import {
   fetchUpNext,
   fetchSponsorBlockSegments,
   getAudioPlaybackUrl,
-  prefetchBatchDirectStreams,
+  prewarmNextTracks,
   recordPickedTrack,
-  resolveDirectAudioStream,
   resolveSpotifyTrackToYouTube,
   sendDeviceHeartbeat,
   sendDeviceOfflineBeacon,
@@ -35,6 +34,7 @@ import {
   AUDIO_RETRY_DELAY_MS,
   AudioErrorGuard,
   PERSIST_INTERVAL_MS,
+  SKIP_DEBOUNCE_MS,
   STALL_RECOVERY_DELAY_MS,
   SponsorBlockSegmentItem,
   TrackSponsorTimeline,
@@ -466,19 +466,29 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     attemptAutoResumeWithUrl(getAudioPlaybackUrl(savedTrack.videoID, { quality }));
 
-    // Also silently warm the next 2 tracks in the restored queue
+    // Also silently pre-warm the next 3 tracks' 256KB head in backend RAM after 2 seconds
     const nextIds = [
       saved.lastQueue[saved.lastIndex + 1]?.videoID,
       saved.lastQueue[saved.lastIndex + 2]?.videoID,
-    ].filter((id): id is string => Boolean(id));
+      saved.lastQueue[saved.lastIndex + 3]?.videoID,
+    ].filter((id): id is string => Boolean(id && !id.startsWith('dz_track_') && !id.startsWith('sp_')));
+    const coldPrewarmController = new AbortController();
+    let coldPrewarmTimer: number | null = null;
     if (nextIds.length > 0) {
-      window.setTimeout(() => {
-        void prefetchBatchDirectStreams(nextIds, quality);
-      }, 1200);
+      coldPrewarmTimer = window.setTimeout(() => {
+        coldPrewarmTimer = null;
+        if (!cancelled) {
+          void prewarmNextTracks(nextIds, quality, coldPrewarmController.signal);
+        }
+      }, 2000);
     }
 
     return () => {
       cancelled = true;
+      if (coldPrewarmTimer !== null) {
+        window.clearTimeout(coldPrewarmTimer);
+      }
+      coldPrewarmController.abort();
       gestureResumeCleanup?.();
     };
   }, []);
@@ -823,6 +833,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const stallTimerRef = useRef<number | null>(null);
   const retryTimerRef = useRef<number | null>(null);
   const lastPersistStampRef = useRef<number>(0);
+  const lastMediaPosSyncAtRef = useRef<number>(0);
+  const lastSponsorDurRef = useRef<number>(0);
+  const lastSkipTapAtRef = useRef<number>(0);
   const lastPausedAtRef = useRef<number>(0);
   const carplayResumeWatchdogRef = useRef<number | null>(null);
   const pausedByDeviceDisconnectRef = useRef<boolean>(false);
@@ -1351,12 +1364,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         syncAdMediaSessionMetadata(ad);
         bindMediaSessionHandlers();
 
-        // Leverage the 12-15s ad window to prefetch the upcoming pending track into client RAM + localStorage cache
+        // Leverage the 12-15s ad window to pre-warm pending track + next 2 tracks in backend 256KB RAM
         const pendingTrack = activeQueue[idx];
         const activeQuality = audioQualityRef.current;
         if (pendingTrack?.videoID) {
-          resolveDirectAudioStream(pendingTrack.videoID, { quality: activeQuality }).catch(() => {});
-          prefetchUpcomingQueueTracks(activeQueue, idx, activeQuality);
+          const adPrewarmIds = [
+            pendingTrack.videoID,
+            activeQueue[idx + 1]?.videoID,
+            activeQueue[idx + 2]?.videoID,
+          ].filter((id): id is string => Boolean(id && !id.startsWith('dz_track_') && !id.startsWith('sp_')));
+          if (adPrewarmIds.length > 0) {
+            void prewarmNextTracks(adPrewarmIds, activeQuality);
+          }
         }
 
         const audio = audioRef.current;
@@ -1503,7 +1522,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setErrorMessage(null);
       syncMediaSessionMetadata(track);
       bindMediaSessionHandlers();
-      persistPlaybackSnapshot(true);
+      lastSponsorDurRef.current = 0;
 
       const audio = audioRef.current;
       streamQualityRef.current = retryQuality ?? audioQualityRef.current;
@@ -1647,6 +1666,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const executeStreamLoad = () => {
         if (playRequestIdRef.current !== reqId) return;
+        persistPlaybackSnapshot(true);
 
         // If this is an unresolved Deezer (dz_track_...) or Spotify (sp_...) track, transparently map it to YouTube first
         if (
@@ -1734,8 +1754,21 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         extendAutoplayIfNeeded(activeQueue, idx);
       };
 
+      const nowTap = performance.now();
+      const isRapidForegroundSkip =
+        userSkipped && !fromMediaSession && !document.hidden && nowTap - lastSkipTapAtRef.current < 450;
+      if (userSkipped) {
+        lastSkipTapAtRef.current = nowTap;
+      }
       const voiceCooldownMs = getVoiceCooldownRemainingMs();
-      const effectiveDelayMs = fromMediaSession || userSkipped || document.hidden ? 0 : Math.max(debounceMs, voiceCooldownMs);
+      const effectiveDelayMs =
+        fromMediaSession || document.hidden
+          ? 0
+          : isRapidForegroundSkip
+            ? Math.max(SKIP_DEBOUNCE_MS, debounceMs, voiceCooldownMs)
+            : userSkipped
+              ? 0
+              : Math.max(debounceMs, voiceCooldownMs);
       if (effectiveDelayMs > 0) {
         skipDebounceTimerRef.current = window.setTimeout(() => {
           skipDebounceTimerRef.current = null;
@@ -3041,20 +3074,27 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         const authDur = authoritativeDurationRef.current;
         const resolved = authDur > 1 && audio.duration > authDur + 5 ? authDur : audio.duration;
-        setDuration(resolved);
-        // Recompute SponsorBlock effectiveEnd with exact resolved audio duration
-        if (
-          sponsorBlockEnabledRef.current &&
-          canUseAutoMixRef.current &&
-          activeSponsorRawRef.current.length > 0
-        ) {
-          const recomputed = computeSponsorTimeline(activeSponsorRawRef.current, resolved);
-          activeSponsorTimelineRef.current = recomputed;
-          if (recomputed.hasOutroCut && recomputed.effectiveEnd > 15) {
-            sponsorOutroAtRef.current = recomputed.effectiveEnd;
+        if (Math.abs(resolved - lastSponsorDurRef.current) > 0.5) {
+          lastSponsorDurRef.current = resolved;
+          setDuration(resolved);
+          // Recompute SponsorBlock effectiveEnd only when resolved duration actually changes
+          if (
+            sponsorBlockEnabledRef.current &&
+            canUseAutoMixRef.current &&
+            activeSponsorRawRef.current.length > 0
+          ) {
+            const recomputed = computeSponsorTimeline(activeSponsorRawRef.current, resolved);
+            activeSponsorTimelineRef.current = recomputed;
+            if (recomputed.hasOutroCut && recomputed.effectiveEnd > 15) {
+              sponsorOutroAtRef.current = recomputed.effectiveEnd;
+            }
           }
         }
-        syncMediaSessionPosition(audio.currentTime, resolved, rateRef.current);
+        const nowMs = Date.now();
+        if (nowMs - lastMediaPosSyncAtRef.current >= 1000) {
+          lastMediaPosSyncAtRef.current = nowMs;
+          syncMediaSessionPosition(audio.currentTime, resolved, rateRef.current);
+        }
         if (
           !audio.paused &&
           !audio.ended &&
@@ -3655,29 +3695,78 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   useEffect(() => () => audioBlobCache.clear(), [audioBlobCache]);
 
-  const readyToPrepare = isPlaying && currentTime >= 1.5 && !isBuffering && !isPlayingAd;
+  const readyToPrepare = isPlaying && currentTime >= 2.0 && !isBuffering && !isPlayingAd;
+  const readyForClientBlob = isPlaying && currentTime >= 4.0 && !isBuffering && !isPlayingAd;
+  const next3PrewarmIds = useMemo(() => {
+    if (currentIndex === null) return [] as string[];
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (let offset = 1; offset <= 3; offset++) {
+      const t = queue[currentIndex + offset];
+      if (t && !t.needsResolve && /^[A-Za-z0-9_-]{11}$/.test(t.videoID) && !seen.has(t.videoID)) {
+        seen.add(t.videoID);
+        ids.push(t.videoID);
+      }
+    }
+    return ids;
+  }, [currentIndex, queue]);
+  const next3PrewarmKey = next3PrewarmIds.join(',');
+
+  // Lightweight backend 256KB RAM prewarm for the next 3 tracks after 2s of stable playback (0 client audio bytes!)
   useEffect(() => {
-    if (!readyToPrepare || currentIndex === null || isSwitchingTrackRef.current) return;
+    if (!readyToPrepare || !next3PrewarmKey || isSwitchingTrackRef.current) return;
     const controller = new AbortController();
     audioPrefetchAbortRef.current = controller;
-    const { signal } = controller;
-    const upcoming = [...new Map(queue.slice(currentIndex + 1, currentIndex + 6)
-      .filter((track) => !track.needsResolve && /^[A-Za-z0-9_-]{11}$/.test(track.videoID))
-      .map((track) => [track.videoID, track])).values()];
-    void prefetchBatchDirectStreams(upcoming.map(track => track.videoID), audioQuality, signal);
-    void Promise.allSettled(upcoming.slice(0, 4).map(async (track, index) => {
-      const source = getAudioPlaybackUrl(track.videoID, { quality: audioQuality });
-      await audioBlobCache.prefetch(source, !document.hidden && index < 2 && track.duration > 0 && track.duration <= 900,
-        signal, track.videoID);
-      if (index !== 0 || transitionMode === 'off' || !canUseAutoMix || document.hidden ||
-          signal.aborted || track.duration > 360 || djMetadataRef.current.get(track.videoID)?.cue_in != null) return;
-      const blob = audioBlobCache.getBlob(source);
-      if (!blob) return;
-      const result = await analyzeDeckAudio(blob, signal);
-      if (result && !signal.aborted) saveDjMetadata(track.videoID, result, true);
-    }));
+    void prewarmNextTracks(next3PrewarmKey.split(','), audioQuality, controller.signal);
     return () => controller.abort();
-  }, [audioBlobCache, audioQuality, currentIndex, queue, readyToPrepare, transitionMode, canUseAutoMix, saveDjMetadata]);
+  }, [audioQuality, next3PrewarmKey, readyToPrepare]);
+
+  // Foreground single-track client blob warm (only the immediate next track, after 4s so current track never stalls on 5G)
+  const immediateNextTrack =
+    currentIndex !== null ? queue[currentIndex + 1] ?? null : null;
+  const immediateNextId =
+    immediateNextTrack &&
+    !immediateNextTrack.needsResolve &&
+    /^[A-Za-z0-9_-]{11}$/.test(immediateNextTrack.videoID)
+      ? immediateNextTrack.videoID
+      : null;
+  const immediateNextDur = immediateNextTrack?.duration ?? 0;
+
+  useEffect(() => {
+    if (!readyForClientBlob || !immediateNextId || isSwitchingTrackRef.current || document.hidden) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const source = getAudioPlaybackUrl(immediateNextId, { quality: audioQuality });
+    void audioBlobCache
+      .prefetch(source, immediateNextDur > 0 && immediateNextDur <= 900, signal, immediateNextId)
+      .then(async () => {
+        if (
+          transitionMode === 'off' ||
+          !canUseAutoMix ||
+          document.hidden ||
+          signal.aborted ||
+          immediateNextDur > 360 ||
+          djMetadataRef.current.get(immediateNextId)?.cue_in != null
+        ) {
+          return;
+        }
+        const blob = audioBlobCache.getBlob(source);
+        if (!blob) return;
+        const result = await analyzeDeckAudio(blob, signal);
+        if (result && !signal.aborted) saveDjMetadata(immediateNextId, result, true);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [
+    audioBlobCache,
+    audioQuality,
+    canUseAutoMix,
+    immediateNextDur,
+    immediateNextId,
+    readyForClientBlob,
+    saveDjMetadata,
+    transitionMode,
+  ]);
 
   const djCurrentId = currentTrack?.videoID;
   const djNextId = currentIndex === null ? undefined : queue[currentIndex + 1]?.videoID;
@@ -3719,7 +3808,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (!isInWarmWindow || !isPlaying || isPlayingAd || !nextTrackIdToWarm ||
         !/^[A-Za-z0-9_-]{11}$/.test(nextTrackIdToWarm)) return;
     const controller = new AbortController();
-    void prefetchBatchDirectStreams([nextTrackIdToWarm], audioQuality, controller.signal).catch(() => {});
+    void prewarmNextTracks([nextTrackIdToWarm], audioQuality, controller.signal);
     return () => controller.abort();
   }, [audioQuality, djCurrentId, isInWarmWindow, isPlaying, isPlayingAd, nextTrackIdToWarm]);
 
