@@ -302,7 +302,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, []);
 
-  // Strictly enforce FREE-tier limits whenever entitlement loads or downgrades (e.g. upon logout)
+  const pendingFreeDowngradeRef = useRef(false);
+
+  // Strictly enforce FREE-tier limits whenever entitlement loads or downgrades (e.g. upon logout).
+  // If Pro expires mid-song while audio is actively playing, allow the current track to finish
+  // before rebuilding/downgrading the audio engine.
   useEffect(() => {
     if (!canUseAutoMix) {
       if (transitionModeRef.current === 'automix') {
@@ -311,12 +315,19 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       webAudioEngine.setAutoMixEnabled(false);
       if (webAudioEngine.isAttached()) {
-        void webAudioEngine.rebuildAudioEngine({
-          attachWebAudio: false,
-          reason: 'free-tier-downgrade',
-        });
+        const curAudio = audioRef.current;
+        if (curAudio && !curAudio.paused && shouldPlayRef.current) {
+          pendingFreeDowngradeRef.current = true;
+        } else {
+          pendingFreeDowngradeRef.current = false;
+          void webAudioEngine.rebuildAudioEngine({
+            attachWebAudio: false,
+            reason: 'free-tier-downgrade',
+          });
+        }
       }
     } else {
+      pendingFreeDowngradeRef.current = false;
       const preferredMode = getStoredTransitionMode();
       if (preferredMode === 'automix' && transitionModeRef.current === 'off') {
         transitionModeRef.current = preferredMode;
@@ -836,6 +847,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const lastMediaPosSyncAtRef = useRef<number>(0);
   const lastSponsorDurRef = useRef<number>(0);
   const lastSkipTapAtRef = useRef<number>(0);
+  const consecutiveTrackFailuresRef = useRef<number>(0);
+  const sleepTimerTargetEndRef = useRef<number | null>(null);
+  const validPlayRecordedForRef = useRef<string | null>(null);
+  const broadcastTabIdRef = useRef<string>(
+    `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  );
+  const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
   const lastPausedAtRef = useRef<number>(0);
   const carplayResumeWatchdogRef = useRef<number | null>(null);
   const pausedByDeviceDisconnectRef = useRef<boolean>(false);
@@ -1463,10 +1481,19 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       songCountedForCurrentRef.current = false;
 
+      if (pendingFreeDowngradeRef.current && !canUseAutoMixRef.current) {
+        pendingFreeDowngradeRef.current = false;
+        if (webAudioEngine.isAttached()) {
+          void webAudioEngine.rebuildAudioEngine({
+            attachWebAudio: false,
+            reason: 'free-tier-downgrade-after-track',
+          });
+        }
+      }
+
       const track = activeQueue[idx];
-      if (track?.videoID) {
-        recentPlayedIdsRef.current = addStoredRecentPlayedId(track.videoID);
-        if (!forceCacheBust && resumeSeconds <= 0) recordPickedTrack(track);
+      if (!forceCacheBust && resumeSeconds <= 0) {
+        validPlayRecordedForRef.current = null;
       }
       const reqId = ++playRequestIdRef.current;
       clearSkipDebounceTimer();
@@ -1806,8 +1833,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     radioAbortRef.current?.abort();
     radioAbortRef.current = null;
     setIsFetchingRadio(false);
+    consecutiveTrackFailuresRef.current = 0;
     const detached = detachTrack(track);
-    recordPickedTrack(detached);
     const nextQueue = [detached];
     queueRef.current = nextQueue;
     historyRef.current = [];
@@ -1826,6 +1853,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       radioSessionRef.current = null;
       setIsFetchingRadio(false);
       setIsRadioMode(false);
+      consecutiveTrackFailuresRef.current = 0;
 
       const detached = tracks.map(detachTrack);
       let resolvedStart = Math.max(0, Math.min(startIndex, detached.length - 1));
@@ -1851,6 +1879,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     (index: number) => {
       if (isPlayingAdRef.current) return;
       if (index < 0 || index >= queueRef.current.length) return;
+      consecutiveTrackFailuresRef.current = 0;
       if (indexRef.current !== null && indexRef.current !== index) {
         historyRef.current.push(indexRef.current);
       }
@@ -2251,6 +2280,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const seek = useCallback(
     (seconds: number) => {
       if (isPlayingAdRef.current) return;
+      // Prevent crossfade / EQ race condition if user scrubs mid-mix
+      if (isCrossfadingRef.current || nextDeckStartedRef.current) {
+        stopAndResetNextDeck();
+        applyDeckGain('active', 1);
+        applyDeckHighPass('active', 20);
+        if (audioRef.current) {
+          webAudioEngine.resetDjFilters(audioRef.current);
+        }
+      }
       const audio = audioRef.current;
       const activeDur =
         authoritativeDurationRef.current > 0
@@ -2276,7 +2314,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       );
       persistPlaybackSnapshot();
     },
-    [persistPlaybackSnapshot, syncMediaSessionPosition]
+    [applyDeckGain, applyDeckHighPass, persistPlaybackSnapshot, stopAndResetNextDeck, syncMediaSessionPosition]
   );
 
   const nextTrack = useCallback(
@@ -2284,6 +2322,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (isPlayingAdRef.current) return;
       const list = queueRef.current;
       if (!list.length) return;
+      if (userInitiated) {
+        consecutiveTrackFailuresRef.current = 0;
+      }
 
       if (!userInitiated && repeatRef.current === 'one' && indexRef.current !== null) {
         seek(0);
@@ -2339,6 +2380,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (isPlayingAdRef.current) return;
       const list = queueRef.current;
       if (!list.length) return;
+      consecutiveTrackFailuresRef.current = 0;
+      const curPos = audioRef.current?.currentTime ?? savedTimeRef.current;
+      if (Number.isFinite(curPos) && curPos > 3.0) {
+        seek(0);
+        return;
+      }
       const last = historyRef.current.pop();
       if (last !== undefined && last >= 0 && last < list.length) {
         playTrackAt(last, undefined, false, 0, 0, false, true, fromMediaSession);
@@ -2449,10 +2496,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // -------------------------------------------------------------------------
 
   const cancelSleepTimer = useCallback(() => {
+    sleepTimerTargetEndRef.current = null;
     setSleepTimerRemaining(null);
     setStopAfterCurrentTrack(false);
     stopAfterRef.current = false;
-  }, []);
+    applyOutputGain(1);
+  }, [applyOutputGain]);
 
   const showAirPlayPicker = useCallback(async (): Promise<boolean> => {
     const audio = audioRef.current as
@@ -2484,29 +2533,78 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const setSleepTimer = useCallback((minutes: number) => {
     setStopAfterCurrentTrack(false);
     stopAfterRef.current = false;
-    setSleepTimerRemaining(minutes * 60);
+    const clampedMins = Math.max(1, minutes);
+    sleepTimerTargetEndRef.current = Date.now() + clampedMins * 60_000;
+    setSleepTimerRemaining(Math.round(clampedMins * 60));
   }, []);
 
   const setSleepTimerEndOfTrack = useCallback(() => {
+    sleepTimerTargetEndRef.current = null;
     setSleepTimerRemaining(null);
     setStopAfterCurrentTrack(true);
     stopAfterRef.current = true;
-  }, []);
+    applyOutputGain(1);
+  }, [applyOutputGain]);
 
   useEffect(() => {
     if (sleepTimerRemaining === null) return;
     const timer = window.setInterval(() => {
-      setSleepTimerRemaining((prev) => {
-        if (prev === null) return null;
-        if (prev <= 1) {
-          pause();
-          return null;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+      const targetEnd = sleepTimerTargetEndRef.current;
+      if (targetEnd === null) {
+        setSleepTimerRemaining(null);
+        return;
+      }
+      const remainingMs = targetEnd - Date.now();
+      if (remainingMs <= 0) {
+        sleepTimerTargetEndRef.current = null;
+        setSleepTimerRemaining(null);
+        pause();
+        applyOutputGain(1);
+        return;
+      }
+      // Smooth 5-second linear fade-out before pausing
+      if (remainingMs <= 5000 && !isCrossfadingRef.current) {
+        applyOutputGain(Math.max(0.02, remainingMs / 5000));
+      }
+      const nextSec = Math.ceil(remainingMs / 1000);
+      setSleepTimerRemaining((prev) => (prev === nextSec ? prev : nextSec));
+    }, 250);
     return () => window.clearInterval(timer);
-  }, [sleepTimerRemaining !== null, pause]);
+  }, [sleepTimerRemaining !== null, pause, applyOutputGain]);
+
+  // Multi-tab Desktop sync: prevent 2 browser tabs from playing audio simultaneously
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    let channel: BroadcastChannel | null = null;
+    try {
+      channel = new BroadcastChannel('binmusic_playback_sync');
+      broadcastChannelRef.current = channel;
+      channel.onmessage = (event: MessageEvent) => {
+        const data = event.data as { type?: string; tabId?: string } | null;
+        if (!data || data.type !== 'PLAY_STARTED' || data.tabId === broadcastTabIdRef.current) {
+          return;
+        }
+        const curAudio = audioRef.current;
+        if (curAudio && !curAudio.paused) {
+          pause();
+        }
+      };
+    } catch {
+      broadcastChannelRef.current = null;
+    }
+    return () => {
+      if (channel) {
+        try {
+          channel.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (broadcastChannelRef.current === channel) {
+        broadcastChannelRef.current = null;
+      }
+    };
+  }, [pause]);
 
   // -------------------------------------------------------------------------
   // Audio Element Event Listeners, Network Recovery & CarPlay Lifecycle
@@ -2553,6 +2651,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (qualityModeRef.current === 'auto' && autoDowngradedRef.current) {
         smoothTracksSinceDowngradeRef.current += 1;
       }
+      if (pendingFreeDowngradeRef.current && !canUseAutoMixRef.current) {
+        pendingFreeDowngradeRef.current = false;
+        if (webAudioEngine.isAttached()) {
+          void webAudioEngine.rebuildAudioEngine({
+            attachWebAudio: false,
+            reason: 'free-tier-downgrade-on-finish',
+          });
+        }
+      }
+
       if (stopAfterRef.current) {
         stopAfterRef.current = false;
         setStopAfterCurrentTrack(false);
@@ -2591,9 +2699,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           });
         }
         playbackLoadTimingRef.current = null;
+        consecutiveTrackFailuresRef.current += 1;
         const message = formatAudioErrorMessage(track.title ?? 'Bài hát', audio.error);
         const list = queueRef.current;
         const nextIndex = list.findIndex((item, index) => index > idx && item.videoID !== track.videoID);
+        if (consecutiveTrackFailuresRef.current >= 5) {
+          consecutiveTrackFailuresRef.current = 0;
+          pause();
+          audio.removeAttribute('src');
+          audio.load();
+          setErrorMessage('Đã tạm dừng phát do 5 bài liên tiếp không thể phát được. Vui lòng kiểm tra kết nối mạng hoặc chọn bài khác.');
+          return;
+        }
         if (nextIndex !== -1) {
           playTrackAt(nextIndex, list);
         } else {
@@ -2744,6 +2861,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const cfSec = Math.min(maxCrossfadeRef.current, clampCrossfadeSeconds(crossfadeSecondsRef.current));
         const curIdx = indexRef.current;
         const curQueue = queueRef.current;
+        const currentPlayingTrack = curIdx !== null ? curQueue[curIdx] : null;
+        if (
+          currentPlayingTrack?.videoID &&
+          validPlayRecordedForRef.current !== currentPlayingTrack.videoID
+        ) {
+          const validThreshold = baseDur > 0 ? Math.min(15, baseDur * 0.4) : 15;
+          if (t >= validThreshold) {
+            validPlayRecordedForRef.current = currentPlayingTrack.videoID;
+            recentPlayedIdsRef.current = addStoredRecentPlayedId(currentPlayingTrack.videoID);
+            recordPickedTrack(currentPlayingTrack);
+          }
+        }
         const upcomingTrack =
           curIdx !== null && curIdx + 1 < curQueue.length ? curQueue[curIdx + 1] : null;
 
@@ -2782,9 +2911,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             const sponsorStart = isSponsorProActive
               ? nextDeckSponsorTimelineRef.current?.effectiveStart ?? 0 : 0;
             const rate = rateRef.current;
+            const effectiveMode = effectiveEnd < 45 && mode === 'automix' ? 'crossfade' : mode;
             const nearCue = Math.min(effectiveEnd, outMetadata?.cue_out || effectiveEnd) - t <= Math.max(24, (cfSec + 5) * rate);
             const plan = nearCue
-              ? planDjTransition(outMetadata, inMetadata, effectiveEnd, sponsorStart, rate, mode, cfSec)
+              ? planDjTransition(outMetadata, inMetadata, effectiveEnd, sponsorStart, rate, effectiveMode, cfSec)
               : null;
             const djPlan = plan?.kind === 'beatmatch' && t > plan.startAt + 0.8
               ? planDjTransition(outMetadata, inMetadata, effectiveEnd, sponsorStart, rate, 'crossfade', cfSec)
@@ -2921,8 +3051,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                     }
                   }, 300);
                   scheduleMediaSessionPlaybackSync(newDeck, newDur);
-                  recentPlayedIdsRef.current = addStoredRecentPlayedId(promotedTrack.videoID);
-                  recordPickedTrack(promotedTrack);
+                  validPlayRecordedForRef.current = null;
                   prefetchUpcoming(capturedQueue, nextIdx);
                   persistPlaybackSnapshot(true);
                   setDeckEpoch((ep) => ep + 1);
@@ -3155,6 +3284,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setIsPlaying(true);
       syncMediaSessionPlaybackState(true);
       scheduleMediaSessionPlaybackSync(audio, authoritativeDurationRef.current);
+      try {
+        broadcastChannelRef.current?.postMessage({
+          type: 'PLAY_STARTED',
+          tabId: broadcastTabIdRef.current,
+        });
+      } catch {
+        // ignore BroadcastChannel errors
+      }
       if (
         webAudioEngine.isVoiceSessionActive() ||
         getVoiceCooldownRemainingMs() > 0 ||
@@ -3172,6 +3309,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const onPlaying = () => {
       if (failedAttemptRef.current === playRequestIdRef.current) return;
       if (audioRef.current !== audio) return;
+      consecutiveTrackFailuresRef.current = 0;
       const timing = playbackLoadTimingRef.current;
       if (timing?.requestId === playRequestIdRef.current && !isPlayingAdRef.current) {
         playbackLoadTimingRef.current = null;
@@ -3826,6 +3964,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     if (!deck || !track || isShuffle || repeatMode === 'one' ||
         !/^[A-Za-z0-9_-]{11}$/.test(track.videoID) || track.needsResolve) {
+      if (nextDeckVideoIdRef.current !== null) {
+        stopAndResetNextDeck();
+      }
       return;
     }
 

@@ -71,6 +71,7 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
     user_code: string;
     verification_url: string;
     interval: number;
+    expires_at: number;
   } | null>(null);
   const loginPollLockRef = useRef(false);
 
@@ -89,11 +90,13 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
     setFeedback(null);
     try {
       const res = await startYouTubeDeviceLogin();
+      const expiresInSec = Math.max(60, Number(res.expires_in) || 1800);
       setLoginInfo({
         device_code: res.device_code,
         user_code: res.user_code,
         verification_url: res.verification_url || 'https://www.google.com/device',
         interval: Math.max(5, res.interval || 5),
+        expires_at: Date.now() + expiresInSec * 1000,
       });
     } catch (err) {
       setFeedback({
@@ -149,9 +152,10 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
             onShowToast('Đăng nhập thành công!');
           }
         } else if (res.status === 'error') {
+          setLoginInfo(null);
           setFeedback({
             ok: false,
-            text: res.error || 'Mã đăng nhập đã hết hạn hoặc bị từ chối.',
+            text: res.error || 'Mã đăng nhập đã hết hạn hoặc bị từ chối. Vui lòng lấy mã mới.',
           });
         } else if (manual) {
           onShowToast('Google chưa xác nhận xong, vui lòng hoàn tất nhập mã.');
@@ -169,12 +173,22 @@ export const UpgradeModal: React.FC<UpgradeModalProps> = ({
   useEffect(() => {
     if (!upgradeModalOpen || !showInlineLogin || !loginInfo?.device_code) return;
     const code = loginInfo.device_code;
-    const timer = window.setInterval(() => {
+    const expiresAt = loginInfo.expires_at;
+    const checkAndPoll = () => {
+      if (expiresAt > 0 && Date.now() >= expiresAt) {
+        setLoginInfo(null);
+        setFeedback({
+          ok: false,
+          text: 'Mã đăng nhập đã hết hạn. Vui lòng bấm lấy mã mới.',
+        });
+        return;
+      }
       void pollInlineLoginOnce(code, false);
-    }, loginInfo.interval * 1000);
+    };
+    const timer = window.setInterval(checkAndPoll, loginInfo.interval * 1000);
     const onVis = () => {
       if (document.visibilityState === 'visible') {
-        void pollInlineLoginOnce(code, false);
+        checkAndPoll();
       }
     };
     document.addEventListener('visibilitychange', onVis);

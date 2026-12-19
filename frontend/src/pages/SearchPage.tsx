@@ -337,6 +337,28 @@ export const SearchPage: React.FC<SearchPageProps> = React.memo(({ onOpenTrackAc
     setIsInputFocused(false);
     inputRef.current?.blur();
 
+    // Direct paste of a YouTube / YouTube Music Playlist URL (without a single video ?v=) -> open RemotePlaylistPage
+    if (/youtube\.com/i.test(trimmed) && /[?&]list=/i.test(trimmed) && !/[?&]v=/i.test(trimmed)) {
+      try {
+        const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+        const listId = parsed.searchParams.get('list')?.trim() ?? '';
+        if (listId && /^[A-Za-z0-9_-]{8,120}$/.test(listId)) {
+          setSearchHistory(addSearchHistory(trimmed));
+          onOpenRemotePlaylist({
+            id: listId,
+            browseId: listId.startsWith('VL') ? listId : `VL${listId}`,
+            playlistId: listId,
+            title: 'YouTube Playlist',
+            subtitle: 'Danh sách phát từ liên kết',
+            thumbnailURL: '',
+          });
+          return;
+        }
+      } catch {
+        // fall through to normal search
+      }
+    }
+
     setSearchHistory(addSearchHistory(trimmed));
     setIsSearching(true);
     setErrorMessage(null);

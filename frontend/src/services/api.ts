@@ -50,32 +50,48 @@ export interface YouTubeOAuthTokens {
 }
 
 export function getStoredPasscode(): string {
-  return localStorage.getItem(ACCESS_PASSCODE_KEY)?.trim() ?? '';
+  try {
+    return localStorage.getItem(ACCESS_PASSCODE_KEY)?.trim() ?? '';
+  } catch {
+    return '';
+  }
 }
 
 export function setStoredPasscode(code: string): void {
   const trimmed = code.trim();
-  if (!trimmed) {
-    localStorage.removeItem(ACCESS_PASSCODE_KEY);
-  } else {
-    localStorage.setItem(ACCESS_PASSCODE_KEY, trimmed);
+  try {
+    if (!trimmed) {
+      localStorage.removeItem(ACCESS_PASSCODE_KEY);
+    } else {
+      localStorage.setItem(ACCESS_PASSCODE_KEY, trimmed);
+    }
+  } catch {
+    // ignore storage errors in Private Mode
   }
 }
 
 export function getApiBaseUrl(): string {
-  const saved = localStorage.getItem(API_BASE_KEY)?.trim() ?? '';
-  if (!saved) {
+  try {
+    const saved = localStorage.getItem(API_BASE_KEY)?.trim() ?? '';
+    if (!saved) {
+      return '/api';
+    }
+    return saved.replace(/\/+$/, '');
+  } catch {
     return '/api';
   }
-  return saved.replace(/\/+$/, '');
 }
 
 export function setApiBaseUrl(url: string): void {
   const trimmed = url.trim().replace(/\/+$/, '');
-  if (!trimmed) {
-    localStorage.removeItem(API_BASE_KEY);
-  } else {
-    localStorage.setItem(API_BASE_KEY, trimmed);
+  try {
+    if (!trimmed) {
+      localStorage.removeItem(API_BASE_KEY);
+    } else {
+      localStorage.setItem(API_BASE_KEY, trimmed);
+    }
+  } catch {
+    // ignore storage errors in Private Mode
   }
 }
 
@@ -108,13 +124,21 @@ export function saveYouTubeOAuth(data: {
     email: data.email !== undefined ? data.email : existing?.email ?? null,
     avatar: data.avatar !== undefined ? data.avatar : existing?.avatar ?? null,
   };
-  localStorage.removeItem(LEGACY_YOUTUBE_COOKIE_KEY);
-  localStorage.setItem(YOUTUBE_OAUTH_KEY, JSON.stringify(payload));
+  try {
+    localStorage.removeItem(LEGACY_YOUTUBE_COOKIE_KEY);
+    localStorage.setItem(YOUTUBE_OAUTH_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore storage errors in Private Mode / QuotaExceededError
+  }
 }
 
 export function clearYouTubeOAuth(): void {
-  localStorage.removeItem(YOUTUBE_OAUTH_KEY);
-  localStorage.removeItem(LEGACY_YOUTUBE_COOKIE_KEY);
+  try {
+    localStorage.removeItem(YOUTUBE_OAUTH_KEY);
+    localStorage.removeItem(LEGACY_YOUTUBE_COOKIE_KEY);
+  } catch {
+    // ignore storage errors in Private Mode
+  }
 }
 
 export function isYouTubeLoggedIn(): boolean {

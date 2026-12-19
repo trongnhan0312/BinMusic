@@ -77,7 +77,7 @@ const AppShell: React.FC = () => {
     playNext,
     appendToQueue,
   } = usePlayer();
-  const { refreshEntitlement, upgradeModalOpen, isPro } = useEntitlement();
+  const { entitlement, refreshEntitlement, upgradeModalOpen, isPro } = useEntitlement();
 
   const [checkingAccess, setCheckingAccess] = useState(true);
   const [lockedByPasscode, setLockedByPasscode] = useState(false);
@@ -402,6 +402,16 @@ const AppShell: React.FC = () => {
         active={!showFullPlayer}
       />
       <SplashScreen ready={!checkingAccess} />
+      {entitlement.isBlocked && (
+        <div
+          role="alert"
+          className="pwa-update-banner"
+          style={{ background: 'rgba(220, 38, 38, 0.92)', color: '#fff', cursor: 'default' }}
+        >
+          <span>Thiết bị này đã bị tạm khóa truy cập bởi quản trị viên. Vui lòng liên hệ hỗ trợ.</span>
+        </div>
+      )}
+
       {hasUpdateAvailable && (
         <button
           type="button"

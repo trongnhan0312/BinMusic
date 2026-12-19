@@ -41,7 +41,11 @@ export function loadPlaylists(): Playlist[] {
 }
 
 export function savePlaylists(playlists: Playlist[]): void {
-  localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(playlists));
+  try {
+    localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(playlists));
+  } catch {
+    // ignore storage errors in Safari Private Mode or QuotaExceededError
+  }
 }
 
 export function detachTrack(track: Track): Track {

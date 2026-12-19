@@ -983,6 +983,18 @@ async def search_youtube(query: str) -> List[dict]:
 
         return await _search_sf.do(f"vid:{direct_vid}", _fetch_direct)
 
+    # Support pasting YouTube / YouTube Music playlist URLs directly into search
+    if "youtube.com" in trimmed.lower() and "list=" in trimmed:
+        try:
+            parsed_pl = urlparse(trimmed)
+            pl_id = (parse_qs(parsed_pl.query).get("list") or [""])[0].strip()
+            if pl_id and re.match(r"^[A-Za-z0-9_-]{8,120}$", pl_id):
+                pl_tracks = await fetch_remote_playlist_tracks(playlist_id=pl_id)
+                if pl_tracks:
+                    return pl_tracks
+        except Exception:
+            pass
+
     norm_q = normalize_query(trimmed)
     cached_tracks = _search_cache.get(norm_q)
     if cached_tracks is not None:
@@ -3784,18 +3796,21 @@ async def _fetch_lyrics_uncached(
 
         candidates.sort(key=lambda item: item[:4])
         if candidates and plain_hit is None:
-            plain_hit = candidates[0][-1]
+            for wrong_version, difference, _, _, _, hit in candidates:
+                if not wrong_version and (duration <= 0 or difference <= 25):
+                    plain_hit = hit
+                    break
         for wrong_version, difference, _, _, lrc_duration, hit in candidates:
             delta = duration - lrc_duration
             if (wrong_version or duration <= 0 or lrc_duration <= 0
-                    or not (difference <= 3 or 4 <= delta <= 25)
+                    or difference > 25
                     or not isinstance(hit.get("syncedLyrics"), str)):
                 continue
             synced = hit["syncedLyrics"]
             lines = _parse_lrc(synced)
             if not lines:
                 continue
-            offset = round(delta, 1) if delta >= 4 else 0.0
+            offset = round(delta, 1) if difference > 3 else 0.0
             result = {
                 "type": "synced", "synced": True, "isSynced": True, "lines": lines,
                 "source": "LRCLib", "isRemix": is_remix, "synced_lyrics": synced,
@@ -3805,7 +3820,7 @@ async def _fetch_lyrics_uncached(
             }
             if difference <= 3:
                 return result
-            if delayed is None or offset < delayed["suggested_offset_sec"]:
+            if delayed is None or abs(offset) < abs(delayed["suggested_offset_sec"]):
                 delayed = result
 
     if video_id:

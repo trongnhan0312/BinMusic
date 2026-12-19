@@ -66,9 +66,13 @@ function formatVnd(amount: number): string {
 }
 
 export const AdminPage: React.FC = () => {
-  const [token, setToken] = useState<string>(
-    () => sessionStorage.getItem(ADMIN_TOKEN_SESSION_KEY) ?? ''
-  );
+  const [token, setToken] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem(ADMIN_TOKEN_SESSION_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  });
   const [tokenInput, setTokenInput] = useState('');
   const [authed, setAuthed] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -132,7 +136,11 @@ export const AdminPage: React.FC = () => {
         setDevices(devs);
         setKeys(kList);
         setAuthed(true);
-        sessionStorage.setItem(ADMIN_TOKEN_SESSION_KEY, activeToken.trim());
+        try {
+          sessionStorage.setItem(ADMIN_TOKEN_SESSION_KEY, activeToken.trim());
+        } catch {
+          // ignore storage errors in Private Mode
+        }
       } catch (err) {
         if (!silent) {
           setAuthed(false);
@@ -191,7 +199,11 @@ export const AdminPage: React.FC = () => {
   };
 
   const handleLogout = () => {
-    sessionStorage.removeItem(ADMIN_TOKEN_SESSION_KEY);
+    try {
+      sessionStorage.removeItem(ADMIN_TOKEN_SESSION_KEY);
+    } catch {
+      // ignore storage errors in Private Mode
+    }
     setToken('');
     setTokenInput('');
     setAuthed(false);

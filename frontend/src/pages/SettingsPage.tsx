@@ -161,6 +161,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     user_code: string;
     verification_url: string;
     interval: number;
+    expires_at: number;
   } | null>(null);
 
   const onAuthChangedRef = useRef(onAuthChanged);
@@ -183,11 +184,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setDeviceInfo(null);
     try {
       const res = await startYouTubeDeviceLogin();
+      const expiresInSec = Math.max(60, Number(res.expires_in) || 1800);
       setDeviceInfo({
         device_code: res.device_code,
         user_code: res.user_code,
         verification_url: res.verification_url || 'https://www.google.com/device',
         interval: Math.max(5, res.interval || 5),
+        expires_at: Date.now() + expiresInSec * 1000,
       });
     } catch (err) {
       setDeviceError(err instanceof Error ? err.message : 'Không tạo được mã đăng nhập Google.');
@@ -229,7 +232,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           name ? `Đã kết nối YouTube (${name})` : 'Đăng nhập Google thành công!'
         );
       } else if (res.status === 'error') {
-        setDeviceError(res.error || 'Mã hết hạn hoặc bị từ chối.');
+        setDeviceInfo(null);
+        setDeviceError(res.error || 'Mã hết hạn hoặc bị từ chối. Vui lòng lấy mã mới.');
       } else if (showSpinner) {
         onShowToastRef.current('Google chưa xác nhận xong, vui lòng hoàn tất bước nhập mã.');
       }
@@ -244,19 +248,27 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   useEffect(() => {
     const code = deviceInfo?.device_code;
     const intervalSec = deviceInfo?.interval ?? 5;
+    const expiresAt = deviceInfo?.expires_at ?? 0;
     if (!showLoginModal || !code) return;
 
-    const timer = window.setInterval(() => {
+    const checkAndPoll = () => {
+      if (expiresAt > 0 && Date.now() >= expiresAt) {
+        setDeviceInfo(null);
+        setDeviceError('Mã đăng nhập đã hết hạn. Vui lòng bấm lấy mã mới.');
+        return;
+      }
       void pollDeviceOnce(code, false);
-    }, intervalSec * 1000);
+    };
+
+    const timer = window.setInterval(checkAndPoll, intervalSec * 1000);
 
     const onReturn = () => {
       if (document.visibilityState === 'visible') {
-        void pollDeviceOnce(code, false);
+        checkAndPoll();
       }
     };
     const onFocus = () => {
-      void pollDeviceOnce(code, false);
+      checkAndPoll();
     };
     document.addEventListener('visibilitychange', onReturn);
     window.addEventListener('focus', onFocus);
@@ -266,7 +278,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       document.removeEventListener('visibilitychange', onReturn);
       window.removeEventListener('focus', onFocus);
     };
-  }, [showLoginModal, deviceInfo?.device_code, deviceInfo?.interval, pollDeviceOnce]);
+  }, [showLoginModal, deviceInfo?.device_code, deviceInfo?.interval, deviceInfo?.expires_at, pollDeviceOnce]);
 
   const handleOpenLoginModal = () => {
     setShowLoginModal(true);

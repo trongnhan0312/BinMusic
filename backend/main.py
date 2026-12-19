@@ -201,16 +201,35 @@ def get_configured_passcode() -> str:
     return os.getenv("ACCESS_PASSCODE", "").strip()
 
 
+_BLOCK_EXEMPT_PREFIXES = (
+    "/license/status",
+    "/device/heartbeat",
+    "/device/offline",
+    "/auth",
+    "/admin",
+    "/health",
+    "/version",
+)
+
+
 async def verify_access(
     request: Request,
     x_access_passcode: Optional[str] = Header(None, alias="X-Access-Passcode"),
 ) -> None:
     expected = get_configured_passcode()
-    if not expected:
-        return
-    provided = (x_access_passcode or request.query_params.get("passcode") or "").strip()
-    if provided != expected:
-        raise HTTPException(status_code=401, detail="Passcode required or invalid")
+    if expected:
+        provided = (x_access_passcode or request.query_params.get("passcode") or "").strip()
+        if provided != expected:
+            raise HTTPException(status_code=401, detail="Passcode required or invalid")
+
+    norm_path = request.url.path[4:] if request.url.path.startswith("/api/") else request.url.path
+    if not norm_path.startswith(_BLOCK_EXEMPT_PREFIXES):
+        dev_id = sanitize_device_id(request.headers.get("x-device-id") or request.query_params.get("device_id"))
+        if dev_id and licensing_store.is_device_blocked(dev_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Thiết bị này đã bị tạm khóa truy cập bởi quản trị viên.",
+            )
 
 
 class PasscodePayload(BaseModel):
@@ -706,7 +725,13 @@ async def youtube_oauth_refresh(payload: OAuthRefreshPayload) -> dict:
     try:
         return await refresh_youtube_oauth_token(payload.refresh_token)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Lỗi làm mới phiên Google: {exc}") from exc
+        msg = str(exc)
+        if "invalid_grant" in msg.lower() or "400" in msg or "401" in msg:
+            raise HTTPException(
+                status_code=401,
+                detail="Phiên đăng nhập Google đã hết hạn hoặc bị thu hồi. Vui lòng liên kết lại.",
+            ) from exc
+        raise HTTPException(status_code=503, detail=f"Lỗi làm mới phiên Google: {exc}") from exc
 
 
 def _extract_bearer_or_oauth(
@@ -1261,6 +1286,7 @@ async def cors_proxy_audio_stream(
                         up_resp = await http_client.send(up_req, stream=True)
 
                         if up_resp.status_code in (403, 410):
+                            rejected = cur_info.get("stream_url")
                             await up_resp.aclose()
                             up_resp = None
                             invalidate_audio_cache(clean_id, quality=q)
@@ -1269,6 +1295,7 @@ async def cors_proxy_audio_stream(
                                 force_refresh=True,
                                 http_client=http_client,
                                 quality=q,
+                                rejected_url=rejected,
                             )
                             req_hdrs = dict(cur_info.get("http_headers") or {})
                             req_hdrs["Range"] = f"bytes={cursor}-{chunk_end}"
@@ -1326,10 +1353,11 @@ async def cors_proxy_audio_stream(
             finally:
                 await slot_cm_inner.__aexit__(None, None, None)
 
+        stream_resp_headers = {k: v for k, v in resp_headers.items() if k.lower() != "content-length"}
         return StreamingResponse(
             _relay_multi_chunk(),
             status_code=final_status,
-            headers=resp_headers,
+            headers=stream_resp_headers,
             media_type=final_ct_hint,
         )
 
@@ -1350,18 +1378,35 @@ async def cors_proxy_audio_stream(
             req_headers["Range"] = raw_range
         up_req = http_client.build_request("GET", info["stream_url"], headers=req_headers)
         upstream_resp = await http_client.send(up_req, stream=True)
+        if upstream_resp.status_code in (403, 410):
+            rejected = info.get("stream_url")
+            await upstream_resp.aclose()
+            upstream_resp = None
+            invalidate_audio_cache(clean_id, quality=q)
+            info = await resolve_audio_info_async(
+                clean_id,
+                force_refresh=True,
+                http_client=http_client,
+                quality=q,
+                rejected_url=rejected,
+            )
+            req_headers = dict(info.get("http_headers") or {})
+            if raw_range:
+                req_headers["Range"] = raw_range
+            up_req = http_client.build_request("GET", info["stream_url"], headers=req_headers)
+            upstream_resp = await http_client.send(up_req, stream=True)
         if upstream_resp.status_code >= 400:
             code = upstream_resp.status_code
             await upstream_resp.aclose()
             await slot_cm.__aexit__(None, None, None)
-            raise HTTPException(status_code=502, detail=f"Upstream audio HTTP {code}")
+            raise HTTPException(status_code=503, detail=f"Upstream audio HTTP {code}")
     except HTTPException:
         raise
     except Exception as exc:
         if upstream_resp is not None:
             await upstream_resp.aclose()
         await slot_cm.__aexit__(None, None, None)
-        raise HTTPException(status_code=502, detail=f"CORS proxy stream error: {exc}") from exc
+        raise HTTPException(status_code=503, detail=f"CORS proxy stream error: {exc}") from exc
 
     final_ct = info.get("content_type") or upstream_resp.headers.get("Content-Type") or "audio/mp4"
     resp_headers = {
@@ -1369,15 +1414,16 @@ async def cors_proxy_audio_stream(
         "Content-Type": final_ct,
         "Accept-Ranges": "bytes",
         "Cache-Control": "private, max-age=3600",
+        "X-Accel-Buffering": "no",
     }
     if upstream_resp.headers.get("Content-Range"):
         resp_headers["Content-Range"] = upstream_resp.headers["Content-Range"]
-    if upstream_resp.headers.get("Content-Length"):
-        resp_headers["Content-Length"] = upstream_resp.headers["Content-Length"]
     if duration > 0:
         resp_headers["X-Audio-Duration"] = str(duration)
 
     if request.method == "HEAD":
+        if upstream_resp.headers.get("Content-Length"):
+            resp_headers["Content-Length"] = upstream_resp.headers["Content-Length"]
         st = upstream_resp.status_code
         await upstream_resp.aclose()
         await slot_cm.__aexit__(None, None, None)
@@ -1912,10 +1958,10 @@ async def _open_audio_cdn(
         except httpx.TimeoutException as exc:
             logger.warning("Audio CDN timeout for %s (attempt %s)", video_id, attempt + 1)
             if attempt:
-                raise HTTPException(status_code=502, detail="Audio upstream timed out") from exc
+                raise HTTPException(status_code=503, detail="Audio upstream timed out") from exc
         except httpx.HTTPError as exc:
             logger.warning("Audio CDN connection failed for %s: %s", video_id, type(exc).__name__)
-            raise HTTPException(status_code=502, detail="Audio upstream unavailable") from exc
+            raise HTTPException(status_code=503, detail="Audio upstream unavailable") from exc
         else:
             if upstream is not None and (upstream.status_code not in (403, 404, 410) or attempt):
                 break
@@ -1930,7 +1976,7 @@ async def _open_audio_cdn(
         logger.warning("Audio CDN rejected %s with HTTP %s", video_id, code)
         if upstream is not None:
             await _close_audio_cdn(upstream)
-        raise HTTPException(status_code=502, detail="Audio upstream rejected the request")
+        raise HTTPException(status_code=503, detail="Audio upstream rejected the request")
 
     return upstream, info
 
@@ -1985,6 +2031,7 @@ async def _stream_audio_ranges(
     if request.method == "HEAD":
         await _close_audio_cdn(first)
         return Response(status_code=status, headers=headers)
+    headers.pop("Content-Length", None)
 
     media_type = content_type.split(";", 1)[0].strip().lower()
     validator = first.headers.get("etag")
@@ -2173,6 +2220,7 @@ async def stream_audio(
                 stitch_headers["Content-Range"] = f"bytes {start_pos}-{end_pos}/{total_int}"
             if request.method == "HEAD":
                 return Response(status_code=final_status, headers=stitch_headers, media_type=final_ct)
+            stitch_headers.pop("Content-Length", None)
 
             async def _stitched_chunks():
                 tail_hdrs = {"Accept-Encoding": "identity", "Range": tail_range}
@@ -2273,6 +2321,7 @@ async def stream_audio(
     if request.method == "HEAD":
         await _close_audio_cdn(upstream)
         return Response(status_code=status, headers=response_headers)
+    response_headers.pop("Content-Length", None)
 
     should_capture_head = (
         head_bytes is None
@@ -2353,7 +2402,7 @@ async def _resolve_stream_for_proxy(
         )
     except Exception as exc:
         logger.warning("Audio resolution failed for %s: %s", video_id, type(exc).__name__)
-        raise HTTPException(status_code=502, detail="Cannot resolve audio stream") from exc
+        raise HTTPException(status_code=503, detail="Cannot resolve audio stream") from exc
 
 
 @protected_router.get("/dj/analyze/{video_id}")
@@ -2549,6 +2598,19 @@ async def api_home(
             result = await google_oauth.fetch_google_home(
                 request, licensing_store, google_account, refresh=effective_refresh, listening_history=listening_history,
             )
+            if not (result.get("sections") or []):
+                fallback_feed = await fetch_initial_home(
+                    mode=mode,
+                    force_refresh=effective_refresh,
+                    device_id=_resolve_request_device_id(request),
+                    listening_history=listening_history,
+                )
+                result = {
+                    **fallback_feed,
+                    "personalized": False,
+                    "fallback_reason": result.get("fallback_reason")
+                    or "Tài khoản YouTube mới chưa có lịch sử nghe nhạc — hiển thị gợi ý âm nhạc phổ biến.",
+                }
         elif continuation and not is_tv and not refresh:
             result = await fetch_home_page(
                 mode=mode, continuation=continuation, cookie_header=x_youtube_cookie, oauth_token=oauth_tok,

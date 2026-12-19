@@ -399,6 +399,15 @@ class LicensingStore:
         with self._lock:
             self._get_conn()
 
+    def is_device_blocked(self, device_id: Optional[str]) -> bool:
+        clean_id = sanitize_device_id(device_id)
+        if not clean_id:
+            return False
+        if self._conn is None:
+            self.init_db()
+        with self._activity_lock:
+            return clean_id in self._blocked_devices
+
     def _ensure_device_row_locked(
         self, conn: sqlite3.Connection, device_id: str, user_agent: str = "",
         platform_override: Optional[str] = None, device_model: Optional[str] = None,

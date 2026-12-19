@@ -163,8 +163,16 @@ async def _refresh_session(request: Request, store, account: dict) -> dict:
             "grant_type": "refresh_token", "refresh_token": current["refresh_token"],
             "client_id": config.client_id, "client_secret": config.client_secret,
         })
-        if response.status_code in (400, 401) and response.json().get("error") == "invalid_grant":
-            raise HTTPException(401, "Google authorization expired. Sign in again.")
+        if response.status_code in (400, 401):
+            try:
+                err_code = response.json().get("error")
+            except Exception:
+                err_code = None
+            if err_code == "invalid_grant":
+                raw_cookie = request.cookies.get(SESSION_COOKIE)
+                if raw_cookie:
+                    await asyncio.to_thread(store.delete_google_session, _session_hash(raw_cookie))
+                raise HTTPException(401, "Google authorization expired. Sign in again.")
         response.raise_for_status()
         tokens = response.json()
         if not tokens.get("access_token"):
