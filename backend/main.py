@@ -2321,6 +2321,37 @@ async def stream_audio(
     if request.method == "HEAD":
         await _close_audio_cdn(upstream)
         return Response(status_code=status, headers=response_headers)
+
+    # Safari/WebKit AVFoundation probes <audio> with tiny Range requests (e.g. bytes=0-1)
+    # and rejects chunked 206 responses without Content-Length with MEDIA_ERR_SRC_NOT_SUPPORTED.
+    if status == 206 and has_range and req_end is not None and 0 <= (req_end - req_start) < 1024:
+        probe_buf = bytearray()
+        want = (req_end - req_start) + 1
+        offset = skip
+        try:
+            async for chunk in upstream.aiter_bytes(chunk_size=4096):
+                if offset >= len(chunk):
+                    offset -= len(chunk)
+                    continue
+                if offset:
+                    chunk = chunk[offset:]
+                    offset = 0
+                take = min(len(chunk), want - len(probe_buf))
+                if take > 0:
+                    probe_buf.extend(chunk[:take])
+                if len(probe_buf) >= want:
+                    break
+        finally:
+            await _close_audio_cdn(upstream)
+        probe_bytes = bytes(probe_buf)
+        response_headers["Content-Length"] = str(len(probe_bytes))
+        return Response(
+            content=probe_bytes,
+            status_code=206,
+            headers=response_headers,
+            media_type=(response_headers.get("Content-Type") or "audio/mp4").split(";", 1)[0].strip().lower(),
+        )
+
     response_headers.pop("Content-Length", None)
 
     should_capture_head = (

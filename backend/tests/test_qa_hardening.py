@@ -174,42 +174,97 @@ class TestQueueExcludeIds(unittest.IsolatedAsyncioTestCase):
 
 
 class TestAudioProxyHeadersAndErrors(unittest.TestCase):
-    def test_streaming_response_omits_content_length_and_head_keeps_it(self) -> None:
+    def test_streaming_response_omits_content_length_and_safari_probe_keeps_it(self) -> None:
         import httpx
-        fake_upstream = MagicMock()
-        fake_upstream.status_code = 206
-        fake_upstream.headers = httpx.Headers({
-            "content-type": "audio/mp4",
-            "content-length": "1024",
-            "content-range": "bytes 0-1023/100000",
-        })
-        fake_upstream.aclose = AsyncMock(return_value=None)
 
-        async def _fake_aiter_bytes(chunk_size: int = 65536):
-            yield b"\x00" * 512
-            yield b"\x01" * 512
+        def _make_upstream(cr: str, cl: str, payload: bytes):
+            up = MagicMock()
+            up.status_code = 206
+            up.headers = httpx.Headers({
+                "content-type": "audio/mp4",
+                "content-length": cl,
+                "content-range": cr,
+            })
+            up.aclose = AsyncMock(return_value=None)
 
-        fake_upstream.aiter_bytes = _fake_aiter_bytes
+            async def _aiter(chunk_size: int = 65536):
+                yield payload
+
+            up.aiter_bytes = _aiter
+            return up
+
         fake_info = {"url": "https://rr1---sn.googlevideo.com/videoplayback", "mime_type": "audio/mp4"}
 
         with TestClient(main_mod.app) as client, \
-             patch.object(main_mod, "_resolve_stream_for_proxy", new=AsyncMock(return_value=fake_info)), \
-             patch.object(main_mod, "_open_audio_cdn", new=AsyncMock(return_value=(fake_upstream, fake_info))):
-            get_resp = client.get(
-                "/api/stream/audio/dQw4w9WgXcQ",
-                headers={"Range": "bytes=0-1023"},
-            )
-            self.assertEqual(get_resp.status_code, 206)
-            self.assertEqual(get_resp.headers.get("accept-ranges"), "bytes")
-            self.assertEqual(get_resp.headers.get("x-accel-buffering"), "no")
-            self.assertNotIn("content-length", {k.lower() for k in get_resp.headers.keys()})
+             patch.object(main_mod, "_resolve_stream_for_proxy", new=AsyncMock(return_value=fake_info)):
+            # 1. Open-ended stream (Range: bytes=0-) -> StreamingResponse MUST NOT forward Content-Length
+            with patch.object(
+                main_mod,
+                "_open_audio_cdn",
+                new=AsyncMock(return_value=(_make_upstream("bytes 0-99999/100000", "100000", b"\x00" * 1024), fake_info)),
+            ):
+                get_resp = client.get(
+                    "/api/stream/audio/dQw4w9WgXcQ",
+                    headers={"Range": "bytes=0-"},
+                )
+                self.assertEqual(get_resp.status_code, 206)
+                self.assertEqual(get_resp.headers.get("accept-ranges"), "bytes")
+                self.assertEqual(get_resp.headers.get("x-accel-buffering"), "no")
+                self.assertNotIn("content-length", {k.lower() for k in get_resp.headers.keys()})
 
-            head_resp = client.head(
-                "/api/stream/audio/dQw4w9WgXcQ",
-                headers={"Range": "bytes=0-1023"},
+            # 2. Safari AVFoundation tiny probe (Range: bytes=0-1) -> fixed Response WITH exact Content-Length: 2
+            with patch.object(
+                main_mod,
+                "_open_audio_cdn",
+                new=AsyncMock(return_value=(_make_upstream("bytes 0-1/100000", "2", b"\x00\x01"), fake_info)),
+            ):
+                probe_resp = client.get(
+                    "/api/stream/audio/dQw4w9WgXcQ",
+                    headers={"Range": "bytes=0-1"},
+                )
+                self.assertEqual(probe_resp.status_code, 206)
+                self.assertEqual(probe_resp.headers.get("content-length"), "2")
+                self.assertEqual(probe_resp.content, b"\x00\x01")
+
+            # 3. HEAD request -> returns 206 with Content-Range
+            with patch.object(
+                main_mod,
+                "_open_audio_cdn",
+                new=AsyncMock(return_value=(_make_upstream("bytes 0-1023/100000", "1024", b""), fake_info)),
+            ):
+                head_resp = client.head(
+                    "/api/stream/audio/dQw4w9WgXcQ",
+                    headers={"Range": "bytes=0-1023"},
+                )
+                self.assertEqual(head_resp.status_code, 206)
+                self.assertEqual(head_resp.headers.get("content-range"), "bytes 0-1023/100000")
+
+    def test_rejected_url_bypasses_innertube_to_ytdlp(self) -> None:
+        import asyncio
+        import backend.services.streamer as st
+
+        fallback_payload = {
+            "stream_url": "https://rr2---sn.googlevideo.com/videoplayback?c=WEB",
+            "http_headers": {"User-Agent": "Mozilla/5.0"},
+            "content_type": "audio/mp4",
+            "mimeType": "audio/mp4",
+            "filesize": 123456,
+            "duration": 200.0,
+            "resolver": "ytdlp:default",
+        }
+        innertube_mock = AsyncMock(side_effect=AssertionError("InnerTube must be skipped on rejected_url retry"))
+        with patch.object(st, "resolve_via_innertube", new=innertube_mock), \
+             patch.object(st, "_resolve_blocking", return_value=fallback_payload) as ytdlp_mock:
+            res = asyncio.run(
+                st.resolve_audio_info_async(
+                    "8sVtL0o-v7U",
+                    quality="high",
+                    rejected_url="https://rr1---sn.googlevideo.com/videoplayback?c=ANDROID_VR",
+                )
             )
-            self.assertEqual(head_resp.status_code, 206)
-            self.assertEqual(head_resp.headers.get("content-range"), "bytes 0-1023/100000")
+            self.assertEqual(res["resolver"], "ytdlp:default")
+            innertube_mock.assert_not_called()
+            ytdlp_mock.assert_called_once()
 
     def test_upstream_error_returns_503_json(self) -> None:
         fake_info = {"url": "https://rr1---sn.googlevideo.com/videoplayback", "mime_type": "audio/mp4"}

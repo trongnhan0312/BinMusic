@@ -865,16 +865,19 @@ async def resolve_audio_info_async(
             _head_cache.pop(cache_key, None)
             await asyncio.to_thread(persistent_cache.delete_stream_cache, cache_key)
 
-        # Priority 1: Fast parallel InnerTube extractor (~150-300ms, 2.5s timeout, audio/mp4 itag=140 priority)
-        try:
-            payload = await resolve_via_innertube(video_id, http_client=http_client, quality=q)
-            if usable(payload):
-                _store_cache(video_id, payload, quality=q)
-                return payload
-        except Exception as exc:
-            logger.debug("Fast InnerTube resolve failed for %s (%s): %s", video_id, q, exc)
+        # Priority 1: Fast parallel InnerTube extractor (~150-300ms, 2.5s timeout, audio/mp4 itag=140 priority).
+        # Skip InnerTube when retrying a CDN-rejected URL (HTTP 403/404/410) so we don't loop on the
+        # same rejected ANDROID_VR/IOS client and instead fall through directly to yt-dlp strategies.
+        if rejected_url is None:
+            try:
+                payload = await resolve_via_innertube(video_id, http_client=http_client, quality=q)
+                if usable(payload):
+                    _store_cache(video_id, payload, quality=q)
+                    return payload
+            except Exception as exc:
+                logger.debug("Fast InnerTube resolve failed for %s (%s): %s", video_id, q, exc)
 
-        # Priority 2: Blocking yt-dlp fallback off the event loop (only when InnerTube fails or returns rejected_url)
+        # Priority 2: Blocking yt-dlp fallback off the event loop (when InnerTube fails or CDN returned 403/410)
         async with _ytdlp_semaphore:
             return await asyncio.wait_for(asyncio.to_thread(_resolve_blocking, video_id, q), timeout=18.0)
 
