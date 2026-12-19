@@ -160,9 +160,9 @@ except ImportError:
     )
 
 try:
-    from backend.services import dj_analyzer, google_oauth, youtube_diagnostics
+    from backend.services import dj_analyzer, google_oauth, mix_analyzer, stem_separator, youtube_diagnostics
 except ImportError:
-    from services import dj_analyzer, google_oauth, youtube_diagnostics
+    from services import dj_analyzer, google_oauth, mix_analyzer, stem_separator, youtube_diagnostics
 
 
 logger = logging.getLogger("binmusic.api")
@@ -313,6 +313,8 @@ async def verify_admin(
 async def lifespan(application: FastAPI):
     licensing_store.init_db()
     await asyncio.to_thread(dj_analyzer.init_db)
+    await asyncio.to_thread(mix_analyzer.init_db)
+    stem_separator.start_background_tasks()
     http_client = httpx.AsyncClient(
         http2=True,
         timeout=httpx.Timeout(5.0, connect=2.0),
@@ -357,6 +359,8 @@ async def lifespan(application: FastAPI):
         yield
     finally:
         await dj_analyzer.shutdown()
+        await mix_analyzer.shutdown()
+        await stem_separator.shutdown()
         for task in (warmup_task, flush_task, cleanup_task):
             task.cancel()
         for t in (warmup_task, flush_task, cleanup_task):
@@ -2478,6 +2482,214 @@ async def api_dj_analysis(request: Request, video_id: str, quality: str = "high"
     data = await dj_analyzer.get_or_queue(video_id, lambda path: asyncio.wait_for(download(path), timeout=120))
     return JSONResponse(data, status_code=202 if data["status"] == "pending" else 200,
                         headers={"Cache-Control": "private, no-store"})
+
+
+class MixPrefetchRequest(BaseModel):
+    video_ids: List[str] = Field(default_factory=list, max_length=6)
+    quality: str = "high"
+
+
+def _make_mix_audio_downloader(client: httpx.AsyncClient, video_id: str, quality: str):
+    q = normalize_quality(quality)
+
+    async def _download(path: Path) -> None:
+        cached = get_cached_audio_path(video_id, quality=q)
+        if cached and cached.stat().st_size <= mix_analyzer.MAX_ANALYSIS_BYTES:
+            await asyncio.to_thread(shutil.copyfile, cached, path)
+            return
+
+        info = await _resolve_stream_for_proxy(client, video_id, q)
+        if ((info.get("duration") or 0) > mix_analyzer.MAX_ANALYSIS_SECONDS
+                or (info.get("filesize") or 0) > mix_analyzer.MAX_ANALYSIS_BYTES):
+            raise mix_analyzer.MixAnalysisUnavailable("Track exceeds the mix analysis budget")
+        source, _ = await _open_audio_cdn(client, video_id, q, info, {"Accept-Encoding": "identity"})
+        try:
+            if source.status_code != 200:
+                raise mix_analyzer.MixAnalysisUnavailable("Cannot read complete audio stream")
+            size = 0
+            with path.open("wb") as file:
+                async for chunk in source.aiter_bytes(chunk_size=64 * 1024):
+                    size += len(chunk)
+                    if size > mix_analyzer.MAX_ANALYSIS_BYTES:
+                        raise mix_analyzer.MixAnalysisUnavailable("Track exceeds mix analysis byte limit")
+                    file.write(chunk)
+        finally:
+            await _close_audio_cdn(source)
+
+    return lambda path: asyncio.wait_for(_download(path), timeout=90)
+
+
+@protected_router.get("/mix/profile/{video_id}")
+async def api_mix_profile(request: Request, video_id: str, quality: str = "high") -> Response:
+    clean_id = validate_video_id(video_id)
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    client: httpx.AsyncClient = request.app.state.http_client
+    downloader = _make_mix_audio_downloader(client, clean_id, quality)
+    data = await mix_analyzer.get_or_queue_profile(clean_id, downloader)
+    return JSONResponse(
+        data,
+        status_code=202 if data.get("status") == "pending" else 200,
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@protected_router.post("/mix/prefetch")
+async def api_mix_prefetch(request: Request, payload: MixPrefetchRequest) -> Response:
+    client: httpx.AsyncClient = request.app.state.http_client
+    statuses: Dict[str, str] = {}
+    valid_ids: List[str] = []
+    for raw in payload.video_ids[:3]:
+        vid = validate_video_id(raw)
+        if vid and vid not in valid_ids:
+            valid_ids.append(vid)
+    for vid in valid_ids:
+        res = await mix_analyzer.get_or_queue_profile(
+            vid, _make_mix_audio_downloader(client, vid, payload.quality)
+        )
+        statuses[vid] = str(res.get("status") or "pending")
+    return JSONResponse({"queued": statuses}, headers={"Cache-Control": "private, no-store"})
+
+
+@protected_router.get("/mix/suggest-order")
+async def api_mix_suggest_order(
+    request: Request,
+    current_video_id: str = Query(..., min_length=6),
+    candidates: str = Query(..., min_length=6),
+) -> Response:
+    cur_id = validate_video_id(current_video_id)
+    if not cur_id:
+        raise HTTPException(status_code=400, detail="Invalid current_video_id")
+    cand_ids: List[str] = []
+    for raw in candidates.split(","):
+        vid = validate_video_id(raw.strip())
+        if vid and vid != cur_id and vid not in cand_ids:
+            cand_ids.append(vid)
+        if len(cand_ids) >= 10:
+            break
+    if not cand_ids:
+        return JSONResponse({"current_video_id": cur_id, "ordered": []})
+
+    all_ids = [cur_id, *cand_ids]
+    profiles = await asyncio.to_thread(mix_analyzer.get_profiles_batch, all_ids)
+
+    # Background prefetch up to 3 unanalyzed tracks so subsequent suggestions improve
+    client: httpx.AsyncClient = request.app.state.http_client
+    missing = [vid for vid in all_ids if vid not in profiles][:3]
+    for vid in missing:
+        await mix_analyzer.get_or_queue_profile(vid, _make_mix_audio_downloader(client, vid, "high"))
+
+    ordered = mix_analyzer.suggest_mix_order(cur_id, cand_ids, profiles)
+    return JSONResponse(
+        {
+            "current_video_id": cur_id,
+            "current_profile": {
+                "bpm": profiles[cur_id].get("bpm"),
+                "camelot_key": profiles[cur_id].get("camelot_key"),
+                "energy_level": profiles[cur_id].get("energy_level"),
+            }
+            if cur_id in profiles
+            else None,
+            "ordered": ordered,
+        },
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+class StemPrepareRequest(BaseModel):
+    video_id: str
+    part: Literal["intro", "outro", "both"] = "both"
+
+
+@protected_router.get("/mix/stems/status")
+async def api_mix_stems_status() -> Response:
+    status = await asyncio.to_thread(stem_separator.get_status)
+    return JSONResponse(status, headers={"Cache-Control": "private, no-store"})
+
+
+@protected_router.post("/mix/stems/prepare")
+async def api_mix_stems_prepare(request: Request, payload: StemPrepareRequest) -> Response:
+    clean_id = validate_video_id(payload.video_id)
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    client: httpx.AsyncClient = request.app.state.http_client
+    profile = await asyncio.to_thread(mix_analyzer.get_profile, clean_id)
+    res = await stem_separator.prepare_stems(
+        video_id=clean_id,
+        part=payload.part,
+        download=_make_mix_audio_downloader(client, clean_id, "high"),
+        cue_in_sec=profile.get("best_cue_in_sec") if profile else None,
+        cue_out_sec=profile.get("best_cue_out_sec") if profile else None,
+        duration_sec=profile.get("duration") if profile else None,
+    )
+    code = 202 if res.get("status") == "pending" else 200
+    return JSONResponse(res, status_code=code, headers={"Cache-Control": "private, no-store"})
+
+
+@protected_router.get("/mix/stems/{video_id}")
+async def api_mix_stems_manifest(video_id: str) -> Response:
+    clean_id = validate_video_id(video_id)
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    manifest = await asyncio.to_thread(stem_separator.get_stems_manifest, clean_id)
+    return JSONResponse(manifest, headers={"Cache-Control": "private, no-store"})
+
+
+@protected_router.api_route("/mix/stems/{video_id}/{stem_name}", methods=["GET", "HEAD"])
+async def api_mix_stem_file(request: Request, video_id: str, stem_name: str) -> Response:
+    clean_id = validate_video_id(video_id)
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    file_path = await asyncio.to_thread(stem_separator.resolve_stem_file, clean_id, stem_name)
+    if file_path is None:
+        raise HTTPException(status_code=404, detail="Stem file not found")
+
+    file_size = file_path.stat().st_size
+    range_header = request.headers.get("range")
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "Accept-Ranges, Content-Range, Content-Length",
+        "Cache-Control": "public, max-age=86400, no-transform",
+    }
+
+    if range_header:
+        valid, start, end = _parse_range_header(range_header)
+        if valid:
+            req_end = file_size - 1 if end is None else min(end, file_size - 1)
+            if start >= file_size or start > req_end:
+                return Response(
+                    status_code=416,
+                    headers={**base_headers, "Content-Range": f"bytes */{file_size}"},
+                )
+            chunk_len = req_end - start + 1
+            resp_headers = {
+                **base_headers,
+                "Content-Range": f"bytes {start}-{req_end}/{file_size}",
+            }
+            if request.method == "HEAD":
+                return Response(
+                    status_code=206,
+                    headers={**resp_headers, "Content-Length": str(chunk_len)},
+                    media_type="audio/mp4",
+                )
+            with file_path.open("rb") as f:
+                f.seek(start)
+                data = f.read(chunk_len)
+            return Response(
+                content=data,
+                status_code=206,
+                headers={**resp_headers, "Content-Length": str(len(data))},
+                media_type="audio/mp4",
+            )
+
+    if request.method == "HEAD":
+        return Response(
+            status_code=200,
+            headers={**base_headers, "Content-Length": str(file_size)},
+            media_type="audio/mp4",
+        )
+    return FileResponse(path=file_path, media_type="audio/mp4", headers=base_headers)
 
 
 @protected_router.api_route("/stream", methods=["GET", "HEAD"])

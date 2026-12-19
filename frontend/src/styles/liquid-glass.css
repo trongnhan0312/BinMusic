@@ -377,6 +377,101 @@ html, body, #root { background: var(--bg); }
   color: #c9ffe6;
   white-space: nowrap;
 }
+.fp-live-mix-hud {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  margin-top: 2px;
+  padding: 3px 10px 4px;
+  border-radius: 999px;
+  background: rgb(52 226 165 / 0.14);
+  border: 1px solid rgb(52 226 165 / 0.28);
+  color: #d6ffec;
+  max-width: min(72vw, 270px);
+  animation: fpMixHudIn 220ms ease-out both;
+}
+@keyframes fpMixHudIn {
+  from { opacity: 0; transform: translateY(-4px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.fp-live-mix-text {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.fp-live-mix-track {
+  width: 100%;
+  min-width: 84px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.16);
+  overflow: hidden;
+}
+.fp-live-mix-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #34e2a5, #89ffd4);
+  transform-origin: left center;
+  will-change: transform;
+}
+.dj-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin: 8px 0 10px;
+}
+.dj-mode-chip {
+  padding: 7px 9px;
+  border-radius: 10px;
+  border: 1px solid rgb(255 255 255 / 0.12);
+  background: rgb(255 255 255 / 0.05);
+  color: rgb(255 255 255 / 0.82);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: center;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dj-mode-chip.is-active {
+  background: rgb(52 226 165 / 0.18);
+  border-color: rgb(52 226 165 / 0.55);
+  color: #dcffef;
+  font-weight: 600;
+}
+.dj-sub-toggle {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgb(255 255 255 / 0.07);
+}
+.dj-toggle-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding-right: 8px;
+}
+.dj-toggle-meta > span:first-child {
+  font-size: 12.5px;
+  line-height: 1.25;
+}
+.dj-stem-status {
+  font-size: 11px;
+  color: rgb(255 255 255 / 0.54);
+}
+.dj-stem-status.is-ready {
+  color: #5ef2be;
+}
 .fp-artwork { border-radius: clamp(15px, 4vw, 25px); box-shadow: 0 24px 52px #000a, 0 0 0 1px #d6ffe236; }
 .fp-seek-section { contain: layout paint; }
 .fp-seek-thumb { will-change: transform; }

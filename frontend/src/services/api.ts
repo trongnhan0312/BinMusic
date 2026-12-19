@@ -267,6 +267,133 @@ export function fetchDjAnalysis(videoId: string, quality: AudioQuality, signal: 
   );
 }
 
+export interface MixSuggestOrderItem {
+  videoID: string;
+  score: number;
+  reason: 'harmonic_match' | 'bpm_match' | 'energy_bridge';
+  bpm?: number | null;
+  camelot_key?: string | null;
+  energy_level?: number | null;
+}
+
+export interface StemServerStatus {
+  available: boolean;
+  device: string;
+  reason?: string | null;
+  model: string;
+  active_jobs: number;
+  config?: {
+    mlx_cache_limit_mb: number;
+    outro_sec: number;
+    intro_sec: number;
+    max_concurrent_jobs: number;
+    idle_clear_sec: number;
+    cache_max_mb: number;
+  };
+}
+
+export interface TrackStemsManifest {
+  video_id: string;
+  available: boolean;
+  outro_ready: boolean;
+  intro_ready: boolean;
+  stems: {
+    outro?: {
+      start_sec: number;
+      duration_sec: number;
+      vocals_url: string;
+      inst_url: string;
+    };
+    intro?: {
+      start_sec: number;
+      duration_sec: number;
+      vocals_url: string;
+      beat_url: string;
+      inst_url: string;
+    };
+  };
+}
+
+export function fetchMixProfile(videoId: string, quality: AudioQuality, signal?: AbortSignal) {
+  return fetchJson<({ status: 'ready' } & DjMetadata) | { status: 'pending' | 'unavailable' }>(
+    `/mix/profile/${encodeURIComponent(videoId)}?quality=${quality}`,
+    { signal, cache: 'no-store' },
+  );
+}
+
+export function prefetchMixProfiles(videoIds: string[], quality: AudioQuality = 'saver', signal?: AbortSignal) {
+  const unique = Array.from(new Set(videoIds.filter(Boolean))).slice(0, 3);
+  if (!unique.length) return Promise.resolve({ queued: {} as Record<string, string> });
+  return fetchJson<{ queued: Record<string, string> }>('/mix/prefetch', {
+    method: 'POST',
+    body: JSON.stringify({ video_ids: unique, quality }),
+    signal,
+    cache: 'no-store',
+  });
+}
+
+export function fetchMixSuggestOrder(
+  currentVideoId: string,
+  candidates: string[],
+  signal?: AbortSignal,
+) {
+  const clean = candidates.filter((id) => id && id !== currentVideoId).slice(0, 10);
+  if (!clean.length) {
+    return Promise.resolve({ current_video_id: currentVideoId, ordered: [] as MixSuggestOrderItem[] });
+  }
+  const params = new URLSearchParams({
+    current_video_id: currentVideoId,
+    candidates: clean.join(','),
+  });
+  return fetchJson<{
+    current_video_id: string;
+    current_profile?: { bpm?: number; camelot_key?: string; energy_level?: number } | null;
+    ordered: MixSuggestOrderItem[];
+  }>(`/mix/suggest-order?${params.toString()}`, { signal, cache: 'no-store' });
+}
+
+export function fetchStemStatus(signal?: AbortSignal) {
+  return fetchJson<StemServerStatus>('/mix/stems/status', { signal, cache: 'no-store' });
+}
+
+export function prepareTrackStems(
+  videoId: string,
+  part: 'intro' | 'outro' | 'both',
+  signal?: AbortSignal,
+) {
+  return fetchJson<{ status: 'ready' | 'pending' | 'unavailable'; video_id: string; reason?: string }>(
+    '/mix/stems/prepare',
+    {
+      method: 'POST',
+      body: JSON.stringify({ video_id: videoId, part }),
+      signal,
+      cache: 'no-store',
+    },
+  );
+}
+
+export function fetchTrackStemsManifest(videoId: string, signal?: AbortSignal) {
+  return fetchJson<TrackStemsManifest>(`/mix/stems/${encodeURIComponent(videoId)}`, {
+    signal,
+    cache: 'no-store',
+  });
+}
+
+export async function fetchStemArrayBuffer(stemRelativeUrl: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+  const base = getApiBaseUrl();
+  // stemRelativeUrl is e.g. "/api/mix/stems/{vid}/outro_vocals.m4a"
+  const resolved = stemRelativeUrl.startsWith('http')
+    ? stemRelativeUrl
+    : stemRelativeUrl.startsWith('/api/')
+      ? `${base}${stemRelativeUrl.slice(4)}`
+      : `${base}${stemRelativeUrl.startsWith('/') ? '' : '/'}${stemRelativeUrl}`;
+  const res = await fetch(resolved, { signal, cache: 'force-cache' });
+  if (!res.ok) {
+    throw new Error(`Stem fetch failed (${res.status})`);
+  }
+  return res.arrayBuffer();
+}
+
 export function getAudioStreamProxyUrl(
   videoID: string,
   options?: { retry?: boolean; cacheBust?: number; quality?: AudioQuality }

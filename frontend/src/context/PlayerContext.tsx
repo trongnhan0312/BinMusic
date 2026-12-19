@@ -8,14 +8,32 @@ import React, {
   useState,
 } from 'react';
 import { analyzeDeckAudio } from '../audio/analyzeDeckAudio';
-import { DjMetadata, applyDjTempo, getDjCueIn, getDjMixGains, planDjTransition, preservePitch } from '../audio/DJAutoMixEngine';
+import {
+  DecodedStemBundle,
+  DjMetadata,
+  DjMixHudState,
+  applyDjTempo,
+  formatMixHudSummary,
+  getDjCueIn,
+  getDjMixGains,
+  planDjTransition,
+  preservePitch,
+} from '../audio/DJAutoMixEngine';
 import { AD_FREQUENCY_SONGS, AD_SKIP_FREQUENCY, AudioAd, pickRandomAudioAd } from '../config/ads';
 import {
+  StemServerStatus,
   abortPendingPrefetches,
   fetchDjAnalysis,
+  fetchMixProfile,
+  fetchMixSuggestOrder,
+  fetchStemArrayBuffer,
+  fetchStemStatus,
+  fetchTrackStemsManifest,
   fetchUpNext,
   fetchSponsorBlockSegments,
   getAudioPlaybackUrl,
+  prefetchMixProfiles,
+  prepareTrackStems,
   prewarmNextTracks,
   recordPickedTrack,
   resolveSpotifyTrackToYouTube,
@@ -51,6 +69,8 @@ import {
   getStoredAudioQuality,
   getStoredAudioQualityMode,
   getStoredCrossfadeSeconds,
+  getStoredHarmonicOrderEnabled,
+  getStoredNeuralStemEnabled,
   getStoredRecentPlayedIds,
   getStoredSkipsSinceLastAd,
   getStoredSongsSinceLastAd,
@@ -70,6 +90,8 @@ import {
   setStoredAudioQuality,
   setStoredAudioQualityMode,
   setStoredCrossfadeSeconds,
+  setStoredHarmonicOrderEnabled,
+  setStoredNeuralStemEnabled,
   setStoredSkipsSinceLastAd,
   setStoredSongsSinceLastAd,
   setStoredSponsorBlockEnabled,
@@ -138,6 +160,10 @@ interface PlayerContextValue {
   audioQuality: AudioQuality;
   transitionMode: TransitionMode;
   djTransitionLabel: string | null;
+  djMixHud: DjMixHudState | null;
+  harmonicOrderEnabled: boolean;
+  neuralStemEnabled: boolean;
+  stemServerStatus: StemServerStatus | null;
   waveform: readonly number[] | undefined;
   crossfadeSeconds: number;
   sponsorBlockEnabled: boolean;
@@ -171,6 +197,8 @@ interface PlayerContextValue {
   setAudioQuality: (quality: AudioQuality) => void;
   toggleAudioQuality: () => void;
   setTransitionMode: (mode: TransitionMode) => void;
+  setHarmonicOrderEnabled: (enabled: boolean) => void;
+  setNeuralStemEnabled: (enabled: boolean) => void;
   setCrossfadeSeconds: (seconds: number) => void;
   setSponsorBlockEnabled: (enabled: boolean) => void;
   setSleepTimer: (minutes: number) => void;
@@ -309,7 +337,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // before rebuilding/downgrading the audio engine.
   useEffect(() => {
     if (!canUseAutoMix) {
-      if (transitionModeRef.current === 'automix') {
+      if (transitionModeRef.current !== 'off') {
         transitionModeRef.current = 'off';
         setTransitionModeState('off');
       }
@@ -329,7 +357,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     } else {
       pendingFreeDowngradeRef.current = false;
       const preferredMode = getStoredTransitionMode();
-      if (preferredMode === 'automix' && transitionModeRef.current === 'off') {
+      if (preferredMode !== 'off' && transitionModeRef.current === 'off') {
         transitionModeRef.current = preferredMode;
         setTransitionModeState(preferredMode);
       }
@@ -557,6 +585,49 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const djTempoTickRef = useRef<(() => void) | null>(null);
   const completeMixRef = useRef<(() => void) | null>(null);
   const [djTransitionLabel, setDjTransitionLabel] = useState<string | null>(null);
+  const [djMixHud, setDjMixHud] = useState<DjMixHudState | null>(null);
+  const [harmonicOrderEnabled, setHarmonicOrderEnabledState] = useState<boolean>(() =>
+    getStoredHarmonicOrderEnabled()
+  );
+  const [neuralStemEnabled, setNeuralStemEnabledState] = useState<boolean>(() =>
+    getStoredNeuralStemEnabled()
+  );
+  const [stemServerStatus, setStemServerStatus] = useState<StemServerStatus | null>(null);
+  const harmonicOrderEnabledRef = useRef<boolean>(harmonicOrderEnabled);
+  const neuralStemEnabledRef = useRef<boolean>(neuralStemEnabled);
+  const stemServerStatusRef = useRef<StemServerStatus | null>(stemServerStatus);
+  harmonicOrderEnabledRef.current = harmonicOrderEnabled;
+  neuralStemEnabledRef.current = neuralStemEnabled;
+  stemServerStatusRef.current = stemServerStatus;
+  const userQueuedUidsRef = useRef<Set<string>>(new Set());
+  const harmonicReorderedForRef = useRef<string | null>(null);
+  const preparedStemRef = useRef<{
+    outVideoId: string;
+    inVideoId: string;
+    bundle: DecodedStemBundle;
+  } | null>(null);
+  const stemDecodeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchStemStatus(controller.signal)
+      .then((status) => {
+        if (!controller.signal.aborted) setStemServerStatus(status);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setStemServerStatus({
+            available: false,
+            device: 'unavailable',
+            reason: 'Chưa cài demucs-mlx',
+            model: 'htdemucs',
+            active_jobs: 0,
+          });
+        }
+      });
+    return () => controller.abort();
+  }, []);
+
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
@@ -625,6 +696,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     nextDeckFadeStartAtRef.current = 0;
     djTempoTickRef.current = null;
     setDjTransitionLabel(null);
+    setDjMixHud(null);
+    stemDecodeAbortRef.current?.abort();
+    stemDecodeAbortRef.current = null;
+    preparedStemRef.current = null;
+    webAudioEngine.stopActiveStemMix();
+    webAudioEngine.stopActiveRiser();
     webAudioEngine.resetDjFilters(audioRef.current);
     webAudioEngine.resetDjFilters(nextDeckRef.current);
     if (audioRef.current) audioRef.current.playbackRate = rateRef.current;
@@ -728,7 +805,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const setTransitionMode = useCallback(
     (mode: TransitionMode) => {
-      if (mode === 'automix' && !canUseAutoMixRef.current) {
+      if (mode !== 'off' && !canUseAutoMixRef.current) {
         openUpgradeModal(
           'AutoMix DJ thông minh là tính năng BinMusic Pro. Nâng cấp Pro hoặc nhập License Key để mở khóa.'
         );
@@ -739,7 +816,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       stopAndResetNextDeck();
       applyOutputGain(1);
       transitionModeRef.current = mode;
-      sponsorBlockEnabledRef.current = canUseAutoMixRef.current && (mode === 'automix' || sponsorBlockPreference);
+      sponsorBlockEnabledRef.current = canUseAutoMixRef.current && (mode !== 'off' || sponsorBlockPreference);
       setTransitionModeState(mode);
       const needsWebAudio = canUseAutoMixRef.current && mode !== 'off';
       webAudioEngine.setAutoMixEnabled(needsWebAudio);
@@ -752,8 +829,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           });
         }
       } else if (needsWebAudio && !webAudioEngine.isAttached()) {
-        // Only attach immediately if no direct non-CORS stream is currently playing;
-        // otherwise WebAudio attaches seamlessly on the next CORS-ready track load.
         const curAudio = audioRef.current;
         const hasActiveDirectNonCors =
           Boolean(curAudio?.getAttribute('src')) &&
@@ -770,6 +845,30 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     },
     [applyOutputGain, openUpgradeModal, sponsorBlockPreference, stopAndResetNextDeck]
   );
+
+  const setHarmonicOrderEnabled = useCallback((enabled: boolean) => {
+    setStoredHarmonicOrderEnabled(enabled);
+    harmonicOrderEnabledRef.current = enabled;
+    setHarmonicOrderEnabledState(enabled);
+  }, []);
+
+  const setNeuralStemEnabled = useCallback((enabled: boolean) => {
+    if (enabled && !canUseAutoMixRef.current) {
+      openUpgradeModal(
+        'Neural Stem DJ (Acapella-over-Beat) là tính năng BinMusic Pro.'
+      );
+      return;
+    }
+    setStoredNeuralStemEnabled(enabled);
+    neuralStemEnabledRef.current = enabled;
+    setNeuralStemEnabledState(enabled);
+    if (!enabled) {
+      stemDecodeAbortRef.current?.abort();
+      stemDecodeAbortRef.current = null;
+      preparedStemRef.current = null;
+      webAudioEngine.stopActiveStemMix();
+    }
+  }, [openUpgradeModal]);
 
   const setCrossfadeSeconds = useCallback((seconds: number) => {
     if (!canUseAutoMixRef.current) return;
@@ -1898,6 +1997,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return;
       }
       const detached = detachTrack(track);
+      if (detached.uid) userQueuedUidsRef.current.add(detached.uid);
       setQueue((prev) => {
         if (!prev.length) {
           const next = [detached];
@@ -2911,12 +3011,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             const sponsorStart = isSponsorProActive
               ? nextDeckSponsorTimelineRef.current?.effectiveStart ?? 0 : 0;
             const rate = rateRef.current;
-            const effectiveMode = effectiveEnd < 45 && mode === 'automix' ? 'crossfade' : mode;
-            const nearCue = Math.min(effectiveEnd, outMetadata?.cue_out || effectiveEnd) - t <= Math.max(24, (cfSec + 5) * rate);
+            const effectiveMode = effectiveEnd < 45 ? 'crossfade' : mode;
+            const nearCue = Math.min(effectiveEnd, outMetadata?.best_cue_out_sec || outMetadata?.cue_out || effectiveEnd) - t <= Math.max(24, (cfSec + 5) * rate);
             const plan = nearCue
               ? planDjTransition(outMetadata, inMetadata, effectiveEnd, sponsorStart, rate, effectiveMode, cfSec)
               : null;
-            const djPlan = plan?.kind === 'beatmatch' && t > plan.startAt + 0.8
+            const djPlan = plan?.beatmatched && t > plan.startAt + 0.8
               ? planDjTransition(outMetadata, inMetadata, effectiveEnd, sponsorStart, rate, 'crossfade', cfSec)
               : plan;
 
@@ -2944,14 +3044,21 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               preservePitch(outDeck);
               preservePitch(inDeck);
               const rateRatio = djPlan.rateRatio;
+              webAudioEngine.setDeckTrimDb(outDeck, outMetadata?.gain_trim_db);
+              webAudioEngine.setDeckTrimDb(inDeck, inMetadata?.gain_trim_db);
               webAudioEngine.prepareDjFilters(inDeck, djPlan);
               const capturedIdx = curIdx;
               const capturedQueue = curQueue;
+              const outTrackId = curIdx !== null ? curQueue[curIdx]?.videoID : '';
+              const inTrackId = upcomingTrack.videoID;
 
               const completeDeckPromotion = () => {
                 cancelFadeRaf();
                 djTempoTickRef.current = null;
                 setDjTransitionLabel(null);
+                setDjMixHud(null);
+                webAudioEngine.stopActiveStemMix();
+                webAudioEngine.stopActiveRiser();
                 webAudioEngine.resetDjFilters(inDeck);
                 const oldDeck = audioRef.current;
                 const newDeck = nextDeckRef.current;
@@ -3015,6 +3122,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   nextDeckFadeDurationRef.current = 0;
                   nextDeckFadeStartAtRef.current = 0;
                   finishHandledRef.current = false;
+                  preparedStemRef.current = null;
                   applyDeckGain('active', 1);
                   applyDeckHighPass('active', 20);
                   applyDeckGain('next', 0);
@@ -3065,7 +3173,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               };
 
               const targetStart = djPlan.incomingAt +
-                (djPlan.kind === 'beatmatch' ? Math.max(0, t - djPlan.startAt) * rateRatio : 0);
+                (djPlan.beatmatched ? Math.max(0, t - djPlan.startAt) * rateRatio : 0);
 
               try {
                 if (Math.abs(inDeck.currentTime - targetStart) > 0.045) {
@@ -3094,29 +3202,96 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 completeMixRef.current = completeDeckPromotion;
 
                 if (webAudioEngine.isAttached()) {
-                  const shiftedPlan = {
-                    ...djPlan,
-                    swapAt: djPlan.swapAt - Math.max(0, outDeck.currentTime - djPlan.startAt) / rateRef.current,
-                  };
-                  if (djPlan.bpm !== null) {
-                    const expected = djPlan.incomingAt + Math.max(0, outDeck.currentTime - djPlan.startAt) * rateRatio;
-                    if (Math.abs(expected - inDeck.currentTime) > 0.08 && Math.abs(expected - inDeck.currentTime) < 0.7) {
-                      try { inDeck.currentTime = expected; } catch { /* Keep playing if the range cannot be sought. */ }
+                  // Check Neural Stem DJ eligibility (Acapella-over-Beat + Vocal Clash Kill)
+                  const stemReady = preparedStemRef.current;
+                  const outBpmVal = outMetadata?.bpm || 0;
+                  const inBpmVal = inMetadata?.bpm || 0;
+                  const bpmCloseForStem =
+                    outBpmVal <= 0 || inBpmVal <= 0 || Math.abs(inBpmVal / outBpmVal - 1) <= 0.072;
+                  const canRunNeuralStem =
+                    neuralStemEnabledRef.current &&
+                    audioQualityRef.current !== 'saver' &&
+                    repeatRef.current !== 'one' &&
+                    effectiveEnd >= 60 &&
+                    bpmCloseForStem &&
+                    stemReady !== null &&
+                    stemReady.outVideoId === outTrackId &&
+                    stemReady.inVideoId === inTrackId;
+
+                  let activePlan = djPlan;
+                  let scheduled = false;
+
+                  if (canRunNeuralStem && stemReady) {
+                    const outOffset = Math.max(0, (outDeck.currentTime || t) - stemReady.bundle.outroStartSec);
+                    const stemStarted = webAudioEngine.startNeuralStemMix(
+                      stemReady.bundle,
+                      outDeck,
+                      inDeck,
+                      outOffset,
+                      actualFadeMs / 1000,
+                      rateRatio,
+                    );
+                    if (stemStarted) {
+                      activePlan = {
+                        ...djPlan,
+                        kind: 'neural_stem_mix',
+                        label: 'Stem DJ · Acapella → Beat',
+                      };
+                      // Mute raw Deck A & keep Deck B muted until handoff at end of stem mix
+                      applyDeckGain('active', 0.0001);
+                      applyDeckGain('next', 0.0001);
+                      try {
+                        inDeck.currentTime = stemReady.bundle.introStartSec;
+                      } catch {
+                        // ignore
+                      }
+                      scheduled = true;
                     }
                   }
-                  const scheduled = webAudioEngine.scheduleHardwareAutoMixCurve(
-                    outDeck,
-                    inDeck,
-                    actualFadeMs / 1000,
-                    true,
-                    shiftedPlan,
-                  );
+
+                  if (!scheduled) {
+                    const shiftedPlan = {
+                      ...djPlan,
+                      swapAt: djPlan.swapAt - Math.max(0, outDeck.currentTime - djPlan.startAt) / rateRef.current,
+                    };
+                    if (djPlan.beatmatched && djPlan.bpm !== null) {
+                      const expected = djPlan.incomingAt + Math.max(0, outDeck.currentTime - djPlan.startAt) * rateRatio;
+                      if (Math.abs(expected - inDeck.currentTime) > 0.08 && Math.abs(expected - inDeck.currentTime) < 0.7) {
+                        try { inDeck.currentTime = expected; } catch { /* Keep playing if the range cannot be sought. */ }
+                      }
+                    }
+                    scheduled = webAudioEngine.scheduleHardwareAutoMixCurve(
+                      outDeck,
+                      inDeck,
+                      actualFadeMs / 1000,
+                      true,
+                      shiftedPlan,
+                    );
+                  }
+
                   if (scheduled) {
-                    setDjTransitionLabel(djPlan.kind === 'crossfade' ? 'Crossfade' : djPlan.bpm === null ? 'DJ Echo' : `DJ Sync · ${Math.round(djPlan.bpm)} BPM`);
+                    const hudMeta = formatMixHudSummary(activePlan);
+                    const labelParts = [hudMeta.label, hudMeta.bpmText, hudMeta.keyTransition].filter(Boolean);
+                    setDjTransitionLabel(labelParts.join(' · '));
+                    setDjMixHud({
+                      active: true,
+                      scenario: activePlan.kind,
+                      label: hudMeta.label,
+                      bpmText: hudMeta.bpmText,
+                      keyTransition: hudMeta.keyTransition,
+                      progress: 0,
+                    });
+                    let lastHudUpdate = 0;
                     const tickTempo = () => {
-                      if (djPlan.bpm === null) return;
-                      const progress = Math.min(1, (performance.now() - nextDeckFadeStartAtRef.current) / actualFadeMs);
-                      applyDjTempo(outDeck, inDeck, djPlan, progress, rateRef.current);
+                      const nowPerf = performance.now();
+                      const progress = Math.min(1, (nowPerf - nextDeckFadeStartAtRef.current) / actualFadeMs);
+                      if (activePlan.beatmatched && activePlan.bpm !== null) {
+                        applyDjTempo(outDeck, inDeck, activePlan, progress, rateRef.current);
+                      }
+                      if (nowPerf - lastHudUpdate >= 100) {
+                        lastHudUpdate = nowPerf;
+                        setDjMixHud((prev) => (prev ? { ...prev, progress } : null));
+                      }
                     };
                     djTempoTickRef.current = tickTempo;
                     const animateTempo = () => {
@@ -3124,7 +3299,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                       tickTempo();
                       nextDeckFadeRafRef.current = window.requestAnimationFrame(animateTempo);
                     };
-                    if (djPlan.bpm !== null) nextDeckFadeRafRef.current = window.requestAnimationFrame(animateTempo);
+                    nextDeckFadeRafRef.current = window.requestAnimationFrame(animateTempo);
                     nextDeckLockScreenTimerRef.current = window.setTimeout(() => {
                       nextDeckLockScreenTimerRef.current = null;
                       completeDeckPromotion();
@@ -3136,6 +3311,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 // Equal-power fading is also available through native HTML audio volume.
                 inDeck.playbackRate = rateRef.current;
                 setDjTransitionLabel('Crossfade');
+                setDjMixHud({
+                  active: true,
+                  scenario: 'crossfade',
+                  label: 'Crossfade',
+                  bpmText: null,
+                  keyTransition: null,
+                  progress: 0,
+                });
                 const runFadeFrame = (now: number) => {
                   if (!nextDeckStartedRef.current || !nextDeckRef.current || !audioRef.current) return;
                   const elapsed = now - nextDeckFadeStartAtRef.current;
@@ -3908,35 +4091,275 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const djCurrentId = currentTrack?.videoID;
   const djNextId = currentIndex === null ? undefined : queue[currentIndex + 1]?.videoID;
+  const djNext3Key = useMemo(() => {
+    if (currentIndex === null) return '';
+    return queue
+      .slice(currentIndex + 1, currentIndex + 4)
+      .map((t) => t.videoID)
+      .filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id))
+      .join(',');
+  }, [currentIndex, queue]);
+
   useEffect(() => {
     if (transitionMode === 'off' || !canUseAutoMix) return;
     const controller = new AbortController();
     const ids = [...new Set([djCurrentId, djNextId].filter((id): id is string =>
       Boolean(id && /^[A-Za-z0-9_-]{11}$/.test(id)),
     ))];
+    if (djNext3Key) {
+      void prefetchMixProfiles(djNext3Key.split(','), audioQuality, controller.signal).catch(() => {});
+    }
     let timer: number | undefined;
     const load = async (pending: string[]) => {
       const retry: string[] = [];
       await Promise.all(pending.map(async (id) => {
         try {
-          const result = await fetchDjAnalysis(id, audioQuality, controller.signal);
+          let result = await fetchMixProfile(id, audioQuality, controller.signal);
+          if (controller.signal.aborted) return;
+          if (result.status === 'unavailable') {
+            result = await fetchDjAnalysis(id, audioQuality, controller.signal);
+          }
           if (controller.signal.aborted) return;
           if (result.status === 'pending') retry.push(id);
           if (result.status === 'ready') {
             saveDjMetadata(id, result);
+            if (id === djCurrentId && audioRef.current) {
+              webAudioEngine.setDeckTrimDb(audioRef.current, result.gain_trim_db);
+            }
           }
         } catch {
           // Keep the ordinary AutoMix transition when analysis is unavailable.
         }
       }));
-      if (retry.length && !controller.signal.aborted) timer = window.setTimeout(() => void load(retry), 5000);
+      if (retry.length && !controller.signal.aborted) timer = window.setTimeout(() => void load(retry), 4500);
     };
-    void load(ids.filter(id => !djMetadataRef.current.get(id)?.outro_start));
+    const needLoad = ids.filter((id) => {
+      const existing = djMetadataRef.current.get(id);
+      if (existing && id === djCurrentId && audioRef.current) {
+        webAudioEngine.setDeckTrimDb(audioRef.current, existing.gain_trim_db);
+      }
+      return !existing?.camelot_key && !existing?.outro_start;
+    });
+    if (needLoad.length) void load(needLoad);
     return () => {
       controller.abort();
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [audioQuality, canUseAutoMix, djCurrentId, djNextId, saveDjMetadata, transitionMode]);
+  }, [audioQuality, canUseAutoMix, djCurrentId, djNext3Key, djNextId, saveDjMetadata, transitionMode]);
+
+  // Camelot Harmonic Queue Ordering for upcoming Radio Autoplay tracks (never touches user Play Next items!)
+  useEffect(() => {
+    if (
+      !canUseAutoMix ||
+      !harmonicOrderEnabled ||
+      transitionMode !== 'automix' ||
+      !isRadioMode ||
+      isShuffle ||
+      currentIndex === null ||
+      !djCurrentId ||
+      !/^[A-Za-z0-9_-]{11}$/.test(djCurrentId)
+    ) {
+      return;
+    }
+    if (harmonicReorderedForRef.current === djCurrentId) return;
+    const startIdx = currentIndex + 1;
+    const slice = queueRef.current.slice(startIdx, startIdx + 10);
+    const radioCandidates = slice.filter(
+      (t) =>
+        /^[A-Za-z0-9_-]{11}$/.test(t.videoID) &&
+        !(t.uid && userQueuedUidsRef.current.has(t.uid)) &&
+        t.videoID !== nextDeckVideoIdRef.current
+    );
+    if (radioCandidates.length < 2) return;
+
+    const controller = new AbortController();
+    harmonicReorderedForRef.current = djCurrentId;
+    void fetchMixSuggestOrder(
+      djCurrentId,
+      radioCandidates.map((t) => t.videoID),
+      controller.signal,
+    )
+      .then((res) => {
+        if (controller.signal.aborted || !res.ordered?.length) return;
+        const orderRank = new Map(res.ordered.map((item, idx) => [item.videoID, idx]));
+        setQueue((prev) => {
+          const curI = indexRef.current;
+          if (curI === null || prev[curI]?.videoID !== djCurrentId) return prev;
+          const tailStart = curI + 1;
+          const windowTracks = prev.slice(tailStart, tailStart + 10);
+          const lockedSlots = new Map<number, Track>();
+          const movable: Track[] = [];
+          windowTracks.forEach((tr, idx) => {
+            if (
+              (tr.uid && userQueuedUidsRef.current.has(tr.uid)) ||
+              tr.videoID === nextDeckVideoIdRef.current ||
+              !orderRank.has(tr.videoID)
+            ) {
+              lockedSlots.set(idx, tr);
+            } else {
+              movable.push(tr);
+            }
+          });
+          if (movable.length < 2) return prev;
+          movable.sort((a, b) => (orderRank.get(a.videoID) ?? 99) - (orderRank.get(b.videoID) ?? 99));
+          let mPtr = 0;
+          const reorderedWindow = windowTracks.map((_, idx) =>
+            lockedSlots.has(idx) ? lockedSlots.get(idx)! : movable[mPtr++]
+          );
+          const nextQ = [
+            ...prev.slice(0, tailStart),
+            ...reorderedWindow,
+            ...prev.slice(tailStart + windowTracks.length),
+          ];
+          queueRef.current = nextQ;
+          return nextQ;
+        });
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [canUseAutoMix, currentIndex, djCurrentId, harmonicOrderEnabled, isRadioMode, isShuffle, transitionMode]);
+
+  // Neural Stem DJ: prepare (A: outro, B: intro) past 25% or <=60s remaining; decode .m4a only at <=25s remaining
+  const stemPrepareTriggered =
+    duration >= 60 && (currentTime >= duration * 0.25 || duration - currentTime <= 60);
+  const stemDecodeWindow =
+    duration >= 60 && currentTime > 0 && duration - currentTime <= 25;
+
+  useEffect(() => {
+    if (
+      !neuralStemEnabled ||
+      !stemServerStatus?.available ||
+      !canUseAutoMix ||
+      transitionMode === 'off' ||
+      audioQuality === 'saver' ||
+      repeatMode === 'one' ||
+      !stemPrepareTriggered ||
+      !djCurrentId ||
+      !djNextId ||
+      !/^[A-Za-z0-9_-]{11}$/.test(djCurrentId) ||
+      !/^[A-Za-z0-9_-]{11}$/.test(djNextId)
+    ) {
+      return;
+    }
+    const controller = new AbortController();
+    void prepareTrackStems(djCurrentId, 'outro', controller.signal).catch(() => {});
+    void prepareTrackStems(djNextId, 'intro', controller.signal).catch(() => {});
+    return () => controller.abort();
+  }, [
+    audioQuality,
+    canUseAutoMix,
+    djCurrentId,
+    djNextId,
+    neuralStemEnabled,
+    repeatMode,
+    stemPrepareTriggered,
+    stemServerStatus?.available,
+    transitionMode,
+  ]);
+
+  useEffect(() => {
+    if (
+      !neuralStemEnabled ||
+      !stemServerStatus?.available ||
+      !canUseAutoMix ||
+      transitionMode === 'off' ||
+      audioQuality === 'saver' ||
+      repeatMode === 'one' ||
+      !stemDecodeWindow ||
+      !djCurrentId ||
+      !djNextId ||
+      !/^[A-Za-z0-9_-]{11}$/.test(djCurrentId) ||
+      !/^[A-Za-z0-9_-]{11}$/.test(djNextId)
+    ) {
+      if (preparedStemRef.current && (preparedStemRef.current.outVideoId !== djCurrentId || preparedStemRef.current.inVideoId !== djNextId)) {
+        preparedStemRef.current = null;
+      }
+      return;
+    }
+    if (
+      preparedStemRef.current &&
+      preparedStemRef.current.outVideoId === djCurrentId &&
+      preparedStemRef.current.inVideoId === djNextId
+    ) {
+      return;
+    }
+
+    stemDecodeAbortRef.current?.abort();
+    const controller = new AbortController();
+    stemDecodeAbortRef.current = controller;
+
+    void (async () => {
+      try {
+        const [outMan, inMan] = await Promise.all([
+          fetchTrackStemsManifest(djCurrentId, controller.signal),
+          fetchTrackStemsManifest(djNextId, controller.signal),
+        ]);
+        if (controller.signal.aborted) return;
+        const outStem = outMan.stems?.outro;
+        const inStem = inMan.stems?.intro;
+        if (!outMan.outro_ready || !inMan.intro_ready || !outStem || !inStem) return;
+
+        const [outVoxBuf, outInstBuf, inBeatBuf, inVoxBuf, inInstBuf] = await Promise.all([
+          fetchStemArrayBuffer(outStem.vocals_url, controller.signal),
+          fetchStemArrayBuffer(outStem.inst_url, controller.signal),
+          fetchStemArrayBuffer(inStem.beat_url, controller.signal),
+          fetchStemArrayBuffer(inStem.vocals_url, controller.signal),
+          fetchStemArrayBuffer(inStem.inst_url, controller.signal),
+        ]);
+        if (controller.signal.aborted) return;
+
+        const [outroVocals, outroInst, introBeat, introVocals, introInst] = await Promise.all([
+          webAudioEngine.decodeAudioBuffer(outVoxBuf),
+          webAudioEngine.decodeAudioBuffer(outInstBuf),
+          webAudioEngine.decodeAudioBuffer(inBeatBuf),
+          webAudioEngine.decodeAudioBuffer(inVoxBuf),
+          webAudioEngine.decodeAudioBuffer(inInstBuf),
+        ]);
+        if (
+          controller.signal.aborted ||
+          !outroVocals ||
+          !outroInst ||
+          !introBeat ||
+          !introVocals ||
+          !introInst
+        ) {
+          return;
+        }
+        preparedStemRef.current = {
+          outVideoId: djCurrentId,
+          inVideoId: djNextId,
+          bundle: {
+            outroVocals,
+            outroInst,
+            introBeat,
+            introVocals,
+            introInst,
+            outroStartSec: outStem.start_sec,
+            introStartSec: inStem.start_sec,
+          },
+        };
+      } catch {
+        // Silently fall back to standard DJ AutoMix if stems aren't ready or fail decode
+      }
+    })();
+
+    return () => {
+      controller.abort();
+      if (stemDecodeAbortRef.current === controller) {
+        stemDecodeAbortRef.current = null;
+      }
+    };
+  }, [
+    audioQuality,
+    canUseAutoMix,
+    djCurrentId,
+    djNextId,
+    neuralStemEnabled,
+    repeatMode,
+    stemDecodeWindow,
+    stemServerStatus?.available,
+    transitionMode,
+  ]);
 
   const nextTrackIdToWarm = currentIndex === null ? undefined : queue[currentIndex + 1]?.videoID;
   const warmEnd = Math.min(sponsorOutroAtRef.current ?? duration,
@@ -4084,6 +4507,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audioQuality,
       transitionMode,
       djTransitionLabel,
+      djMixHud,
+      harmonicOrderEnabled,
+      neuralStemEnabled,
+      stemServerStatus,
       waveform: djCurrentId ? waveforms[djCurrentId] : undefined,
       crossfadeSeconds,
       sponsorBlockEnabled: canUseAutoMix && sponsorBlockEnabled,
@@ -4117,6 +4544,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setAudioQuality,
       toggleAudioQuality,
       setTransitionMode,
+      setHarmonicOrderEnabled,
+      setNeuralStemEnabled,
       setCrossfadeSeconds,
       setSponsorBlockEnabled,
       setSleepTimer,
@@ -4143,6 +4572,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audioQuality,
       transitionMode,
       djTransitionLabel,
+      djMixHud,
+      harmonicOrderEnabled,
+      neuralStemEnabled,
+      stemServerStatus,
       djCurrentId,
       waveforms,
       crossfadeSeconds,
@@ -4178,6 +4611,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setAudioQuality,
       toggleAudioQuality,
       setTransitionMode,
+      setHarmonicOrderEnabled,
+      setNeuralStemEnabled,
       setCrossfadeSeconds,
       setSponsorBlockEnabled,
       setSleepTimer,

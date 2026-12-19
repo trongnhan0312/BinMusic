@@ -4,7 +4,18 @@ import {
   prewarmNextTracks,
 } from '../services/api';
 import { AudioQuality, AudioQualityMode, Track } from '../types/music';
-import { DjDeck, DjTransition, prepareDjDeck, resetDjDeck, scheduleDjMix } from '../audio/DJAutoMixEngine';
+import {
+  ActiveStemHandle,
+  DecodedStemBundle,
+  DjDeck,
+  DjTransition,
+  clampTrimGain,
+  createReverbImpulseResponse,
+  prepareDjDeck,
+  resetDjDeck,
+  scheduleDjMix,
+  scheduleNeuralStemMix,
+} from '../audio/DJAutoMixEngine';
 
 export const AUDIO_QUALITY_KEY = 'binmusic_audio_quality';
 export const AUDIO_QUALITY_MODE_KEY = 'binmusic_audio_quality_mode';
@@ -344,9 +355,12 @@ function loadOutputVolume(): number {
 
 class WebAudioAutoMixEngine {
   private ctx: AudioContext | null = null;
+  private compressor: DynamicsCompressorNode | null = null;
   private analyser: AnalyserNode | null = null;
   private outputGain: GainNode | null = null;
   private outputVolume = loadOutputVolume();
+  private activeRiserStop: (() => void) | null = null;
+  private activeStemHandle: ActiveStemHandle | null = null;
   private nativeDeckGains = new WeakMap<HTMLAudioElement, number>();
   private chains = new WeakMap<HTMLAudioElement, DeckAudioChain>();
   private keepAliveOsc: OscillatorNode | null = null;
@@ -984,11 +998,19 @@ class WebAudioAutoMixEngine {
         ctx = new AudioCtxCtor();
       }
       const compressor = ctx.createDynamicsCompressor();
-      compressor.threshold.setValueAtTime(-12, ctx.currentTime);
-      compressor.knee.setValueAtTime(18, ctx.currentTime);
-      compressor.ratio.setValueAtTime(3.5, ctx.currentTime);
+      compressor.threshold.setValueAtTime(-2, ctx.currentTime);
+      compressor.knee.setValueAtTime(6, ctx.currentTime);
+      compressor.ratio.setValueAtTime(4, ctx.currentTime);
       compressor.attack.setValueAtTime(0.005, ctx.currentTime);
-      compressor.release.setValueAtTime(0.18, ctx.currentTime);
+      compressor.release.setValueAtTime(0.12, ctx.currentTime);
+
+      // Shared Algorithmic Stereo Reverb Wash Bus (2.2s JS-generated Impulse Response)
+      const reverbConvolver = ctx.createConvolver();
+      reverbConvolver.buffer = createReverbImpulseResponse(ctx, 2.2, 2.8);
+      const reverbReturn = ctx.createGain();
+      reverbReturn.gain.setValueAtTime(0.42, ctx.currentTime);
+      reverbConvolver.connect(reverbReturn);
+      reverbReturn.connect(compressor);
 
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 4096;
@@ -1006,56 +1028,87 @@ class WebAudioAutoMixEngine {
 
       const attachDeck = (deck: HTMLAudioElement, initialGain: number) => {
         const source = ctx.createMediaElementSource(deck);
+
+        // LUFS Auto-Gain Trim Node
+        const trimGain = ctx.createGain();
+        trimGain.gain.setValueAtTime(1.0, ctx.currentTime);
+
+        // 3-Band Club DJ EQ: Low 180Hz, Mid 1200Hz (Q=0.9), High 4000Hz
+        const low = ctx.createBiquadFilter();
+        low.type = 'lowshelf';
+        low.frequency.value = 180;
+        const mid = ctx.createBiquadFilter();
+        mid.type = 'peaking';
+        mid.frequency.value = 1200;
+        mid.Q.value = 0.9;
+        const high = ctx.createBiquadFilter();
+        high.type = 'highshelf';
+        high.frequency.value = 4000;
+
+        // Filter Sweep nodes (HP + LP)
         const highpass = ctx.createBiquadFilter();
         highpass.type = 'highpass';
         highpass.frequency.setValueAtTime(20, ctx.currentTime);
         highpass.Q.setValueAtTime(0.707, ctx.currentTime);
-
-        const gain = ctx.createGain();
-        gain.gain.setValueAtTime(initialGain, ctx.currentTime);
-
-        const low = ctx.createBiquadFilter();
-        low.type = 'lowshelf';
-        low.frequency.value = 150;
-        const mid = ctx.createBiquadFilter();
-        mid.type = 'peaking';
-        mid.frequency.value = 1000;
-        mid.Q.value = 0.65;
-        const high = ctx.createBiquadFilter();
-        high.type = 'highshelf';
-        high.frequency.value = 6000;
         const lowpass = ctx.createBiquadFilter();
         lowpass.type = 'lowpass';
         lowpass.frequency.value = 20000;
         lowpass.Q.value = 0.707;
-        source.connect(highpass);
-        highpass.connect(low);
+
+        // Crossfade Gain Node
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(initialGain, ctx.currentTime);
+
+        source.connect(trimGain);
+        trimGain.connect(low);
         low.connect(mid);
         mid.connect(high);
-        high.connect(lowpass);
+        high.connect(highpass);
+        highpass.connect(lowpass);
         lowpass.connect(gain);
         gain.connect(compressor);
 
+        // Parallel Send 1: Tempo-Synced Dub Echo Bus (HP 350Hz, feedback <= 0.52)
         const echoSend = ctx.createGain();
         echoSend.gain.value = 0;
         const echoWet = ctx.createGain();
         echoWet.gain.value = 0;
-        const echoDelay = ctx.createDelay(1);
+        const echoDelay = ctx.createDelay(1.0);
         const echoFilter = ctx.createBiquadFilter();
-        echoFilter.type = 'bandpass';
-        echoFilter.frequency.value = 1400;
-        echoFilter.Q.value = 0.55;
-        const feedback = ctx.createGain();
-        feedback.gain.value = 0.26;
+        echoFilter.type = 'highpass';
+        echoFilter.frequency.value = 350;
+        echoFilter.Q.value = 0.707;
+        const echoFeedback = ctx.createGain();
+        echoFeedback.gain.value = 0.42;
         gain.connect(echoSend);
         echoSend.connect(echoDelay);
         echoDelay.connect(echoFilter);
-        echoFilter.connect(feedback);
-        feedback.connect(echoDelay);
+        echoFilter.connect(echoFeedback);
+        echoFeedback.connect(echoDelay);
         echoFilter.connect(echoWet);
         echoWet.connect(compressor);
 
-        this.chains.set(deck, { source, highpass, lowpass, gain, low, mid, high, echoSend, echoWet, echoDelay });
+        // Parallel Send 2: Algorithmic Reverb Wash Bus
+        const reverbSend = ctx.createGain();
+        reverbSend.gain.value = 0;
+        gain.connect(reverbSend);
+        reverbSend.connect(reverbConvolver);
+
+        this.chains.set(deck, {
+          source,
+          trimGain,
+          highpass,
+          lowpass,
+          gain,
+          low,
+          mid,
+          high,
+          echoSend,
+          echoWet,
+          echoDelay,
+          echoFeedback,
+          reverbSend,
+        });
         if (outputGain) deck.volume = 1;
       };
 
@@ -1063,6 +1116,7 @@ class WebAudioAutoMixEngine {
       attachDeck(deckB, 0);
 
       this.ctx = ctx;
+      this.compressor = compressor;
       this.analyser = analyser;
       this.outputGain = outputGain;
       this.timeDomainBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
@@ -1289,7 +1343,153 @@ class WebAudioAutoMixEngine {
     }
   }
 
+  setDeckTrimDb(deck: HTMLAudioElement | null, gainTrimDb?: number): void {
+    const chain = deck && this.chains.get(deck);
+    if (!chain || !this.ctx) return;
+    const target = clampTrimGain(gainTrimDb);
+    const now = this.ctx.currentTime;
+    try {
+      chain.trimGain.gain.cancelScheduledValues(now);
+      chain.trimGain.gain.setTargetAtTime(target, now, 0.08);
+    } catch {
+      chain.trimGain.gain.value = target;
+    }
+  }
+
+  stopActiveRiser(): void {
+    if (this.activeRiserStop) {
+      try {
+        this.activeRiserStop();
+      } catch {
+        // ignore
+      }
+      this.activeRiserStop = null;
+    }
+  }
+
+  stopActiveStemMix(): void {
+    if (this.activeStemHandle) {
+      try {
+        this.activeStemHandle.stop();
+      } catch {
+        // ignore
+      }
+      this.activeStemHandle = null;
+    }
+  }
+
+  async decodeAudioBuffer(arrayBuffer: ArrayBuffer): Promise<AudioBuffer | null> {
+    if (!this.ctx) return null;
+    try {
+      return await this.ctx.decodeAudioData(arrayBuffer.slice(0));
+    } catch {
+      return null;
+    }
+  }
+
+  startNeuralStemMix(
+    bundle: DecodedStemBundle,
+    outDeck: HTMLAudioElement,
+    inDeck: HTMLAudioElement,
+    outOffsetSec: number,
+    durationSec: number,
+    rateRatio: number,
+  ): boolean {
+    if (!this.ctx || !this.compressor) return false;
+    this.stopActiveStemMix();
+    const outTrim = this.chains.get(outDeck)?.trimGain.gain.value ?? 1.0;
+    const inTrim = this.chains.get(inDeck)?.trimGain.gain.value ?? 1.0;
+    try {
+      void this.resumeContext();
+      this.activeStemHandle = scheduleNeuralStemMix(
+        this.ctx,
+        this.compressor,
+        bundle,
+        outTrim,
+        inTrim,
+        outOffsetSec,
+        durationSec,
+        rateRatio,
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Subtle pink/white noise bandpass riser (-22dB to -18dB) into the Master Limiter
+   * over 2-4 beats before a high-energy track drop.
+   */
+  triggerNoiseRiser(startOffsetSec: number, durationSec: number): void {
+    if (!this.ctx || !this.compressor) return;
+    this.stopActiveRiser();
+    try {
+      const ctx = this.ctx;
+      const dur = Math.max(0.8, Math.min(4.5, durationSec));
+      const length = Math.max(1, Math.floor(ctx.sampleRate * dur));
+      const buffer = ctx.createBuffer(2, length, ctx.sampleRate);
+      for (let ch = 0; ch < 2; ch++) {
+        const data = buffer.getChannelData(ch);
+        let b0 = 0;
+        let b1 = 0;
+        let b2 = 0;
+        for (let i = 0; i < length; i++) {
+          const white = Math.random() * 2 - 1;
+          b0 = 0.997 * b0 + white * 0.029;
+          b1 = 0.985 * b1 + white * 0.032;
+          b2 = 0.950 * b2 + white * 0.048;
+          data[i] = (b0 + b1 + b2 + white * 0.12) * 0.5;
+        }
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.Q.value = 1.6;
+      const g = ctx.createGain();
+
+      const t0 = ctx.currentTime + Math.max(0, startOffsetSec);
+      const tEnd = t0 + dur;
+      bp.frequency.setValueAtTime(380, t0);
+      bp.frequency.exponentialRampToValueAtTime(3400, tEnd);
+
+      // Subtle -22dB (~0.08) rising to -18dB (~0.125), then immediate clean cut
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(0.08, t0 + dur * 0.35);
+      g.gain.linearRampToValueAtTime(0.12, tEnd - 0.05);
+      g.gain.linearRampToValueAtTime(0.0001, tEnd);
+
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(this.compressor);
+      src.start(t0, 0, dur + 0.05);
+
+      let stopped = false;
+      this.activeRiserStop = () => {
+        if (stopped) return;
+        stopped = true;
+        try {
+          src.stop();
+          src.disconnect();
+          bp.disconnect();
+          g.disconnect();
+        } catch {
+          // ignore
+        }
+      };
+      src.onended = () => {
+        if (this.activeRiserStop) this.activeRiserStop();
+        this.activeRiserStop = null;
+      };
+    } catch {
+      // non-fatal
+    }
+  }
+
   resetDjFilters(deck: HTMLAudioElement | null): void {
+    this.stopActiveRiser();
+    this.stopActiveStemMix();
     const chain = deck && this.chains.get(deck);
     if (chain && this.ctx) resetDjDeck(chain, this.ctx.currentTime);
   }
@@ -1301,10 +1501,7 @@ class WebAudioAutoMixEngine {
 
   /**
    * Apple Music / Club DJ Hardware AutoMix:
-   * - 128-point Smoothstep Equal-Power curve (cos/sin) via setValueCurveAtTime (constant perceived loudness)
-   * - Dual-Deck Bass Swap: Deck A high-pass sweeps 20Hz -> 160Hz (25% -> 75%) while
-   *   Deck B opens 140Hz -> 20Hz (30% -> 65%) so low-end never clashes or clips!
-   * Runs natively on iOS C++ audio thread — 100% butter-smooth in foreground AND lock screen.
+   * - Runs natively on iOS C++ audio thread — 100% butter-smooth in foreground AND lock screen.
    */
   scheduleHardwareAutoMixCurve(
     outDeck: HTMLAudioElement,
@@ -1323,6 +1520,11 @@ class WebAudioAutoMixEngine {
       const dur = Math.max(0.6, durationSec);
       if (djPlan) {
         scheduleDjMix(outChain, inChain, djPlan, now, dur);
+        if (djPlan.useRiser) {
+          const riserDur = Math.max(1.2, Math.min(3.2, djPlan.swapAt * 0.7));
+          const riserStart = Math.max(0, djPlan.swapAt - riserDur);
+          this.triggerNoiseRiser(riserStart, riserDur);
+        }
         return true;
       }
       const POINTS = 128;
@@ -1969,10 +2171,27 @@ export function prefetchUpcomingQueueTracks(
   }
 }
 
-export type TransitionMode = 'automix' | 'off';
+export type TransitionMode =
+  | 'automix'
+  | 'eq_blend'
+  | 'echo_out'
+  | 'reverb_wash'
+  | 'crossfade'
+  | 'off';
 
 const TRANSITION_MODE_KEY = 'binmusic_transition_mode';
 const CROSSFADE_STORAGE_KEY = 'binmusic_crossfade_seconds';
+const HARMONIC_ORDER_KEY = 'binmusic_harmonic_order_enabled';
+const NEURAL_STEM_KEY = 'binmusic_neural_stem_enabled';
+
+const VALID_TRANSITION_MODES: ReadonlySet<string> = new Set([
+  'automix',
+  'eq_blend',
+  'echo_out',
+  'reverb_wash',
+  'crossfade',
+  'off',
+]);
 
 export const MIN_CROSSFADE_SECONDS = 4;
 export const MAX_CROSSFADE_SECONDS = 25;
@@ -1985,8 +2204,9 @@ export function clampCrossfadeSeconds(seconds: number): number {
 export function getStoredTransitionMode(): TransitionMode {
   try {
     const raw = localStorage.getItem(TRANSITION_MODE_KEY)?.trim().toLowerCase();
-    // Previous transition presets migrate to the automatic mode.
-    if (raw === 'off') return 'off';
+    if (raw && VALID_TRANSITION_MODES.has(raw)) {
+      return raw as TransitionMode;
+    }
   } catch {
     // ignore storage errors
   }
@@ -1998,6 +2218,43 @@ export function setStoredTransitionMode(mode: TransitionMode): void {
     localStorage.setItem(TRANSITION_MODE_KEY, mode);
   } catch {
     // ignore storage errors
+  }
+}
+
+export function getStoredHarmonicOrderEnabled(): boolean {
+  try {
+    const raw = localStorage.getItem(HARMONIC_ORDER_KEY);
+    if (raw === '0' || raw === 'false') return false;
+    if (raw === '1' || raw === 'true') return true;
+  } catch {
+    // ignore
+  }
+  return true; // Default ON in DJ Pro
+}
+
+export function setStoredHarmonicOrderEnabled(enabled: boolean): void {
+  try {
+    localStorage.setItem(HARMONIC_ORDER_KEY, enabled ? '1' : '0');
+  } catch {
+    // ignore
+  }
+}
+
+export function getStoredNeuralStemEnabled(): boolean {
+  try {
+    const raw = localStorage.getItem(NEURAL_STEM_KEY);
+    return raw === '1' || raw === 'true';
+  } catch {
+    // ignore
+  }
+  return false; // Default OFF (opt-in M4 Pro Neural Stem DJ)
+}
+
+export function setStoredNeuralStemEnabled(enabled: boolean): void {
+  try {
+    localStorage.setItem(NEURAL_STEM_KEY, enabled ? '1' : '0');
+  } catch {
+    // ignore
   }
 }
 

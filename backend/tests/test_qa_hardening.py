@@ -280,5 +280,35 @@ class TestAudioProxyHeadersAndErrors(unittest.TestCase):
             self.assertIn("detail", resp.json())
 
 
+class TestMixAnalyzerAndStems(unittest.TestCase):
+    def test_camelot_and_harmonic_suggest_order(self) -> None:
+        from backend.services import mix_analyzer as ma
+
+        score_same, ok_same = ma.camelot_compatibility("8A", "8A")
+        score_adj, ok_adj = ma.camelot_compatibility("12A", "1A")
+        score_rel, ok_rel = ma.camelot_compatibility("8A", "8B")
+        score_far, ok_far = ma.camelot_compatibility("8A", "2B")
+        self.assertTrue(ok_same and ok_adj and ok_rel)
+        self.assertFalse(ok_far)
+        self.assertGreater(score_same, score_adj)
+        self.assertGreater(score_adj, score_far)
+
+        profiles = {
+            "cur11111111": {"bpm": 124.0, "camelot_key": "8A", "energy_level": 0.7, "outro_energy": 0.7},
+            "bad22222222": {"bpm": 85.0, "camelot_key": "2B", "energy_level": 0.2, "intro_energy": 0.2},
+            "good3333333": {"bpm": 126.0, "camelot_key": "9A", "energy_level": 0.75, "intro_energy": 0.72},
+        }
+        ordered = ma.suggest_mix_order("cur11111111", ["bad22222222", "good3333333"], profiles)
+        self.assertEqual(ordered[0]["videoID"], "good3333333")
+        self.assertIn(ordered[0]["reason"], ("harmonic_match", "bpm_match"))
+
+    def test_stem_filename_whitelist_blocks_traversal(self) -> None:
+        from backend.services import stem_separator as ss
+
+        self.assertIsNone(ss.resolve_stem_file("dQw4w9WgXcQ", "../secret.txt"))
+        self.assertIsNone(ss.resolve_stem_file("dQw4w9WgXcQ", "meta.json"))
+        self.assertIsNone(ss.resolve_stem_file("dQw4w9WgXcQ", "outro_vocals.m4a/../../etc/passwd"))
+
+
 if __name__ == "__main__":
     unittest.main()

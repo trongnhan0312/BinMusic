@@ -191,6 +191,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
     audioQuality,
     transitionMode,
     djTransitionLabel,
+    djMixHud,
     waveform,
     isPlayingAd,
     currentAd,
@@ -768,7 +769,23 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
               {isPlayingAd ? 'QUẢNG CÁO' : centerPage === 1 ? 'LỜI BÀI HÁT' : 'ĐANG PHÁT'}
             </span>
             {isBuffering && <span className="fp-status-pill">Đang đệm mạng...</span>}
-            {!isBuffering && djTransitionLabel && <span className="fp-status-pill fp-dj-sync">Đang chuyển bài</span>}
+            {!isBuffering && (djMixHud?.active || djTransitionLabel) && (
+              <div className="fp-live-mix-hud" role="status" aria-live="polite">
+                <span className="fp-live-mix-text">
+                  {djMixHud
+                    ? [djMixHud.label, djMixHud.bpmText, djMixHud.keyTransition].filter(Boolean).join(' · ')
+                    : djTransitionLabel}
+                </span>
+                <span className="fp-live-mix-track" aria-hidden="true">
+                  <span
+                    className="fp-live-mix-fill"
+                    style={{
+                      transform: `scaleX(${Math.max(0.04, Math.min(1, djMixHud?.progress ?? 0.25))})`,
+                    }}
+                  />
+                </span>
+              </div>
+            )}
             {!isBuffering && sleepTimerRemaining !== null && (
               <span className="fp-status-pill">Tắt sau {formatTime(sleepTimerRemaining)}</span>
             )}
