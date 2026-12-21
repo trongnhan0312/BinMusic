@@ -9,7 +9,6 @@ import {
   Crown,
   ExternalLink,
   HardDrive,
-  Headphones,
   KeyRound,
   Loader2,
   LogOut,
@@ -67,8 +66,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     transitionMode,
     sponsorBlockEnabled,
     setSponsorBlockEnabled,
-    spatial8DEnabled,
-    setSpatial8DEnabled,
   } = usePlayer();
   const { deviceId, entitlement, isPro, canUseAutoMix, openUpgradeModal, resetToFree, applyEntitlement } = useEntitlement();
 
@@ -496,38 +493,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <span>Chuyển tiếp bài hát</span>
                 </div>
                 <AutoMixControls />
-              </div>
-
-              <div className="settings-row-divider" />
-
-              <div className="settings-modern-row">
-                <Headphones size={17} className="accent-text shrink-0" />
-                <div className="settings-modern-row-body">
-                  <div className="settings-modern-row-title">
-                    <span>Chế độ nhạc 8D</span>
-                  </div>
-                  <div className="settings-modern-row-sub">
-                    Âm thanh xoay vòm 360° quanh tai · nghe hay nhất bằng tai nghe
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-label="Chế độ nhạc 8D"
-                  aria-checked={spatial8DEnabled}
-                  className={`bin-toggle-switch ${spatial8DEnabled ? 'is-on' : ''}`}
-                  onClick={() => {
-                    const next = !spatial8DEnabled;
-                    setSpatial8DEnabled(next);
-                    onShowToast(
-                      next
-                        ? 'Đã bật chế độ nhạc 8D (âm thanh vòm 360°)'
-                        : 'Đã tắt chế độ nhạc 8D'
-                    );
-                  }}
-                >
-                  <span className="bin-toggle-knob" />
-                </button>
               </div>
 
               <div className="settings-row-divider" />

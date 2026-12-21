@@ -359,13 +359,6 @@ class WebAudioAutoMixEngine {
   private analyser: AnalyserNode | null = null;
   private outputGain: GainNode | null = null;
   private outputVolume = loadOutputVolume();
-  private spatial8DEnabled = getStoredSpatial8DEnabled();
-  private spatialPanner: StereoPannerNode | null = null;
-  private spatialDepthFilter: BiquadFilterNode | null = null;
-  private spatialReverbSend: GainNode | null = null;
-  private spatialLfoOsc: OscillatorNode | null = null;
-  private spatialPanDepth: GainNode | null = null;
-  private spatialFilterDepth: GainNode | null = null;
   private activeRiserStop: (() => void) | null = null;
   private activeStemHandle: ActiveStemHandle | null = null;
   private nativeDeckGains = new WeakMap<HTMLAudioElement, number>();
@@ -809,21 +802,6 @@ class WebAudioAutoMixEngine {
         }
       }
 
-      if (this.spatialLfoOsc) {
-        try {
-          this.spatialLfoOsc.stop();
-          this.spatialLfoOsc.disconnect();
-        } catch {
-          // ignore
-        }
-      }
-      this.spatialLfoOsc = null;
-      this.spatialPanner = null;
-      this.spatialDepthFilter = null;
-      this.spatialReverbSend = null;
-      this.spatialPanDepth = null;
-      this.spatialFilterDepth = null;
-      this.compressor = null;
       const oldCtx = this.ctx;
       this.ctx = null;
       this.analyser = null;
@@ -1034,53 +1012,6 @@ class WebAudioAutoMixEngine {
       reverbConvolver.connect(reverbReturn);
       reverbReturn.connect(compressor);
 
-      // 8D Spatial Audio Bus: 360-degree LFO panning + head-shadow depth lowpass + subtle room air
-      const spatialBus = ctx.createGain();
-      spatialBus.gain.setValueAtTime(1.0, ctx.currentTime);
-      const spatialDepthFilter = ctx.createBiquadFilter();
-      spatialDepthFilter.type = 'lowpass';
-      spatialDepthFilter.frequency.setValueAtTime(this.spatial8DEnabled ? 12800 : 20000, ctx.currentTime);
-      spatialDepthFilter.Q.setValueAtTime(0.6, ctx.currentTime);
-
-      const spatialReverbSend = ctx.createGain();
-      spatialReverbSend.gain.setValueAtTime(this.spatial8DEnabled ? 0.24 : 0, ctx.currentTime);
-
-      let spatialPanner: StereoPannerNode | null = null;
-      let spatialLfoOsc: OscillatorNode | null = null;
-      let spatialPanDepth: GainNode | null = null;
-      let spatialFilterDepth: GainNode | null = null;
-
-      spatialBus.connect(spatialDepthFilter);
-      if (typeof ctx.createStereoPanner === 'function') {
-        spatialPanner = ctx.createStereoPanner();
-        spatialPanner.pan.setValueAtTime(0, ctx.currentTime);
-        spatialDepthFilter.connect(spatialPanner);
-        spatialPanner.connect(compressor);
-        spatialPanner.connect(spatialReverbSend);
-        spatialReverbSend.connect(reverbConvolver);
-
-        // 0.125 Hz sine LFO = 1 silky 360-degree orbit every 8 seconds (runs on C++ audio thread)
-        spatialLfoOsc = ctx.createOscillator();
-        spatialLfoOsc.type = 'sine';
-        spatialLfoOsc.frequency.setValueAtTime(0.125, ctx.currentTime);
-
-        spatialPanDepth = ctx.createGain();
-        spatialPanDepth.gain.setValueAtTime(this.spatial8DEnabled ? 0.86 : 0, ctx.currentTime);
-        spatialLfoOsc.connect(spatialPanDepth);
-        spatialPanDepth.connect(spatialPanner.pan);
-
-        spatialFilterDepth = ctx.createGain();
-        spatialFilterDepth.gain.setValueAtTime(this.spatial8DEnabled ? 4200 : 0, ctx.currentTime);
-        spatialLfoOsc.connect(spatialFilterDepth);
-        spatialFilterDepth.connect(spatialDepthFilter.frequency);
-
-        spatialLfoOsc.start();
-      } else {
-        spatialDepthFilter.connect(compressor);
-        spatialDepthFilter.connect(spatialReverbSend);
-        spatialReverbSend.connect(reverbConvolver);
-      }
-
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 4096;
       analyser.smoothingTimeConstant = 0.68;
@@ -1135,7 +1066,7 @@ class WebAudioAutoMixEngine {
         high.connect(highpass);
         highpass.connect(lowpass);
         lowpass.connect(gain);
-        gain.connect(spatialBus);
+        gain.connect(compressor);
 
         // Parallel Send 1: Tempo-Synced Dub Echo Bus (HP 350Hz, feedback <= 0.52)
         const echoSend = ctx.createGain();
@@ -1188,12 +1119,6 @@ class WebAudioAutoMixEngine {
       this.compressor = compressor;
       this.analyser = analyser;
       this.outputGain = outputGain;
-      this.spatialPanner = spatialPanner;
-      this.spatialDepthFilter = spatialDepthFilter;
-      this.spatialReverbSend = spatialReverbSend;
-      this.spatialLfoOsc = spatialLfoOsc;
-      this.spatialPanDepth = spatialPanDepth;
-      this.spatialFilterDepth = spatialFilterDepth;
       this.timeDomainBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
       this.attached = true;
 
@@ -1415,37 +1340,6 @@ class WebAudioAutoMixEngine {
       chain.highpass.frequency.setValueAtTime(safeHz, now);
     } catch {
       // ignore
-    }
-  }
-
-  setSpatial8DEnabled(enabled: boolean): void {
-    this.spatial8DEnabled = enabled;
-    if (!this.ctx) return;
-    const now = this.ctx.currentTime;
-    const tau = 0.08;
-    try {
-      if (this.spatialPanDepth) {
-        this.spatialPanDepth.gain.cancelScheduledValues(now);
-        this.spatialPanDepth.gain.setTargetAtTime(enabled ? 0.86 : 0, now, tau);
-      }
-      if (this.spatialPanner && !enabled) {
-        this.spatialPanner.pan.cancelScheduledValues(now);
-        this.spatialPanner.pan.setTargetAtTime(0, now, tau);
-      }
-      if (this.spatialFilterDepth) {
-        this.spatialFilterDepth.gain.cancelScheduledValues(now);
-        this.spatialFilterDepth.gain.setTargetAtTime(enabled ? 4200 : 0, now, tau);
-      }
-      if (this.spatialDepthFilter) {
-        this.spatialDepthFilter.frequency.cancelScheduledValues(now);
-        this.spatialDepthFilter.frequency.setTargetAtTime(enabled ? 12800 : 20000, now, tau);
-      }
-      if (this.spatialReverbSend) {
-        this.spatialReverbSend.gain.cancelScheduledValues(now);
-        this.spatialReverbSend.gain.setTargetAtTime(enabled ? 0.24 : 0, now, tau);
-      }
-    } catch {
-      // ignore audio param transition errors
     }
   }
 
@@ -2328,25 +2222,6 @@ export function getStoredNeuralStemEnabled(): boolean {
 
 export function setStoredNeuralStemEnabled(_enabled: boolean): void {
   // Always enabled automatically when AutoMix (DJ Pro) is on and M4 Pro stems are ready.
-}
-
-const SPATIAL_8D_STORAGE_KEY = 'binmusic_spatial_8d_enabled';
-
-export function getStoredSpatial8DEnabled(): boolean {
-  try {
-    const raw = localStorage.getItem(SPATIAL_8D_STORAGE_KEY);
-    return raw === '1' || raw === 'true';
-  } catch {
-    return false;
-  }
-}
-
-export function setStoredSpatial8DEnabled(enabled: boolean): void {
-  try {
-    localStorage.setItem(SPATIAL_8D_STORAGE_KEY, enabled ? '1' : '0');
-  } catch {
-    // ignore storage errors
-  }
 }
 
 export function getStoredCrossfadeSeconds(): number {
