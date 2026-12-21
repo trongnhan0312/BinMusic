@@ -1712,6 +1712,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           skip: pendingMediaSkipRef.current ?? (retryQuality ? playbackLoadTimingRef.current?.skip ?? null : null),
         };
         pendingMediaSkipRef.current = null;
+        if (audio.getAttribute('src') && audio.getAttribute('src') !== src) {
+          try {
+            audio.pause();
+          } catch {
+            // ignore
+          }
+        }
         audio.src = src;
         audio.playbackRate = rateRef.current;
         // Some background WebKit loads emit neither "waiting" nor "error".
@@ -1763,7 +1770,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           })
           .catch((err) => {
             if (playRequestIdRef.current !== reqId) return;
-            if (err?.name === 'AbortError' && !shouldPlayRef.current) return;
+            if (err?.name === 'AbortError') return;
             isSwitchingTrackRef.current = false;
             webAudioEngine.setSwitchingTrack(false);
             // iOS Safari autoplay policy rejection -> immediately release loading spinner and wait for user tap
@@ -1883,13 +1890,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const nowTap = performance.now();
       const isRapidForegroundSkip =
-        userSkipped && !fromMediaSession && !document.hidden && nowTap - lastSkipTapAtRef.current < 450;
+        userSkipped &&
+        !iosVolumeLockedRef.current &&
+        !fromMediaSession &&
+        !document.hidden &&
+        nowTap - lastSkipTapAtRef.current < 450;
       if (userSkipped) {
         lastSkipTapAtRef.current = nowTap;
       }
       const voiceCooldownMs = getVoiceCooldownRemainingMs();
       const effectiveDelayMs =
-        fromMediaSession || document.hidden
+        fromMediaSession || document.hidden || (iosVolumeLockedRef.current && userSkipped)
           ? 0
           : isRapidForegroundSkip
             ? Math.max(SKIP_DEBOUNCE_MS, debounceMs, voiceCooldownMs)
@@ -2402,10 +2413,37 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       savedTimeRef.current = clamped;
       setCurrentTime(clamped);
       if (audio) {
-        try {
-          audio.currentTime = clamped;
-        } catch {
+        const hasSeekable = audio.readyState >= 1 && audio.seekable && audio.seekable.length > 0;
+        if (!hasSeekable) {
           pendingSeekRef.current = clamped;
+          if (shouldPlayRef.current) {
+            armLoadWatchdog(audio, playRequestIdRef.current, 10_000);
+          }
+        } else {
+          pendingSeekRef.current = null;
+          let targetSeek = clamped;
+          try {
+            const seekableEnd = audio.seekable.end(audio.seekable.length - 1);
+            if (Number.isFinite(seekableEnd) && seekableEnd > 1 && targetSeek > seekableEnd - 0.25) {
+              targetSeek = Math.max(0, seekableEnd - 0.25);
+            }
+          } catch {
+            // ignore seekable read errors
+          }
+          try {
+            audio.currentTime = targetSeek;
+          } catch {
+            pendingSeekRef.current = targetSeek;
+          }
+        }
+        if (shouldPlayRef.current) {
+          void webAudioEngine.resumeContext({ force: true });
+          if (!isCrossfadingRef.current) {
+            webAudioEngine.enforceStandardDeckGains(audio);
+          }
+          if (audio.paused && audio.getAttribute('src')) {
+            void audio.play().catch(() => {});
+          }
         }
       }
       syncMediaSessionPosition(
@@ -3872,6 +3910,65 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     audio.addEventListener('canplay', onCanPlay);
     audio.addEventListener('ended', onEnded);
     audio.addEventListener('error', onError);
+    let seekVerifyTimer: number | null = null;
+    const clearSeekVerifyTimer = () => {
+      if (seekVerifyTimer !== null) {
+        window.clearTimeout(seekVerifyTimer);
+        seekVerifyTimer = null;
+      }
+    };
+
+    const onSeeking = () => {
+      if (audioRef.current !== audio) return;
+      clearSeekVerifyTimer();
+      if (!hasSufficientBufferedAhead()) {
+        isBufferingRef.current = true;
+        setIsBuffering(true);
+        if (shouldPlayRef.current) {
+          armLoadWatchdog(audio, playRequestIdRef.current, 8_000);
+        }
+      }
+    };
+
+    const onSeeked = () => {
+      if (audioRef.current !== audio) return;
+      clearSeekVerifyTimer();
+      if (audio.readyState >= 3) {
+        clearStallAndRetryTimers();
+        isBufferingRef.current = false;
+        setIsBuffering(false);
+        setIsLoading(false);
+      }
+      if (!shouldPlayRef.current) return;
+      void webAudioEngine.resumeContext({ force: true });
+      if (!isCrossfadingRef.current) {
+        webAudioEngine.enforceStandardDeckGains(audio);
+      }
+      if (audio.paused && audio.getAttribute('src')) {
+        void audio.play().catch(() => {});
+      }
+      // iOS Safari WebKit guard: after seeking to an unbuffered mid/end range, timeline can
+      // advance silently if CoreAudio detached or AudioContext suspended; self-heal after 350ms.
+      seekVerifyTimer = window.setTimeout(() => {
+        seekVerifyTimer = null;
+        if (audioRef.current !== audio || !shouldPlayRef.current) return;
+        const ctx = webAudioEngine.getContext();
+        if (ctx && (ctx.state as string) !== 'running') {
+          void webAudioEngine.resumeContext({ force: true });
+        }
+        if (!isCrossfadingRef.current) {
+          webAudioEngine.enforceStandardDeckGains(audio);
+        }
+        if (audio.readyState < 2) {
+          scheduleNetworkRetry();
+        } else if (audio.paused && audio.getAttribute('src')) {
+          void audio.play().catch(() => {});
+        }
+      }, 350);
+    };
+
+    audio.addEventListener('seeking', onSeeking);
+    audio.addEventListener('seeked', onSeeked);
     audio.addEventListener('abort', onAbort);
 
     if (deckARef.current && deckBRef.current) {
@@ -3977,6 +4074,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audio.removeEventListener('canplay', onCanPlay);
       audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('error', onError);
+      clearSeekVerifyTimer();
+      audio.removeEventListener('seeking', onSeeking);
+      audio.removeEventListener('seeked', onSeeked);
       audio.removeEventListener('abort', onAbort);
 
       window.removeEventListener('online', handleNetworkRecovered);
@@ -4099,7 +4199,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, [currentIndex, queue]);
 
   useEffect(() => {
-    if (transitionMode === 'off' || !canUseAutoMix) return;
+    if (!readyToPrepare || transitionMode === 'off' || !canUseAutoMix) return;
     const controller = new AbortController();
     const ids = [...new Set([djCurrentId, djNextId].filter((id): id is string =>
       Boolean(id && /^[A-Za-z0-9_-]{11}$/.test(id)),
@@ -4143,7 +4243,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       controller.abort();
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [audioQuality, canUseAutoMix, djCurrentId, djNext3Key, djNextId, saveDjMetadata, transitionMode]);
+  }, [audioQuality, canUseAutoMix, djCurrentId, djNext3Key, djNextId, readyToPrepare, saveDjMetadata, transitionMode]);
 
   // Camelot Harmonic Queue Ordering for upcoming Radio Autoplay tracks (never touches user Play Next items!)
   useEffect(() => {

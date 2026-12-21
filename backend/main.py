@@ -2326,14 +2326,16 @@ async def stream_audio(
         await _close_audio_cdn(upstream)
         return Response(status_code=status, headers=response_headers)
 
-    # Safari/WebKit AVFoundation probes <audio> with tiny Range requests (e.g. bytes=0-1)
-    # and rejects chunked 206 responses without Content-Length with MEDIA_ERR_SRC_NOT_SUPPORTED.
-    if status == 206 and has_range and req_end is not None and 0 <= (req_end - req_start) < 1024:
+    # Safari/WebKit AVFoundation probes <audio> with tiny Range requests (bytes=0-1) AND seeks
+    # mid/end-track using bounded Range chunks (typically 64KB-512KB). Returning an exact in-memory
+    # Response with true Content-Length prevents iOS silent-timeline stalls while keeping open-ended
+    # StreamingResponse free of copied upstream Content-Length headers.
+    if status == 206 and has_range and req_end is not None and 0 <= (req_end - req_start) < (512 * 1024):
         probe_buf = bytearray()
         want = (req_end - req_start) + 1
         offset = skip
         try:
-            async for chunk in upstream.aiter_bytes(chunk_size=4096):
+            async for chunk in upstream.aiter_bytes(chunk_size=64 * 1024):
                 if offset >= len(chunk):
                     offset -= len(chunk)
                     continue
@@ -2348,6 +2350,9 @@ async def stream_audio(
         finally:
             await _close_audio_cdn(upstream)
         probe_bytes = bytes(probe_buf)
+        if probe_bytes and learned_total and len(probe_bytes) < want:
+            actual_end = req_start + len(probe_bytes) - 1
+            response_headers["Content-Range"] = f"bytes {req_start}-{actual_end}/{learned_total}"
         response_headers["Content-Length"] = str(len(probe_bytes))
         return Response(
             content=probe_bytes,
