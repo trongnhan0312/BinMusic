@@ -906,9 +906,24 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
                         style={{ '--mix-dur': `${mixDurSec.toFixed(2)}s` } as React.CSSProperties}
                       >
                         <div className="fp-automix-card is-outgoing">
+                          <div className="vinyl-disc-slot fp-automix-vinyl-tuck" aria-hidden="true">
+                            <div className="vinyl-disc" style={{ animationPlayState: 'running' }}>
+                              <div className="vinyl-sheen" />
+                              <div className="vinyl-label">
+                                <img
+                                  src={activeSmallCoverUrl}
+                                  alt=""
+                                  className="vinyl-label-img"
+                                  decoding="async"
+                                />
+                                <div className="vinyl-spindle" />
+                              </div>
+                            </div>
+                          </div>
                           <img
                             src={activeCoverUrl}
                             alt={activeTitle}
+                            className="fp-automix-card-img"
                             decoding="async"
                             onError={(e) => {
                               if (e.currentTarget.src !== thumbFallbackUrl) {
@@ -944,6 +959,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
                           <img
                             src={incomingCoverUrl}
                             alt={incomingMixTrack.title}
+                            className="fp-automix-card-img"
                             decoding="async"
                             onError={(e) => {
                               if (e.currentTarget.src !== incomingFallbackUrl) {
