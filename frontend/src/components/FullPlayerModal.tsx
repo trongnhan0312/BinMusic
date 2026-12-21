@@ -797,19 +797,19 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
             </span>
             {isBuffering && <span className="fp-status-pill">Đang đệm mạng...</span>}
             {!isBuffering && (djMixHud?.active || djTransitionLabel) && (
-              <div className="fp-live-mix-hud" role="status" aria-live="polite">
+              <div
+                className="fp-live-mix-hud"
+                role="status"
+                aria-live="polite"
+                style={{ '--mix-dur': `${Math.max(1.2, djMixHud?.durationSec ?? 6).toFixed(2)}s` } as React.CSSProperties}
+              >
                 <span className="fp-live-mix-text">
                   {djMixHud
                     ? [djMixHud.label, djMixHud.bpmText, djMixHud.keyTransition].filter(Boolean).join(' · ')
                     : djTransitionLabel}
                 </span>
                 <span className="fp-live-mix-track" aria-hidden="true">
-                  <span
-                    className="fp-live-mix-fill"
-                    style={{
-                      transform: `scaleX(${Math.max(0.04, Math.min(1, djMixHud?.progress ?? 0.25))})`,
-                    }}
-                  />
+                  <span key={`${currentTrack.videoID}-${djMixHud?.durationSec ?? 6}`} className="fp-live-mix-fill" />
                 </span>
               </div>
             )}
@@ -871,7 +871,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
                     !isPlayingAd && transitionMode !== 'off' && djMixHud?.active && incomingMixTrack
                   );
                   if (isAutoMixVisual && incomingMixTrack) {
-                    const p = Math.max(0, Math.min(1, djMixHud?.progress ?? 0));
+                    const mixDurSec = Math.max(1.2, djMixHud?.durationSec ?? 6);
                     const incomingCoverUrl = getThumbnailFallback(
                       incomingMixTrack.videoID,
                       incomingMixTrack.thumbnailURL,
@@ -883,14 +883,13 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
                       'medium'
                     );
                     return (
-                      <div className="fp-automix-stage" aria-label="Hiệu ứng chuyển bài AutoMix">
-                        <div
-                          className="fp-automix-card is-outgoing"
-                          style={{
-                            transform: `translate3d(${(-4 * p).toFixed(1)}px, ${(4 * p).toFixed(1)}px, 0) rotate(${(-4.2 - 1.2 * p).toFixed(2)}deg) scale(${(1 - 0.08 * p).toFixed(3)})`,
-                            opacity: Number((1 - 0.38 * p).toFixed(3)),
-                          }}
-                        >
+                      <div
+                        key={`${currentTrack.videoID}->${incomingMixTrack.videoID}`}
+                        className="fp-automix-stage"
+                        aria-label="Hiệu ứng chuyển bài AutoMix"
+                        style={{ '--mix-dur': `${mixDurSec.toFixed(2)}s` } as React.CSSProperties}
+                      >
+                        <div className="fp-automix-card is-outgoing">
                           <img
                             src={activeCoverUrl}
                             alt={activeTitle}
@@ -911,8 +910,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
                               style={{
                                 left: `${pt.left}%`,
                                 top: `${pt.top}%`,
-                                width: `${pt.size}px`,
-                                height: `${pt.size}px`,
+                                width: `${pt.size * 2.2}px`,
+                                height: `${pt.size * 2.2}px`,
                                 '--p-dur': `${pt.dur}s`,
                                 '--p-delay': `${pt.delay}s`,
                                 '--p-y0': `${pt.y0}px`,
@@ -925,13 +924,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
                           ))}
                         </div>
 
-                        <div
-                          className="fp-automix-card is-incoming"
-                          style={{
-                            transform: `translate3d(${(4 * (1 - p)).toFixed(1)}px, ${(4 * (1 - p)).toFixed(1)}px, 0) rotate(${(3.8 - 1.2 * p).toFixed(2)}deg) scale(${(0.92 + 0.1 * p).toFixed(3)})`,
-                            opacity: Number((0.78 + 0.22 * p).toFixed(3)),
-                          }}
-                        >
+                        <div className="fp-automix-card is-incoming">
                           <img
                             src={incomingCoverUrl}
                             alt={incomingMixTrack.title}

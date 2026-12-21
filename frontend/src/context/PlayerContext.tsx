@@ -3281,18 +3281,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                       bpmText: hudMeta.bpmText,
                       keyTransition: hudMeta.keyTransition,
                       progress: 0,
+                      durationSec: actualFadeMs / 1000,
                     });
-                    let lastHudUpdate = 0;
                     const tickTempo = () => {
-                      const nowPerf = performance.now();
-                      const progress = Math.min(1, (nowPerf - nextDeckFadeStartAtRef.current) / actualFadeMs);
-                      if (activePlan.beatmatched && activePlan.bpm !== null) {
-                        applyDjTempo(outDeck, inDeck, activePlan, progress, rateRef.current);
-                      }
-                      if (nowPerf - lastHudUpdate >= 100) {
-                        lastHudUpdate = nowPerf;
-                        setDjMixHud((prev) => (prev ? { ...prev, progress } : null));
-                      }
+                      if (!activePlan.beatmatched || activePlan.bpm === null) return;
+                      const progress = Math.min(1, (performance.now() - nextDeckFadeStartAtRef.current) / actualFadeMs);
+                      applyDjTempo(outDeck, inDeck, activePlan, progress, rateRef.current);
                     };
                     djTempoTickRef.current = tickTempo;
                     const animateTempo = () => {
@@ -3300,7 +3294,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                       tickTempo();
                       nextDeckFadeRafRef.current = window.requestAnimationFrame(animateTempo);
                     };
-                    nextDeckFadeRafRef.current = window.requestAnimationFrame(animateTempo);
+                    if (activePlan.beatmatched && activePlan.bpm !== null) {
+                      nextDeckFadeRafRef.current = window.requestAnimationFrame(animateTempo);
+                    }
                     nextDeckLockScreenTimerRef.current = window.setTimeout(() => {
                       nextDeckLockScreenTimerRef.current = null;
                       completeDeckPromotion();
@@ -3319,6 +3315,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   bpmText: null,
                   keyTransition: null,
                   progress: 0,
+                  durationSec: actualFadeMs / 1000,
                 });
                 const runFadeFrame = (now: number) => {
                   if (!nextDeckStartedRef.current || !nextDeckRef.current || !audioRef.current) return;

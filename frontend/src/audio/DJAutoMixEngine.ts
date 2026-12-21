@@ -70,6 +70,7 @@ export interface DjMixHudState {
   bpmText: string | null;
   keyTransition: string | null;
   progress: number; // 0..1
+  durationSec?: number;
 }
 
 export interface DjDeck {

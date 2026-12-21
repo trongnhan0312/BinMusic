@@ -421,6 +421,11 @@ html, body, #root { background: var(--bg); }
   background: linear-gradient(90deg, #34e2a5, #89ffd4);
   transform-origin: left center;
   will-change: transform;
+  animation: fpMixBarFill var(--mix-dur, 6s) linear forwards;
+}
+@keyframes fpMixBarFill {
+  from { transform: scaleX(0.03); }
+  to { transform: scaleX(1); }
 }
 .dj-mode-grid {
   display: grid;
@@ -492,7 +497,7 @@ html, body, #root { background: var(--bg); }
   color: rgb(255 255 255 / 0.78);
 }
 
-/* AutoMix Dual-Artwork Glowing Particle Bridge (Passing the aux style) */
+/* AutoMix Dual-Artwork Glowing Particle Bridge (60/120fps GPU Compositor) */
 .fp-automix-stage {
   position: relative;
   z-index: 2;
@@ -502,11 +507,7 @@ html, body, #root { background: var(--bg); }
   align-items: center;
   justify-content: space-between;
   padding: 0 4px;
-  animation: fpAutoMixStageIn 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-@keyframes fpAutoMixStageIn {
-  from { opacity: 0; transform: scale(0.95); }
-  to { opacity: 1; transform: scale(1); }
+  contain: layout style;
 }
 .fp-automix-card {
   position: relative;
@@ -515,9 +516,9 @@ html, body, #root { background: var(--bg); }
   aspect-ratio: 1 / 1;
   border-radius: 16px;
   overflow: hidden;
-  box-shadow: 0 18px 40px rgb(0 0 0 / 0.58), 0 0 0 1px rgb(255 255 255 / 0.14);
-  transition: transform 240ms ease-out, opacity 240ms ease-out, box-shadow 240ms ease-out;
+  box-shadow: 0 18px 40px rgb(0 0 0 / 0.54), 0 0 0 1px rgb(255 255 255 / 0.14);
   will-change: transform, opacity;
+  backface-visibility: hidden;
   flex-shrink: 0;
 }
 .fp-automix-card img {
@@ -528,10 +529,48 @@ html, body, #root { background: var(--bg); }
 }
 .fp-automix-card.is-outgoing {
   transform-origin: center center;
+  animation: fpAutoMixOutgoing var(--mix-dur, 6s) cubic-bezier(0.25, 0.85, 0.35, 1) forwards;
 }
 .fp-automix-card.is-incoming {
   transform-origin: center center;
-  box-shadow: 0 20px 44px rgb(0 0 0 / 0.62), 0 0 0 1px rgb(160 255 220 / 0.24);
+  box-shadow: 0 20px 44px rgb(0 0 0 / 0.58), 0 0 0 1px rgb(160 255 220 / 0.24);
+  animation: fpAutoMixIncoming var(--mix-dur, 6s) cubic-bezier(0.25, 0.85, 0.35, 1) forwards;
+}
+@keyframes fpAutoMixOutgoing {
+  0% {
+    opacity: 1;
+    transform: translate3d(58%, 0, 0) scale(1.38) rotate(0deg);
+  }
+  16% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1) rotate(-4.2deg);
+  }
+  78% {
+    opacity: 0.72;
+    transform: translate3d(-6px, 4px, 0) scale(0.93) rotate(-5.4deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-26px, 10px, 0) scale(0.84) rotate(-7deg);
+  }
+}
+@keyframes fpAutoMixIncoming {
+  0% {
+    opacity: 0;
+    transform: translate3d(28px, 10px, 0) scale(0.82) rotate(6.5deg);
+  }
+  18% {
+    opacity: 0.9;
+    transform: translate3d(2px, 2px, 0) scale(0.96) rotate(3.8deg);
+  }
+  80% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1.02) rotate(2.4deg);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(-58%, 0, 0) scale(1.38) rotate(0deg);
+  }
 }
 .fp-automix-particles {
   position: absolute;
@@ -542,39 +581,63 @@ html, body, #root { background: var(--bg); }
   z-index: 3;
   pointer-events: none;
   overflow: visible;
+  animation: fpAutoMixParticlesEnvelope var(--mix-dur, 6s) ease-in-out forwards;
+}
+@keyframes fpAutoMixParticlesEnvelope {
+  0% { opacity: 0; }
+  14% { opacity: 1; }
+  82% { opacity: 1; }
+  100% { opacity: 0; }
 }
 .fp-automix-dot {
   position: absolute;
   border-radius: 999px;
-  background: radial-gradient(circle, #ffffff 0%, rgb(255 255 255 / 0.82) 34%, rgb(210 245 255 / 0.22) 62%, transparent 76%);
-  box-shadow: 0 0 10px 2px rgb(255 255 255 / 0.42), 0 0 20px 4px rgb(180 235 255 / 0.18);
+  /* Pure radial-gradient halo (no box-shadow) for locked 60/120fps on iOS ProMotion */
+  background: radial-gradient(
+    circle,
+    #ffffff 0%,
+    rgb(255 255 255 / 0.92) 18%,
+    rgb(215 245 255 / 0.36) 44%,
+    rgb(180 235 255 / 0.08) 64%,
+    transparent 76%
+  );
   will-change: transform, opacity;
-  animation: fpAuxParticleDrift var(--p-dur, 2.4s) ease-in-out var(--p-delay, 0s) infinite;
+  backface-visibility: hidden;
+  animation: fpAuxParticleDrift var(--p-dur, 2.4s) cubic-bezier(0.42, 0, 0.58, 1) var(--p-delay, 0s) infinite;
 }
 @keyframes fpAuxParticleDrift {
   0% {
     opacity: 0;
-    transform: translate3d(-14px, var(--p-y0, 0px), 0) scale(0.55);
+    transform: translate3d(-18px, var(--p-y0, 0px), 0) scale(0.5);
   }
-  25% {
+  28% {
     opacity: var(--p-alpha, 0.92);
-    transform: translate3d(-2px, var(--p-y1, -4px), 0) scale(1.08);
+    transform: translate3d(-2px, var(--p-y1, -4px), 0) scale(1.06);
   }
-  70% {
+  72% {
     opacity: var(--p-alpha, 0.85);
-    transform: translate3d(14px, var(--p-y2, 3px), 0) scale(0.95);
+    transform: translate3d(14px, var(--p-y2, 3px), 0) scale(0.94);
   }
   100% {
     opacity: 0;
-    transform: translate3d(26px, var(--p-y3, -2px), 0) scale(0.5);
+    transform: translate3d(28px, var(--p-y3, -2px), 0) scale(0.48);
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .fp-automix-stage {
+  .fp-automix-card.is-outgoing,
+  .fp-automix-card.is-incoming,
+  .fp-automix-particles,
+  .fp-automix-dot,
+  .fp-live-mix-fill {
     animation: none;
   }
+  .fp-automix-card.is-outgoing {
+    transform: rotate(-4deg);
+  }
+  .fp-automix-card.is-incoming {
+    transform: rotate(3.5deg);
+  }
   .fp-automix-dot {
-    animation: none;
     opacity: 0.72;
   }
 }
