@@ -246,6 +246,27 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
   const { isPro, openUpgradeModal } = useEntitlement();
 
   const [centerPage, setCenterPage] = useState<0 | 1>(0);
+  const [postMixReveal, setPostMixReveal] = useState(false);
+  const wasAutoMixVisualRef = useRef(false);
+  const incomingMixTrack =
+    currentIndex !== null && queue[currentIndex + 1] ? queue[currentIndex + 1] : null;
+  const isAutoMixVisual = Boolean(
+    !isPlayingAd && transitionMode !== 'off' && djMixHud?.active && incomingMixTrack
+  );
+
+  useEffect(() => {
+    let timer: number | undefined;
+    if (wasAutoMixVisualRef.current && !isAutoMixVisual) {
+      setPostMixReveal(true);
+      timer = window.setTimeout(() => setPostMixReveal(false), 850);
+    } else if (isAutoMixVisual) {
+      setPostMixReveal(false);
+    }
+    wasAutoMixVisualRef.current = isAutoMixVisual;
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [isAutoMixVisual]);
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const [showDjMenu, setShowDjMenu] = useState(false);
   const [showSleepMenu, setShowSleepMenu] = useState(false);
@@ -865,11 +886,6 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
                   aria-hidden="true"
                 />
                 {(() => {
-                  const incomingMixTrack =
-                    currentIndex !== null && queue[currentIndex + 1] ? queue[currentIndex + 1] : null;
-                  const isAutoMixVisual = Boolean(
-                    !isPlayingAd && transitionMode !== 'off' && djMixHud?.active && incomingMixTrack
-                  );
                   if (isAutoMixVisual && incomingMixTrack) {
                     const mixDurSec = Math.max(1.2, djMixHud?.durationSec ?? 6);
                     const incomingCoverUrl = getThumbnailFallback(
@@ -942,7 +958,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
                   return (
                     <div
                       ref={vinylWrapperRef}
-                      className={`vinyl-artwork-wrapper ${isPlaying && !isBuffering && !isLoading ? 'is-playing' : ''}`}
+                      className={`vinyl-artwork-wrapper ${isPlaying && !isBuffering && !isLoading ? 'is-playing' : ''} ${postMixReveal ? 'is-post-mix-reveal' : ''}`}
                     >
                       <div className="vinyl-cover-box">
                         <div className="vinyl-disc-slot" aria-hidden="true">
