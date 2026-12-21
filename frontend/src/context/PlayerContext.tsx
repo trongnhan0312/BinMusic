@@ -74,6 +74,7 @@ import {
   getStoredRecentPlayedIds,
   getStoredSkipsSinceLastAd,
   getStoredSongsSinceLastAd,
+  getStoredSpatial8DEnabled,
   getStoredSponsorBlockEnabled,
   getStoredTransitionMode,
   getVoiceCooldownRemainingMs,
@@ -94,6 +95,7 @@ import {
   setStoredNeuralStemEnabled,
   setStoredSkipsSinceLastAd,
   setStoredSongsSinceLastAd,
+  setStoredSpatial8DEnabled,
   setStoredSponsorBlockEnabled,
   setStoredTransitionMode,
   shouldUseFastStartSaverQuality,
@@ -163,6 +165,7 @@ interface PlayerContextValue {
   djMixHud: DjMixHudState | null;
   harmonicOrderEnabled: boolean;
   neuralStemEnabled: boolean;
+  spatial8DEnabled: boolean;
   stemServerStatus: StemServerStatus | null;
   waveform: readonly number[] | undefined;
   crossfadeSeconds: number;
@@ -199,6 +202,7 @@ interface PlayerContextValue {
   setTransitionMode: (mode: TransitionMode) => void;
   setHarmonicOrderEnabled: (enabled: boolean) => void;
   setNeuralStemEnabled: (enabled: boolean) => void;
+  setSpatial8DEnabled: (enabled: boolean) => void;
   setCrossfadeSeconds: (seconds: number) => void;
   setSponsorBlockEnabled: (enabled: boolean) => void;
   setSleepTimer: (minutes: number) => void;
@@ -592,12 +596,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [neuralStemEnabled, setNeuralStemEnabledState] = useState<boolean>(() =>
     getStoredNeuralStemEnabled()
   );
+  const [spatial8DEnabled, setSpatial8DEnabledState] = useState<boolean>(() =>
+    getStoredSpatial8DEnabled()
+  );
   const [stemServerStatus, setStemServerStatus] = useState<StemServerStatus | null>(null);
   const harmonicOrderEnabledRef = useRef<boolean>(harmonicOrderEnabled);
   const neuralStemEnabledRef = useRef<boolean>(neuralStemEnabled);
+  const spatial8DEnabledRef = useRef<boolean>(spatial8DEnabled);
   const stemServerStatusRef = useRef<StemServerStatus | null>(stemServerStatus);
   harmonicOrderEnabledRef.current = harmonicOrderEnabled;
   neuralStemEnabledRef.current = neuralStemEnabled;
+  spatial8DEnabledRef.current = spatial8DEnabled;
   stemServerStatusRef.current = stemServerStatus;
   const userQueuedUidsRef = useRef<Set<string>>(new Set());
   const harmonicReorderedForRef = useRef<string | null>(null);
@@ -800,7 +809,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   );
 
   const isWebAudioAutoMixRequired = useCallback((): boolean => {
-    return canUseAutoMixRef.current && transitionModeRef.current !== 'off';
+    return (canUseAutoMixRef.current && transitionModeRef.current !== 'off') || spatial8DEnabledRef.current;
   }, []);
 
   const setTransitionMode = useCallback(
@@ -819,7 +828,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       transitionModeRef.current = normalizedMode;
       sponsorBlockEnabledRef.current = canUseAutoMixRef.current && (normalizedMode !== 'off' || sponsorBlockPreference);
       setTransitionModeState(normalizedMode);
-      const needsWebAudio = canUseAutoMixRef.current && normalizedMode !== 'off';
+      const needsWebAudio = (canUseAutoMixRef.current && normalizedMode !== 'off') || spatial8DEnabledRef.current;
       webAudioEngine.setAutoMixEnabled(needsWebAudio);
       if (!needsWebAudio) {
         crossfadeIncomingRef.current = false;
@@ -870,6 +879,39 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       webAudioEngine.stopActiveStemMix();
     }
   }, [openUpgradeModal]);
+
+  const setSpatial8DEnabled = useCallback((enabled: boolean) => {
+    setStoredSpatial8DEnabled(enabled);
+    spatial8DEnabledRef.current = enabled;
+    setSpatial8DEnabledState(enabled);
+    webAudioEngine.setSpatial8DEnabled(enabled);
+
+    const needsWebAudio = (canUseAutoMixRef.current && transitionModeRef.current !== 'off') || enabled;
+    webAudioEngine.setAutoMixEnabled(needsWebAudio);
+    if (enabled && !webAudioEngine.isAttached()) {
+      const curAudio = audioRef.current;
+      const hasActiveDirectNonCors =
+        Boolean(curAudio?.getAttribute('src')) &&
+        activeStreamModeRef.current === 'direct' &&
+        curAudio?.getAttribute('crossorigin') !== 'anonymous';
+      if (!hasActiveDirectNonCors && deckARef.current && deckBRef.current && !corsDisabledRef.current) {
+        const ok = webAudioEngine.ensureGraph(deckARef.current, deckBRef.current);
+        if (ok) {
+          audioCtxRef.current = webAudioEngine.getContext();
+          analyserRef.current = webAudioEngine.getAnalyser();
+          webAudioEngine.setSpatial8DEnabled(true);
+          void webAudioEngine.resumeContext({ force: true });
+        }
+      }
+    } else if (!needsWebAudio && webAudioEngine.isAttached()) {
+      void webAudioEngine.rebuildAudioEngine({
+        attachWebAudio: false,
+        reason: 'spatial-8d-disabled',
+      });
+    } else if (enabled && webAudioEngine.isAttached()) {
+      void webAudioEngine.resumeContext({ force: true });
+    }
+  }, []);
 
   const setCrossfadeSeconds = useCallback((seconds: number) => {
     if (!canUseAutoMixRef.current) return;
@@ -4612,6 +4654,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       waveform: djCurrentId ? waveforms[djCurrentId] : undefined,
       crossfadeSeconds,
       sponsorBlockEnabled: canUseAutoMix && sponsorBlockEnabled,
+      spatial8DEnabled,
       isPlayingAd,
       currentAd,
       songsSinceLastAd,
@@ -4646,6 +4689,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setNeuralStemEnabled,
       setCrossfadeSeconds,
       setSponsorBlockEnabled,
+      setSpatial8DEnabled,
       setSleepTimer,
       setSleepTimerEndOfTrack,
       cancelSleepTimer,
@@ -4679,6 +4723,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       crossfadeSeconds,
       canUseAutoMix,
       sponsorBlockEnabled,
+      spatial8DEnabled,
       isPlayingAd,
       currentAd,
       songsSinceLastAd,
@@ -4713,6 +4758,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setNeuralStemEnabled,
       setCrossfadeSeconds,
       setSponsorBlockEnabled,
+      setSpatial8DEnabled,
       setSleepTimer,
       setSleepTimerEndOfTrack,
       cancelSleepTimer,
