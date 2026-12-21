@@ -468,9 +468,28 @@ html, body, #root { background: var(--bg); }
 .dj-stem-status {
   font-size: 11px;
   color: rgb(255 255 255 / 0.54);
+  white-space: nowrap;
 }
 .dj-stem-status.is-ready {
   color: #5ef2be;
+}
+.dj-pro-features {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 8px 0 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgb(255 255 255 / 0.04);
+  border: 1px solid rgb(255 255 255 / 0.08);
+}
+.dj-pro-feature-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: rgb(255 255 255 / 0.78);
 }
 .fp-artwork { border-radius: clamp(15px, 4vw, 25px); box-shadow: 0 24px 52px #000a, 0 0 0 1px #d6ffe236; }
 .fp-seek-section { contain: layout paint; }

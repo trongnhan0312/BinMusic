@@ -805,20 +805,21 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const setTransitionMode = useCallback(
     (mode: TransitionMode) => {
-      if (mode !== 'off' && !canUseAutoMixRef.current) {
+      const normalizedMode: TransitionMode = mode === 'off' ? 'off' : 'automix';
+      if (normalizedMode !== 'off' && !canUseAutoMixRef.current) {
         openUpgradeModal(
           'AutoMix DJ thông minh là tính năng BinMusic Pro. Nâng cấp Pro hoặc nhập License Key để mở khóa.'
         );
         return;
       }
-      setStoredTransitionMode(mode);
-      if (mode === transitionModeRef.current) return;
+      setStoredTransitionMode(normalizedMode);
+      if (normalizedMode === transitionModeRef.current) return;
       stopAndResetNextDeck();
       applyOutputGain(1);
-      transitionModeRef.current = mode;
-      sponsorBlockEnabledRef.current = canUseAutoMixRef.current && (mode !== 'off' || sponsorBlockPreference);
-      setTransitionModeState(mode);
-      const needsWebAudio = canUseAutoMixRef.current && mode !== 'off';
+      transitionModeRef.current = normalizedMode;
+      sponsorBlockEnabledRef.current = canUseAutoMixRef.current && (normalizedMode !== 'off' || sponsorBlockPreference);
+      setTransitionModeState(normalizedMode);
+      const needsWebAudio = canUseAutoMixRef.current && normalizedMode !== 'off';
       webAudioEngine.setAutoMixEnabled(needsWebAudio);
       if (!needsWebAudio) {
         crossfadeIncomingRef.current = false;

@@ -2181,17 +2181,6 @@ export type TransitionMode =
 
 const TRANSITION_MODE_KEY = 'binmusic_transition_mode';
 const CROSSFADE_STORAGE_KEY = 'binmusic_crossfade_seconds';
-const HARMONIC_ORDER_KEY = 'binmusic_harmonic_order_enabled';
-const NEURAL_STEM_KEY = 'binmusic_neural_stem_enabled';
-
-const VALID_TRANSITION_MODES: ReadonlySet<string> = new Set([
-  'automix',
-  'eq_blend',
-  'echo_out',
-  'reverb_wash',
-  'crossfade',
-  'off',
-]);
 
 export const MIN_CROSSFADE_SECONDS = 4;
 export const MAX_CROSSFADE_SECONDS = 25;
@@ -2204,9 +2193,7 @@ export function clampCrossfadeSeconds(seconds: number): number {
 export function getStoredTransitionMode(): TransitionMode {
   try {
     const raw = localStorage.getItem(TRANSITION_MODE_KEY)?.trim().toLowerCase();
-    if (raw && VALID_TRANSITION_MODES.has(raw)) {
-      return raw as TransitionMode;
-    }
+    if (raw === 'off') return 'off';
   } catch {
     // ignore storage errors
   }
@@ -2215,47 +2202,26 @@ export function getStoredTransitionMode(): TransitionMode {
 
 export function setStoredTransitionMode(mode: TransitionMode): void {
   try {
-    localStorage.setItem(TRANSITION_MODE_KEY, mode);
+    localStorage.setItem(TRANSITION_MODE_KEY, mode === 'off' ? 'off' : 'automix');
   } catch {
     // ignore storage errors
   }
 }
 
 export function getStoredHarmonicOrderEnabled(): boolean {
-  try {
-    const raw = localStorage.getItem(HARMONIC_ORDER_KEY);
-    if (raw === '0' || raw === 'false') return false;
-    if (raw === '1' || raw === 'true') return true;
-  } catch {
-    // ignore
-  }
-  return true; // Default ON in DJ Pro
+  return true;
 }
 
-export function setStoredHarmonicOrderEnabled(enabled: boolean): void {
-  try {
-    localStorage.setItem(HARMONIC_ORDER_KEY, enabled ? '1' : '0');
-  } catch {
-    // ignore
-  }
+export function setStoredHarmonicOrderEnabled(_enabled: boolean): void {
+  // Always enabled automatically when AutoMix (DJ Pro) is on.
 }
 
 export function getStoredNeuralStemEnabled(): boolean {
-  try {
-    const raw = localStorage.getItem(NEURAL_STEM_KEY);
-    return raw === '1' || raw === 'true';
-  } catch {
-    // ignore
-  }
-  return false; // Default OFF (opt-in M4 Pro Neural Stem DJ)
+  return true;
 }
 
-export function setStoredNeuralStemEnabled(enabled: boolean): void {
-  try {
-    localStorage.setItem(NEURAL_STEM_KEY, enabled ? '1' : '0');
-  } catch {
-    // ignore
-  }
+export function setStoredNeuralStemEnabled(_enabled: boolean): void {
+  // Always enabled automatically when AutoMix (DJ Pro) is on and M4 Pro stems are ready.
 }
 
 export function getStoredCrossfadeSeconds(): number {
