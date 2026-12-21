@@ -38,6 +38,31 @@ import { AmbientGlass } from './AmbientGlass';
 import { MarqueeTitle } from './MarqueeTitle';
 import { PlayerVolumeControl } from './PlayerVolumeControl';
 
+const AUTOMIX_BRIDGE_PARTICLES = [
+  { left: 6, top: 14, size: 7, dur: 2.3, delay: -0.2, y0: 2, y1: -5, y2: 3, y3: -2, alpha: 0.9 },
+  { left: 18, top: 26, size: 9, dur: 2.7, delay: -1.1, y0: -3, y1: 4, y2: -2, y3: 3, alpha: 0.95 },
+  { left: 32, top: 18, size: 6, dur: 2.1, delay: -0.7, y0: 4, y1: -3, y2: 2, y3: -4, alpha: 0.85 },
+  { left: 48, top: 12, size: 8, dur: 2.5, delay: -1.6, y0: -2, y1: 5, y2: -3, y3: 2, alpha: 0.9 },
+  { left: 64, top: 22, size: 5, dur: 1.9, delay: -0.4, y0: 3, y1: -4, y2: 4, y3: -1, alpha: 0.82 },
+  { left: 78, top: 16, size: 8, dur: 2.6, delay: -1.9, y0: -4, y1: 2, y2: -4, y3: 3, alpha: 0.92 },
+  { left: 12, top: 42, size: 10, dur: 2.8, delay: -0.9, y0: 2, y1: -6, y2: 4, y3: -2, alpha: 0.98 },
+  { left: 28, top: 38, size: 6, dur: 2.0, delay: -1.4, y0: -3, y1: 3, y2: -2, y3: 4, alpha: 0.86 },
+  { left: 44, top: 44, size: 8, dur: 2.4, delay: -0.3, y0: 5, y1: -3, y2: 5, y3: -2, alpha: 0.92 },
+  { left: 58, top: 36, size: 7, dur: 2.2, delay: -1.7, y0: -2, y1: 4, y2: -5, y3: 2, alpha: 0.88 },
+  { left: 74, top: 42, size: 9, dur: 2.6, delay: -0.6, y0: 3, y1: -5, y2: 3, y3: -3, alpha: 0.94 },
+  { left: 86, top: 32, size: 6, dur: 2.1, delay: -1.3, y0: -4, y1: 3, y2: -3, y3: 2, alpha: 0.84 },
+  { left: 8, top: 58, size: 7, dur: 2.4, delay: -1.5, y0: 3, y1: -4, y2: 2, y3: -3, alpha: 0.9 },
+  { left: 22, top: 54, size: 11, dur: 2.9, delay: -0.5, y0: -2, y1: 5, y2: -4, y3: 2, alpha: 0.96 },
+  { left: 38, top: 60, size: 6, dur: 2.0, delay: -1.8, y0: 4, y1: -2, y2: 4, y3: -2, alpha: 0.85 },
+  { left: 52, top: 56, size: 9, dur: 2.5, delay: -0.8, y0: -3, y1: 4, y2: -3, y3: 3, alpha: 0.94 },
+  { left: 68, top: 62, size: 7, dur: 2.3, delay: -1.2, y0: 2, y1: -5, y2: 3, y3: -2, alpha: 0.88 },
+  { left: 82, top: 54, size: 8, dur: 2.6, delay: -0.1, y0: -4, y1: 2, y2: -4, y3: 2, alpha: 0.9 },
+  { left: 16, top: 74, size: 8, dur: 2.5, delay: -1.0, y0: 3, y1: -4, y2: 4, y3: -2, alpha: 0.88 },
+  { left: 36, top: 78, size: 9, dur: 2.7, delay: -0.4, y0: -2, y1: 5, y2: -3, y3: 3, alpha: 0.94 },
+  { left: 56, top: 74, size: 6, dur: 2.1, delay: -1.6, y0: 4, y1: -3, y2: 2, y3: -4, alpha: 0.84 },
+  { left: 76, top: 80, size: 8, dur: 2.4, delay: -0.9, y0: -3, y1: 4, y2: -2, y3: 2, alpha: 0.9 },
+] as const;
+
 interface FullPlayerModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -179,6 +204,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
   onShowToast,
 }) => {
   const {
+    queue,
+    currentIndex,
     currentTrack,
     isPlaying,
     isLoading,
@@ -837,44 +864,129 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = React.memo(({
                   className="fp-visualizer-canvas"
                   aria-hidden="true"
                 />
-                <div
-                  ref={vinylWrapperRef}
-                  className={`vinyl-artwork-wrapper ${isPlaying && !isBuffering && !isLoading ? 'is-playing' : ''}`}
-                >
-                  <div className="vinyl-cover-box">
-                    <div className="vinyl-disc-slot" aria-hidden="true">
-                      <div
-                        className="vinyl-disc"
-                        style={{
-                          animationPlayState:
-                            isPlaying && !isBuffering && !isLoading ? 'running' : 'paused',
-                        }}
-                      >
-                        <div className="vinyl-sheen" />
-                        <div className="vinyl-label">
+                {(() => {
+                  const incomingMixTrack =
+                    currentIndex !== null && queue[currentIndex + 1] ? queue[currentIndex + 1] : null;
+                  const isAutoMixVisual = Boolean(
+                    !isPlayingAd && transitionMode !== 'off' && djMixHud?.active && incomingMixTrack
+                  );
+                  if (isAutoMixVisual && incomingMixTrack) {
+                    const p = Math.max(0, Math.min(1, djMixHud?.progress ?? 0));
+                    const incomingCoverUrl = getThumbnailFallback(
+                      incomingMixTrack.videoID,
+                      incomingMixTrack.thumbnailURL,
+                      'high'
+                    );
+                    const incomingFallbackUrl = getThumbnailFallback(
+                      incomingMixTrack.videoID,
+                      incomingMixTrack.thumbnailURL,
+                      'medium'
+                    );
+                    return (
+                      <div className="fp-automix-stage" aria-label="Hiệu ứng chuyển bài AutoMix">
+                        <div
+                          className="fp-automix-card is-outgoing"
+                          style={{
+                            transform: `translate3d(${(-4 * p).toFixed(1)}px, ${(4 * p).toFixed(1)}px, 0) rotate(${(-4.2 - 1.2 * p).toFixed(2)}deg) scale(${(1 - 0.08 * p).toFixed(3)})`,
+                            opacity: Number((1 - 0.38 * p).toFixed(3)),
+                          }}
+                        >
                           <img
-                            src={activeSmallCoverUrl}
-                            alt=""
-                            className="vinyl-label-img"
+                            src={activeCoverUrl}
+                            alt={activeTitle}
                             decoding="async"
+                            onError={(e) => {
+                              if (e.currentTarget.src !== thumbFallbackUrl) {
+                                e.currentTarget.src = thumbFallbackUrl;
+                              }
+                            }}
                           />
-                          <div className="vinyl-spindle" />
+                        </div>
+
+                        <div className="fp-automix-particles" aria-hidden="true">
+                          {AUTOMIX_BRIDGE_PARTICLES.map((pt, idx) => (
+                            <span
+                              key={idx}
+                              className="fp-automix-dot"
+                              style={{
+                                left: `${pt.left}%`,
+                                top: `${pt.top}%`,
+                                width: `${pt.size}px`,
+                                height: `${pt.size}px`,
+                                '--p-dur': `${pt.dur}s`,
+                                '--p-delay': `${pt.delay}s`,
+                                '--p-y0': `${pt.y0}px`,
+                                '--p-y1': `${pt.y1}px`,
+                                '--p-y2': `${pt.y2}px`,
+                                '--p-y3': `${pt.y3}px`,
+                                '--p-alpha': String(pt.alpha),
+                              } as React.CSSProperties}
+                            />
+                          ))}
+                        </div>
+
+                        <div
+                          className="fp-automix-card is-incoming"
+                          style={{
+                            transform: `translate3d(${(4 * (1 - p)).toFixed(1)}px, ${(4 * (1 - p)).toFixed(1)}px, 0) rotate(${(3.8 - 1.2 * p).toFixed(2)}deg) scale(${(0.92 + 0.1 * p).toFixed(3)})`,
+                            opacity: Number((0.78 + 0.22 * p).toFixed(3)),
+                          }}
+                        >
+                          <img
+                            src={incomingCoverUrl}
+                            alt={incomingMixTrack.title}
+                            decoding="async"
+                            onError={(e) => {
+                              if (e.currentTarget.src !== incomingFallbackUrl) {
+                                e.currentTarget.src = incomingFallbackUrl;
+                              }
+                            }}
+                          />
                         </div>
                       </div>
+                    );
+                  }
+                  return (
+                    <div
+                      ref={vinylWrapperRef}
+                      className={`vinyl-artwork-wrapper ${isPlaying && !isBuffering && !isLoading ? 'is-playing' : ''}`}
+                    >
+                      <div className="vinyl-cover-box">
+                        <div className="vinyl-disc-slot" aria-hidden="true">
+                          <div
+                            className="vinyl-disc"
+                            style={{
+                              animationPlayState:
+                                isPlaying && !isBuffering && !isLoading ? 'running' : 'paused',
+                            }}
+                          >
+                            <div className="vinyl-sheen" />
+                            <div className="vinyl-label">
+                              <img
+                                src={activeSmallCoverUrl}
+                                alt=""
+                                className="vinyl-label-img"
+                                decoding="async"
+                              />
+                              <div className="vinyl-spindle" />
+                            </div>
+                          </div>
+                        </div>
+                        <img
+                          src={activeCoverUrl}
+                          alt={activeTitle}
+                          className="fp-artwork"
+                          decoding="async"
+                          onError={(e) => {
+                            if (!isPlayingAd && e.currentTarget.src !== thumbFallbackUrl) {
+                              e.currentTarget.src = thumbFallbackUrl;
+                            }
+                          }}
+                        />
+                      </div>
                     </div>
-                    <img
-                      src={activeCoverUrl}
-                      alt={activeTitle}
-                      className="fp-artwork"
-                      decoding="async"
-                      onError={(e) => {
-                        if (!isPlayingAd && e.currentTarget.src !== thumbFallbackUrl) {
-                          e.currentTarget.src = thumbFallbackUrl;
-                        }
-                      }}
-                    />
-                  </div>
-                </div>
+                  );
+                })()}
               </div>
             </div>
 
