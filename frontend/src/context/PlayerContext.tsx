@@ -4529,10 +4529,25 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, [applyDeckGain, audioQuality, currentIndex, isShuffle, queue, readyToPrepare,
     prepareAutoMixNow, repeatMode, stopAndResetNextDeck, transitionMode]);
 
-  // Real-time lightweight presence heartbeat (every 25s + instant update on play/track change + offline sendBeacon)
+  // Real-time lightweight presence heartbeat (every 60s + instant update on play/track change + offline sendBeacon)
   const liveTrackTitleRef = useRef<string | null>(null);
+  const liveTrackMetaRef = useRef<{
+    videoId: string | null;
+    artist: string | null;
+    thumbnail: string | null;
+    duration: number | null;
+  }>({ videoId: null, artist: null, thumbnail: null, duration: null });
   const livePlayingRef = useRef<boolean>(false);
   liveTrackTitleRef.current = isPlayingAd && currentAd ? currentAd.title : currentTrack?.title ?? null;
+  liveTrackMetaRef.current =
+    isPlayingAd || !currentTrack
+      ? { videoId: null, artist: null, thumbnail: null, duration: null }
+      : {
+          videoId: currentTrack.videoID,
+          artist: currentTrack.channelName || null,
+          thumbnail: currentTrack.thumbnailURL || null,
+          duration: Math.round(currentTrack.duration || 0),
+        };
   livePlayingRef.current = isPlaying;
 
   useEffect(() => {
@@ -4541,6 +4556,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       void sendDeviceHeartbeat({
         isPlaying: livePlayingRef.current,
         currentTrack: liveTrackTitleRef.current,
+        currentVideoId: liveTrackMetaRef.current.videoId,
+        currentArtist: liveTrackMetaRef.current.artist,
+        currentThumbnail: liveTrackMetaRef.current.thumbnail,
+        currentDuration: liveTrackMetaRef.current.duration,
       });
     };
 
@@ -4570,6 +4589,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       void sendDeviceHeartbeat({
         isPlaying,
         currentTrack: isPlayingAd && currentAd ? currentAd.title : currentTrack?.title ?? null,
+        currentVideoId: isPlayingAd ? null : currentTrack?.videoID ?? null,
+        currentArtist: isPlayingAd ? null : currentTrack?.channelName ?? null,
+        currentThumbnail: isPlayingAd ? null : currentTrack?.thumbnailURL ?? null,
+        currentDuration: isPlayingAd ? null : Math.round(currentTrack?.duration || 0),
       });
     }, 500);
     return () => window.clearTimeout(t);

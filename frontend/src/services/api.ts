@@ -2,6 +2,7 @@ import type { DjMetadata } from '../audio/DJAutoMixEngine';
 import { getStoredRecentPlayedIds } from '../utils/listeningHistory';
 import {
   AdminDeviceRecord,
+  AdminHistoryResponse,
   AdminLicenseKey,
   AdminStats,
   AudioQuality,
@@ -1581,6 +1582,10 @@ export async function fetchDeviceEntitlement(forceRefresh = false): Promise<Devi
 export async function sendDeviceHeartbeat(state: {
   isPlaying: boolean;
   currentTrack: string | null;
+  currentVideoId?: string | null;
+  currentArtist?: string | null;
+  currentThumbnail?: string | null;
+  currentDuration?: number | null;
 }): Promise<void> {
   try {
     const model = await getDetailedDeviceName();
@@ -1593,6 +1598,10 @@ export async function sendDeviceHeartbeat(state: {
         device_hardware: getDeviceHardware(),
         is_playing: state.isPlaying,
         current_track: state.currentTrack,
+        current_video_id: state.currentVideoId ?? null,
+        current_artist: state.currentArtist ?? null,
+        current_thumbnail: state.currentThumbnail ?? null,
+        current_duration: state.currentDuration ?? null,
       }),
     });
   } catch {
@@ -1692,6 +1701,29 @@ export async function adminFetchDevices(
     adminToken
   );
   return data.devices ?? [];
+}
+
+export async function adminFetchDeviceHistory(
+  adminToken: string,
+  deviceId: string,
+  limit = 100
+): Promise<AdminHistoryResponse> {
+  return fetchAdminJson<AdminHistoryResponse>(
+    `/admin/devices/${encodeURIComponent(deviceId)}/history?limit=${limit}`,
+    adminToken
+  );
+}
+
+export async function adminFetchAccountHistory(
+  adminToken: string,
+  email: string,
+  limit = 100
+): Promise<AdminHistoryResponse> {
+  const params = new URLSearchParams({ email, limit: String(limit) });
+  return fetchAdminJson<AdminHistoryResponse>(
+    `/admin/accounts/history?${params.toString()}`,
+    adminToken
+  );
 }
 
 export async function adminUpdateDevice(

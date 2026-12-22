@@ -179,6 +179,7 @@ class LicensingStore:
         self._pending_activity: Dict[str, Dict[str, Any]] = {}
         self._blocked_devices: set = set()
         self._activity_lock = threading.Lock()
+        self._last_recorded_track: Dict[str, Tuple[str, float]] = {}
 
     def _get_conn(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -265,6 +266,20 @@ class LicensingStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_orders_device ON orders(device_id);
                 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+
+                CREATE TABLE IF NOT EXISTS play_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id TEXT NOT NULL,
+                    user_email TEXT NOT NULL DEFAULT '',
+                    video_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    artist TEXT NOT NULL DEFAULT '',
+                    thumbnail_url TEXT NOT NULL DEFAULT '',
+                    duration INTEGER NOT NULL DEFAULT 0,
+                    played_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_play_history_device ON play_history(device_id, played_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_play_history_email ON play_history(user_email, played_at DESC);
                 """
             )
             # Serialize schema inspection and ALTER TABLE across workers.
@@ -601,15 +616,171 @@ class LicensingStore:
             conn.commit()
         return flushed
 
+    def _record_play_history_sync(
+        self,
+        device_id: str,
+        user_email: Optional[str],
+        video_id: str,
+        title: str,
+        artist: str,
+        thumbnail_url: str,
+        duration: int,
+        now: float,
+    ) -> None:
+        clean_title = (title or "").strip()[:180]
+        if not clean_title or clean_title.lower().startswith("quảng cáo"):
+            return
+        clean_vid = (video_id or "").strip()[:40]
+        dedupe_key = clean_vid or clean_title.lower()
+        prev = self._last_recorded_track.get(device_id)
+        if prev is not None and prev[0] == dedupe_key and (now - prev[1]) < 120.0:
+            return
+        self._last_recorded_track[device_id] = (dedupe_key, now)
+        if len(self._last_recorded_track) > 1000:
+            cutoff = now - 300.0
+            for k in [dk for dk, (_, ts) in self._last_recorded_track.items() if ts < cutoff]:
+                self._last_recorded_track.pop(k, None)
+
+        clean_artist = (artist or "").strip()[:140]
+        clean_thumb = (thumbnail_url or "").strip()[:400]
+        safe_dur = max(0, int(duration or 0))
+        norm_email = (user_email or "").strip().lower()
+
+        with self._lock:
+            try:
+                conn = self._get_conn()
+                if not norm_email:
+                    dev_row = conn.execute(
+                        "SELECT user_email FROM devices WHERE device_id = ?",
+                        (device_id,),
+                    ).fetchone()
+                    if dev_row and dev_row["user_email"]:
+                        norm_email = str(dev_row["user_email"]).strip().lower()
+                conn.execute(
+                    """
+                    INSERT INTO play_history (
+                        device_id, user_email, video_id, title, artist, thumbnail_url, duration, played_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (device_id, norm_email, clean_vid, clean_title, clean_artist, clean_thumb, safe_dur, now),
+                )
+                # Keep at most 500 recent rows per device so SQLite stays lean
+                conn.execute(
+                    """
+                    DELETE FROM play_history
+                    WHERE device_id = ? AND id NOT IN (
+                        SELECT id FROM play_history WHERE device_id = ? ORDER BY played_at DESC LIMIT 500
+                    )
+                    """,
+                    (device_id, device_id),
+                )
+                conn.commit()
+            except Exception as exc:
+                logger.debug("record_play_history error: %s", exc)
+
+    def admin_get_listening_history_sync(
+        self,
+        device_id: Optional[str] = None,
+        user_email: Optional[str] = None,
+        limit: int = 100,
+    ) -> dict:
+        safe_limit = max(1, min(300, int(limit or 100)))
+        norm_email = (user_email or "").strip().lower()
+        clean_dev = (device_id or "").strip()
+
+        with self._lock:
+            conn = self._get_conn()
+            dev_model = ""
+            resolved_email = norm_email
+            if clean_dev:
+                drow = conn.execute(
+                    "SELECT device_model, platform, user_email FROM devices WHERE device_id = ?",
+                    (clean_dev,),
+                ).fetchone()
+                if drow:
+                    dev_model = str(drow["device_model"] or drow["platform"] or "")
+                    if not resolved_email and drow["user_email"]:
+                        resolved_email = str(drow["user_email"]).strip().lower()
+
+            if norm_email:
+                rows = conn.execute(
+                    """
+                    SELECT h.id, h.device_id, h.user_email, h.video_id, h.title, h.artist,
+                           h.thumbnail_url, h.duration, h.played_at,
+                           COALESCE(NULLIF(d.device_model, ''), d.platform, '') AS device_model
+                    FROM play_history h
+                    LEFT JOIN devices d ON d.device_id = h.device_id
+                    WHERE LOWER(h.user_email) = ?
+                    ORDER BY h.played_at DESC
+                    LIMIT ?
+                    """,
+                    (norm_email, safe_limit),
+                ).fetchall()
+                total_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt, COUNT(DISTINCT COALESCE(NULLIF(video_id, ''), LOWER(title))) AS uniq FROM play_history WHERE LOWER(user_email) = ?",
+                    (norm_email,),
+                ).fetchone()
+                mode = "account"
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT h.id, h.device_id, h.user_email, h.video_id, h.title, h.artist,
+                           h.thumbnail_url, h.duration, h.played_at,
+                           COALESCE(NULLIF(d.device_model, ''), d.platform, '') AS device_model
+                    FROM play_history h
+                    LEFT JOIN devices d ON d.device_id = h.device_id
+                    WHERE h.device_id = ?
+                    ORDER BY h.played_at DESC
+                    LIMIT ?
+                    """,
+                    (clean_dev, safe_limit),
+                ).fetchall()
+                total_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt, COUNT(DISTINCT COALESCE(NULLIF(video_id, ''), LOWER(title))) AS uniq FROM play_history WHERE device_id = ?",
+                    (clean_dev,),
+                ).fetchone()
+                mode = "device"
+
+            items = [
+                {
+                    "id": int(r["id"]),
+                    "deviceId": str(r["device_id"]),
+                    "deviceModel": str(r["device_model"] or ""),
+                    "userEmail": str(r["user_email"] or "") or None,
+                    "videoId": str(r["video_id"] or ""),
+                    "title": str(r["title"] or ""),
+                    "artist": str(r["artist"] or ""),
+                    "thumbnailUrl": str(r["thumbnail_url"] or ""),
+                    "duration": int(r["duration"] or 0),
+                    "playedAt": float(r["played_at"]),
+                }
+                for r in rows
+            ]
+            return {
+                "mode": mode,
+                "deviceId": clean_dev or None,
+                "deviceModel": dev_model or None,
+                "userEmail": resolved_email or None,
+                "total": int(total_row["cnt"]) if total_row else len(items),
+                "uniqueTracks": int(total_row["uniq"]) if total_row else len(items),
+                "items": items,
+            }
+
     def record_heartbeat_sync(
         self,
         device_id: str,
         device_model: str = "",
         is_playing: bool = False,
         current_track: Optional[str] = None,
-        user_agent: str = "", user_email: Optional[str] = None, device_hardware: str = "",
+        user_agent: str = "",
+        user_email: Optional[str] = None,
+        device_hardware: str = "",
+        current_video_id: Optional[str] = None,
+        current_artist: Optional[str] = None,
+        current_thumbnail: Optional[str] = None,
+        current_duration: Optional[int] = None,
     ) -> dict:
-        """Record playback presence and reconcile access for a verified account."""
+        """Record playback presence, log listening history, and reconcile access for a verified account."""
         now = time.time()
         clean_model = unquote((device_model or "").strip())[:120]
         clean_track = (current_track or "").strip()[:160] or None
@@ -622,6 +793,18 @@ class LicensingStore:
         }
         if len(self.online_devices) > 500:
             self._prune_stale_online(now)
+
+        if is_playing and clean_track:
+            self._record_play_history_sync(
+                device_id=device_id,
+                user_email=user_email,
+                video_id=current_video_id or "",
+                title=clean_track,
+                artist=current_artist or "",
+                thumbnail_url=current_thumbnail or "",
+                duration=int(current_duration or 0),
+                now=now,
+            )
 
         self._buffer_activity(
             device_id,

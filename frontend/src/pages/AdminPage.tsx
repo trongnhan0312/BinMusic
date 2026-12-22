@@ -3,19 +3,24 @@ import {
   AlertCircle,
   Ban,
   CheckCircle2,
+  Clock,
   Copy,
   KeyRound,
   Loader2,
   Lock,
   LogOut,
+  Music2,
   Pencil,
   Plus,
   RefreshCw,
   Search,
   ShieldCheck,
+  X,
 } from 'lucide-react';
 import {
   adminCreateKeys,
+  adminFetchAccountHistory,
+  adminFetchDeviceHistory,
   adminFetchDevices,
   adminFetchKeys,
   adminFetchStats,
@@ -24,6 +29,7 @@ import {
 } from '../services/api';
 import {
   AdminDeviceRecord,
+  AdminHistoryResponse,
   AdminLicenseKey,
   AdminStats,
   LicensePlanType,
@@ -103,6 +109,51 @@ export const AdminPage: React.FC = () => {
   const [autoActivate, setAutoActivate] = useState(true);
   const [creatingKeys, setCreatingKeys] = useState(false);
   const [justCreatedKeys, setJustCreatedKeys] = useState<AdminLicenseKey[]>([]);
+
+  // Listening History Modal state (device or account)
+  const [historyTarget, setHistoryTarget] = useState<{
+    mode: 'device' | 'account';
+    deviceId?: string;
+    deviceLabel?: string;
+    userEmail?: string;
+  } | null>(null);
+  const [historyData, setHistoryData] = useState<AdminHistoryResponse | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+
+  const openHistoryModal = useCallback(
+    async (target: {
+      mode: 'device' | 'account';
+      deviceId?: string;
+      deviceLabel?: string;
+      userEmail?: string;
+    }) => {
+      setHistoryTarget(target);
+      setHistoryLoading(true);
+      setHistoryError(null);
+      try {
+        const res =
+          target.mode === 'account' && target.userEmail
+            ? await adminFetchAccountHistory(token, target.userEmail, 100)
+            : await adminFetchDeviceHistory(token, target.deviceId || '', 100);
+        setHistoryData(res);
+      } catch (err) {
+        setHistoryData(null);
+        setHistoryError(err instanceof Error ? err.message : 'Không tải được lịch sử nghe');
+      } finally {
+        setHistoryLoading(false);
+      }
+    },
+    [token]
+  );
+
+  const formatDurationSec = (sec: number): string => {
+    const s = Math.max(0, Math.floor(sec || 0));
+    if (s <= 0) return '';
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${r < 10 ? '0' : ''}${r}`;
+  };
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -781,6 +832,7 @@ export const AdminPage: React.FC = () => {
                     const playing = Boolean(dev.isPlaying ?? dev.is_playing);
                     const playingTrack = dev.currentTrack ?? dev.current_track ?? null;
                     const modelLabel = dev.deviceModel || dev.device_model || dev.platform;
+                    const devEmail = (dev.userEmail || dev.user_email || '').trim();
 
                     return (
                   <tr key={dev.deviceId} className={dev.isBlocked ? 'is-blocked-row' : ''}>
@@ -790,7 +842,21 @@ export const AdminPage: React.FC = () => {
                           className={`live-dot ${online ? 'is-online live-dot-pulse' : ''}`}
                           title={online ? 'Đang Online' : 'Offline'}
                         />
-                        <strong className="admin-device-model-name">{modelLabel}</strong>
+                        <button
+                          type="button"
+                          className="admin-clickable-name"
+                          title="Bấm để xem lịch sử đã nghe của thiết bị này"
+                          onClick={() =>
+                            void openHistoryModal({
+                              mode: 'device',
+                              deviceId: dev.deviceId,
+                              deviceLabel: modelLabel,
+                              userEmail: devEmail || undefined,
+                            })
+                          }
+                        >
+                          <strong className="admin-device-model-name">{modelLabel}</strong>
+                        </button>
                         <button type="button" className="icon-hit-btn-sm" aria-label={`Đổi tên ${modelLabel}`}
                           onClick={() => handleRenameDevice(dev)}>
                           <Pencil size={14} />
@@ -808,10 +874,22 @@ export const AdminPage: React.FC = () => {
                           <Copy size={12} />
                         </button>
                       </div>
-                      {(dev.userEmail || dev.user_email) && (
-                        <div className="admin-sub" style={{ color: '#00c2f3' }}>
-                          {dev.userEmail || dev.user_email}
-                        </div>
+                      {devEmail && (
+                        <button
+                          type="button"
+                          className="admin-clickable-email"
+                          title="Bấm để xem lịch sử đã nghe của cả tài khoản này"
+                          onClick={() =>
+                            void openHistoryModal({
+                              mode: 'account',
+                              deviceId: dev.deviceId,
+                              deviceLabel: modelLabel,
+                              userEmail: devEmail,
+                            })
+                          }
+                        >
+                          {devEmail}
+                        </button>
                       )}
                       {online && playing && playingTrack && (
                         <div className="admin-now-playing" title={playingTrack}>
@@ -846,6 +924,21 @@ export const AdminPage: React.FC = () => {
                     </td>
                     <td>
                       <div className="admin-action-group">
+                        <button
+                          type="button"
+                          className="admin-mini-btn is-accent"
+                          onClick={() =>
+                            void openHistoryModal({
+                              mode: 'device',
+                              deviceId: dev.deviceId,
+                              deviceLabel: modelLabel,
+                              userEmail: devEmail || undefined,
+                            })
+                          }
+                        >
+                          <Clock size={12} style={{ marginRight: 3, verticalAlign: 'middle' }} />
+                          Lịch sử
+                        </button>
                         <button
                           type="button"
                           className="admin-mini-btn"
@@ -1015,9 +1108,19 @@ export const AdminPage: React.FC = () => {
                     <td>
                       <div>{k.note || '—'}</div>
                       {(k.userEmail || k.user_email) && (
-                        <div className="admin-sub" style={{ color: '#00c2f3' }}>
+                        <button
+                          type="button"
+                          className="admin-clickable-email"
+                          title="Bấm để xem lịch sử đã nghe của tài khoản này"
+                          onClick={() =>
+                            void openHistoryModal({
+                              mode: 'account',
+                              userEmail: String(k.userEmail || k.user_email),
+                            })
+                          }
+                        >
                           {k.userEmail || k.user_email}
-                        </div>
+                        </button>
                       )}
                       <div className="admin-sub">
                         {k.expiresAt
@@ -1068,6 +1171,142 @@ export const AdminPage: React.FC = () => {
         <span>BinMusic Admin Dashboard</span>
         <span className="admin-footer-clock">{clockText}</span>
       </footer>
+
+      {/* Listening History Modal (Device or Account) */}
+      {historyTarget && (
+        <div
+          className="admin-history-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setHistoryTarget(null)}
+        >
+          <div className="admin-history-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="admin-history-head">
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div className="admin-history-title">
+                  <Clock size={16} className="accent-text" style={{ flexShrink: 0 }} />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {historyTarget.mode === 'account'
+                      ? `Lịch sử nghe • ${historyTarget.userEmail}`
+                      : `Lịch sử nghe • ${historyTarget.deviceLabel || historyTarget.deviceId?.slice(0, 12)}`}
+                  </span>
+                </div>
+                <div className="admin-sub" style={{ marginTop: 3 }}>
+                  {historyData
+                    ? `${historyData.total} lượt ghi nhận • ${historyData.uniqueTracks} bài khác nhau`
+                    : 'Đang tải...'}
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  type="button"
+                  className="icon-hit-btn-sm"
+                  title="Làm mới"
+                  onClick={() => void openHistoryModal(historyTarget)}
+                >
+                  <RefreshCw size={15} className={historyLoading ? 'spin' : ''} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-hit-btn-sm"
+                  title="Đóng"
+                  onClick={() => setHistoryTarget(null)}
+                >
+                  <X size={17} />
+                </button>
+              </div>
+            </div>
+
+            {historyTarget.deviceId && historyTarget.userEmail && (
+              <div className="admin-history-mode-bar">
+                <button
+                  type="button"
+                  className={`admin-mini-btn ${historyTarget.mode === 'device' ? 'is-accent' : ''}`}
+                  onClick={() =>
+                    void openHistoryModal({ ...historyTarget, mode: 'device' })
+                  }
+                >
+                  Thiết bị này
+                </button>
+                <button
+                  type="button"
+                  className={`admin-mini-btn ${historyTarget.mode === 'account' ? 'is-accent' : ''}`}
+                  onClick={() =>
+                    void openHistoryModal({ ...historyTarget, mode: 'account' })
+                  }
+                >
+                  Cả tài khoản ({historyTarget.userEmail})
+                </button>
+              </div>
+            )}
+
+            <div className="admin-history-body">
+              {historyLoading ? (
+                <div className="admin-history-empty">
+                  <Loader2 size={24} className="spin accent-text" />
+                  <span>Đang tải lịch sử nghe...</span>
+                </div>
+              ) : historyError ? (
+                <div className="admin-history-empty" style={{ color: '#f43f5e' }}>
+                  <AlertCircle size={22} />
+                  <span>{historyError}</span>
+                </div>
+              ) : !historyData || historyData.items.length === 0 ? (
+                <div className="admin-history-empty">
+                  <Music2 size={26} style={{ opacity: 0.45 }} />
+                  <span>Chưa có lịch sử nghe nào được ghi nhận.</span>
+                  <span className="admin-sub">
+                    Các bài hát phát từ bây giờ sẽ tự động hiển thị tại đây.
+                  </span>
+                </div>
+              ) : (
+                <div className="admin-history-list">
+                  {historyData.items.map((item) => {
+                    const thumb =
+                      item.thumbnailUrl ||
+                      (item.videoId ? `https://i.ytimg.com/vi/${item.videoId}/mqdefault.jpg` : '');
+                    const durText = formatDurationSec(item.duration);
+                    return (
+                      <div key={item.id} className="admin-history-row">
+                        <div className="admin-history-thumb">
+                          {thumb ? (
+                            <img src={thumb} alt={item.title} loading="lazy" />
+                          ) : (
+                            <Music2 size={16} style={{ opacity: 0.5 }} />
+                          )}
+                        </div>
+                        <div className="admin-history-info">
+                          <div className="admin-history-track-title" title={item.title}>
+                            {item.videoId ? (
+                              <a
+                                href={`https://www.youtube.com/watch?v=${item.videoId}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                {item.title}
+                              </a>
+                            ) : (
+                              item.title
+                            )}
+                          </div>
+                          <div className="admin-history-meta">
+                            <span>{item.artist || 'YouTube'}</span>
+                            {durText && <span>• {durText}</span>}
+                            {historyTarget.mode === 'account' && item.deviceModel && (
+                              <span className="admin-history-dev-tag">{item.deviceModel}</span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="admin-history-time">{formatDate(item.playedAt)}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {toast && <div className="toast-pill">{toast}</div>}
     </div>

@@ -270,3 +270,26 @@ export interface AdminLicenseKey {
   createdAt: number;
   expiresAt: number | null;
 }
+
+export interface AdminHistoryItem {
+  id: number;
+  deviceId: string;
+  deviceModel: string;
+  userEmail: string | null;
+  videoId: string;
+  title: string;
+  artist: string;
+  thumbnailUrl: string;
+  duration: number;
+  playedAt: number;
+}
+
+export interface AdminHistoryResponse {
+  mode: 'device' | 'account';
+  deviceId: string | null;
+  deviceModel: string | null;
+  userEmail: string | null;
+  total: number;
+  uniqueTracks: number;
+  items: AdminHistoryItem[];
+}

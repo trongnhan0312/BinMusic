@@ -265,6 +265,10 @@ class DeviceHeartbeatPayload(BaseModel):
     device_hardware: Optional[str] = None
     is_playing: bool = False
     current_track: Optional[str] = None
+    current_video_id: Optional[str] = None
+    current_artist: Optional[str] = None
+    current_thumbnail: Optional[str] = None
+    current_duration: Optional[int] = None
 
 
 class CreateOrderPayload(BaseModel):
@@ -3210,6 +3214,10 @@ async def api_device_heartbeat(request: Request, payload: DeviceHeartbeatPayload
         request.headers.get("user-agent") or "",
         await _resolve_request_account_email(request),
         (payload.device_hardware or request.headers.get("x-device-hardware", ""))[:40],
+        payload.current_video_id,
+        payload.current_artist,
+        payload.current_thumbnail,
+        payload.current_duration,
     )
 
 
@@ -3363,6 +3371,35 @@ async def api_admin_list_devices(
 ) -> dict:
     devices = await asyncio.to_thread(licensing_store.admin_list_devices_sync, q, limit)
     return {"devices": devices}
+
+
+@admin_router.get("/devices/{device_id}/history")
+async def api_admin_device_history(
+    device_id: str,
+    limit: int = Query(100, ge=1, le=300),
+) -> dict:
+    clean_id = sanitize_device_id(device_id)
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="device_id không hợp lệ.")
+    return await asyncio.to_thread(
+        licensing_store.admin_get_listening_history_sync,
+        clean_id,
+        None,
+        limit,
+    )
+
+
+@admin_router.get("/accounts/history")
+async def api_admin_account_history(
+    email: str = Query(..., min_length=3),
+    limit: int = Query(100, ge=1, le=300),
+) -> dict:
+    return await asyncio.to_thread(
+        licensing_store.admin_get_listening_history_sync,
+        None,
+        email.strip(),
+        limit,
+    )
 
 
 @admin_router.patch("/devices/{device_id}")
